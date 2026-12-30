@@ -24,7 +24,7 @@ use hyper_util::rt::TokioExecutor;
 use solid_core::{
     DirEntry, FileStat, FileType, FsError, FsResult, MountEntry, OpenFlags, VfsHandle, VirtualFs,
 };
-pub use solid_hosted_common::{S3MountConfig, S3MountPublicView};
+pub use solid_hosted_common::{AccountStore, S3MountConfig, S3MountPublicView, TenantRegistry};
 use solid_hosted_egress::{
     collect_body_with_limit, hex_decode, hex_encode, validate_external_https_443_target,
     BastionEgressEnvelope, BastionEgressReply, PinnedEgressConnector,
@@ -42,6 +42,22 @@ const RO_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per read-only moun
 const RO_CACHE_TTL: Duration = Duration::from_secs(60);
 const RO_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(15);
 const MAX_CACHED_BACKENDS: usize = 256;
+
+/// Optional billing/egress metering callback context for BYO S3 HTTP requests (`SOLID-007`).
+#[derive(Clone)]
+pub struct ByoS3Metering {
+    pub tenant_id: String,
+    pub registry: Arc<TenantRegistry>,
+    pub accounts: Arc<AccountStore>,
+}
+
+impl std::fmt::Debug for ByoS3Metering {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ByoS3Metering")
+            .field("tenant_id", &self.tenant_id)
+            .finish()
+    }
+}
 
 /// Optional egress proxy configuration used to route all tenant BYO S3 HTTP requests through
 /// the zero-IAM `solid-egress` proxy (SOLID-004).
@@ -78,10 +94,15 @@ struct BackendCacheKey {
     force_path_style: bool,
     readonly: bool,
     egress: Option<ByoS3EgressConfig>,
+    meter_tenant_id: Option<String>,
 }
 
 impl BackendCacheKey {
-    fn from_config(cfg: &S3MountConfig, egress: Option<ByoS3EgressConfig>) -> Self {
+    fn from_config(
+        cfg: &S3MountConfig,
+        egress: Option<ByoS3EgressConfig>,
+        meter_tenant_id: Option<String>,
+    ) -> Self {
         let region = if cfg.region.trim().is_empty() {
             "auto".to_string()
         } else {
@@ -102,6 +123,7 @@ impl BackendCacheKey {
             force_path_style: cfg.force_path_style,
             readonly: cfg.readonly,
             egress,
+            meter_tenant_id,
         }
     }
 }
@@ -277,14 +299,13 @@ pub async fn validate_s3_mount(cfg: &S3MountConfig) -> Result<()> {
     Ok(())
 }
 
-/// Builds a `MountEntry` mounting a BYO S3 bucket as a `VirtualFs` in a worker's `MountTable`,
-/// routing all BYO S3 requests through `egress` (zero-IAM `solid-egress`) when provided, or
-/// falling back to the DNS-rebinding-immune `PinnedEgressConnector::https_only_port_443()`.
-pub fn build_s3_mount_entry_with_egress(
+pub fn build_s3_mount_entry_with_egress_and_metering(
     cfg: &S3MountConfig,
     egress: Option<ByoS3EgressConfig>,
+    metering: Option<ByoS3Metering>,
 ) -> Result<MountEntry> {
-    let key = BackendCacheKey::from_config(cfg, egress.clone());
+    let meter_tid = metering.as_ref().map(|m| m.tenant_id.clone());
+    let key = BackendCacheKey::from_config(cfg, egress.clone(), meter_tid);
     let backend = {
         let pool = backend_pool().read().unwrap();
         pool.get(&key).cloned()
@@ -292,7 +313,7 @@ pub fn build_s3_mount_entry_with_egress(
     let backend = match backend {
         Some(b) => b,
         None => {
-            let created = Arc::new(S3MountBackend::from_config(cfg, egress)?);
+            let created = Arc::new(S3MountBackend::from_config(cfg, egress, metering)?);
             let mut pool = backend_pool().write().unwrap();
             if pool.len() >= MAX_CACHED_BACKENDS {
                 pool.clear();
@@ -302,6 +323,16 @@ pub fn build_s3_mount_entry_with_egress(
     };
     let fs = Arc::new(S3VirtualFs::with_backend(backend));
     Ok(MountEntry::new(cfg.mount_path.clone(), fs, cfg.readonly))
+}
+
+/// Builds a `MountEntry` mounting a BYO S3 bucket as a `VirtualFs` in a worker's `MountTable`,
+/// routing all BYO S3 requests through `egress` (zero-IAM `solid-egress`) when provided, or
+/// falling back to the DNS-rebinding-immune `PinnedEgressConnector::https_only_port_443()`.
+pub fn build_s3_mount_entry_with_egress(
+    cfg: &S3MountConfig,
+    egress: Option<ByoS3EgressConfig>,
+) -> Result<MountEntry> {
+    build_s3_mount_entry_with_egress_and_metering(cfg, egress, None)
 }
 
 /// Builds a `MountEntry` mounting a BYO S3 bucket as a `VirtualFs` in a worker's `MountTable`.
@@ -501,12 +532,13 @@ type PinnedHttpsClient =
 #[derive(Clone, Debug)]
 struct ByoS3HttpConnector {
     egress: Option<ByoS3EgressConfig>,
+    metering: Option<ByoS3Metering>,
     pinned_client: Arc<PinnedHttpsClient>,
     egress_client: Arc<Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>>,
 }
 
 impl ByoS3HttpConnector {
-    fn new(egress: Option<ByoS3EgressConfig>) -> Result<Self> {
+    fn new(egress: Option<ByoS3EgressConfig>, metering: Option<ByoS3Metering>) -> Result<Self> {
         #[allow(deprecated)]
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
@@ -520,9 +552,39 @@ impl ByoS3HttpConnector {
             Arc::new(Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>());
         Ok(Self {
             egress,
+            metering,
             pinned_client,
             egress_client,
         })
+    }
+
+    fn charge_egress_bytes(&self, bytes: u64) -> Result<(), ConnectorError> {
+        let Some(m) = &self.metering else {
+            return Ok(());
+        };
+        if bytes == 0 {
+            m.registry
+                .authorize_paid_execution(&m.tenant_id)
+                .map(|_| ())
+                .map_err(|e| {
+                    ConnectorError::other(
+                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+                            .into(),
+                        None,
+                    )
+                })
+        } else {
+            m.registry
+                .authorize_and_charge_egress_with_org(&m.tenant_id, bytes, Some(&m.accounts))
+                .map(|_| ())
+                .map_err(|e| {
+                    ConnectorError::other(
+                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+                            .into(),
+                        None,
+                    )
+                })
+        }
     }
 
     fn into_shared_http_client(self) -> SharedHttpClient {
@@ -564,6 +626,14 @@ impl HttpConnector for ByoS3HttpConnector {
                         std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()).into(),
                     )
                 })?;
+
+            // SOLID-007: Meter outbound request wire bytes (headers + body) BEFORE dispatching.
+            let req_header_bytes: usize = req_headers
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 4)
+                .sum();
+            let pre_bytes = body_bytes.len().saturating_add(req_header_bytes).max(1) as u64;
+            this.charge_egress_bytes(pre_bytes)?;
 
             if let Some(egress) = &this.egress {
                 // Production path: tunnel SigV4-signed BYO S3 call through zero-IAM `solid-egress`!
@@ -633,6 +703,7 @@ impl HttpConnector for ByoS3HttpConnector {
                         .into(),
                     ));
                 }
+                this.charge_egress_bytes(decoded.len() as u64)?;
                 let status = StatusCode::try_from(reply.status)
                     .map_err(|e| ConnectorError::other(Box::new(e), None))?;
                 let mut out = HttpResponse::new(status, SdkBody::from(decoded));
@@ -677,6 +748,7 @@ impl HttpConnector for ByoS3HttpConnector {
                         std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()).into(),
                     )
                 })?;
+            this.charge_egress_bytes(resp_bytes.len() as u64)?;
             let mut out = HttpResponse::new(status, SdkBody::from(resp_bytes));
             for (k, v) in hdrs.iter() {
                 if let Ok(val) = v.to_str() {
@@ -698,7 +770,11 @@ struct S3MountBackend {
 }
 
 impl S3MountBackend {
-    fn from_config(cfg: &S3MountConfig, egress: Option<ByoS3EgressConfig>) -> Result<Self> {
+    fn from_config(
+        cfg: &S3MountConfig,
+        egress: Option<ByoS3EgressConfig>,
+        metering: Option<ByoS3Metering>,
+    ) -> Result<Self> {
         let creds = Credentials::new(
             cfg.access_key_id.clone(),
             cfg.secret_access_key.clone(),
@@ -711,7 +787,7 @@ impl S3MountBackend {
         } else {
             cfg.region.trim().to_string()
         };
-        let http_client = ByoS3HttpConnector::new(egress)?.into_shared_http_client();
+        let http_client = ByoS3HttpConnector::new(egress, metering)?.into_shared_http_client();
         let mut builder = aws_sdk_s3::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new(region_name))
@@ -843,6 +919,7 @@ impl S3VirtualFs {
         Ok(Self::with_backend(Arc::new(S3MountBackend::from_config(
             cfg,
             ByoS3EgressConfig::from_env("byo-s3"),
+            None,
         )?)))
     }
 
@@ -1223,6 +1300,7 @@ mod tests {
             region: "auto".into(),
             access_key_id: "AKIAEXAMPLE".into(),
             secret_access_key: "secret".into(),
+            secret_access_key_sealed: Some(false),
             force_path_style: true,
             readonly: false,
         };
@@ -1264,6 +1342,7 @@ mod tests {
             region: "eu-west-1".into(),
             access_key_id: "AKIAEXAMPLEKEY".into(),
             secret_access_key: "super-secret".into(),
+            secret_access_key_sealed: Some(false),
             force_path_style: false,
             readonly: false,
         };
@@ -1281,6 +1360,7 @@ mod tests {
             region: "eu-west-1".into(),
             access_key_id: "AKIAEXAMPLEKEY".into(),
             secret_access_key: "super-secret".into(),
+            secret_access_key_sealed: Some(false),
             force_path_style: false,
             readonly: true,
         };

@@ -136,6 +136,16 @@ impl StackRegistry {
             .insert(rec.stack_id.clone(), rec);
     }
 
+    /// Atomically replaces the in-memory stack set with the live control-plane list so
+    /// stacks deleted on other replicas are promptly pruned (`SOLID-013`).
+    pub fn reconcile_stacks(&self, live: Vec<StackRecord>) {
+        let mut map = self.stacks.write().unwrap();
+        map.clear();
+        for rec in live {
+            map.insert(rec.stack_id.clone(), rec);
+        }
+    }
+
     pub fn get_stack(&self, stack_id: &str) -> Option<StackRecord> {
         self.stacks.read().unwrap().get(stack_id).cloned()
     }

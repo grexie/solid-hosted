@@ -18,7 +18,7 @@ use solid_hosted_common::{
     stack_volume_s3_prefix, AccountRecord, AuthContext, DcvValidationMethod, EnvVarEntry,
     StackRecord, StackServiceRecord, StackVolumeMount, SubscriptionTier, TenantRecord,
 };
-use solid_hosted_s3::{release_dir_prefix, release_object_key};
+use solid_hosted_s3::{release_dir_prefix, release_object_key, validate_release_rel_path, MAX_RELEASE_VFS_FILES};
 use solid_pkg::{parse_bind_spec, sanitize_slug, SolidStackManifest};
 use solid_vnet::{notify_central_vnet, VnetSyncNotification};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -58,14 +58,15 @@ pub struct StackDeployRequest {
     pub ttl_seconds: Option<u64>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct StagedServiceRelease {
     pub sha256: String,
-    pub cached: CachedRelease,
+    #[serde(skip)]
+    pub cached: Option<CachedRelease>,
     pub is_newly_staged: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct StagedServicePlan {
     pub tenant_id: String,
     pub is_new_tenant: bool,
@@ -81,6 +82,7 @@ pub(crate) struct StagedServicePlan {
 }
 
 /// In-progress atomic stack deployment transaction.
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct StackDeployTx {
     pub tx_id: String,
     pub org_id: String,
@@ -93,6 +95,45 @@ pub(crate) struct StackDeployTx {
     pub expires_at_epoch_s: u64,
     pub committed: bool,
     pub aborted: bool,
+}
+
+async fn save_stack_tx(daemon: &SolidDaemon, tx: &StackDeployTx) -> Result<()> {
+    daemon
+        .stack_txs
+        .lock()
+        .unwrap()
+        .insert(tx.tx_id.clone(), tx.clone());
+    if let Some(store) = &daemon.control_store {
+        store
+            .save_json_item_with_ttl(
+                &format!("STACK_TX#{}", tx.tx_id),
+                "STACK_TX",
+                tx,
+                tx.expires_at_epoch_s.saturating_add(60),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+async fn load_stack_tx(daemon: &SolidDaemon, tx_id: &str) -> Result<Option<StackDeployTx>> {
+    if let Some(tx) = daemon.stack_txs.lock().unwrap().get(tx_id).cloned() {
+        return Ok(Some(tx));
+    }
+    if let Some(store) = &daemon.control_store {
+        if let Some(tx) = store
+            .load_json_item::<StackDeployTx>(&format!("STACK_TX#{tx_id}"), "STACK_TX")
+            .await?
+        {
+            daemon
+                .stack_txs
+                .lock()
+                .unwrap()
+                .insert(tx_id.to_string(), tx.clone());
+            return Ok(Some(tx));
+        }
+    }
+    Ok(None)
 }
 
 /// Summary returned after an atomic stack commit.
@@ -221,6 +262,12 @@ pub async fn prepare_stack_deploy(
         .as_ref()
         .map(|s| s.stack_id.clone())
         .unwrap_or_else(|| format!("stk_{}_{}", sanitize_slug(&stack_name), PasskeyAuth::random_hex(4)));
+    // SOLID-013: Preserve original owner_username across multi-user updates so existing S3 stack
+    // volume prefixes stay stable rather than migrating under a different user's path.
+    let owner_username = existing_stack
+        .as_ref()
+        .map(|s| s.owner_username.clone())
+        .unwrap_or_else(|| ctx.user.username.clone());
 
     let topo = manifest.topology();
     let mut service_plans = BTreeMap::new();
@@ -266,7 +313,7 @@ pub async fn prepare_stack_deploy(
         // Build S3 volume mounts: `solid-hosted-stack-volumes/<username>/<stack-id>/<volume-name>`
         let mut volumes = Vec::with_capacity(svc_spec.volumes.len());
         for v in &svc_spec.volumes {
-            let prefix = stack_volume_s3_prefix(&ctx.user.username, &stack_id, &v.source);
+            let prefix = stack_volume_s3_prefix(&owner_username, &stack_id, &v.source);
             volumes.push(StackVolumeMount {
                 volume_name: v.source.clone(),
                 s3_prefix: prefix,
@@ -290,6 +337,7 @@ pub async fn prepare_stack_deploy(
                 EnvVarEntry {
                     value: v,
                     secret: secret_keys.contains(&k),
+                    value_sealed: Some(false),
                 },
             );
         }
@@ -384,7 +432,7 @@ pub async fn prepare_stack_deploy(
     let tx = StackDeployTx {
         tx_id: tx_id.clone(),
         org_id: ctx.org.account_id.clone(),
-        owner_username: ctx.user.username.clone(),
+        owner_username,
         stack_id: stack_id.clone(),
         stack_name: stack_name.clone(),
         manifest,
@@ -395,11 +443,7 @@ pub async fn prepare_stack_deploy(
         aborted: false,
     };
 
-    daemon
-        .stack_txs
-        .lock()
-        .unwrap()
-        .insert(tx_id.clone(), tx);
+    save_stack_tx(daemon, &tx).await?;
 
     let info = serde_json::json!({
         "tx_id": tx_id,
@@ -422,37 +466,51 @@ pub async fn stage_stack_service_binary(
     service_name: &str,
     solid_bytes: Bytes,
 ) -> Result<String> {
-    let (tenant_id, prev_sha, tier) = {
-        let map = daemon.stack_txs.lock().unwrap();
-        let tx = map
-            .get(tx_id)
-            .ok_or_else(|| anyhow::anyhow!("stack deploy transaction '{tx_id}' not found"))?;
-        if tx.committed || tx.aborted {
-            bail!("stack deploy transaction '{tx_id}' is already finalized");
-        }
-        if now_epoch_s() > tx.expires_at_epoch_s {
-            bail!("stack deploy transaction '{tx_id}' expired");
-        }
-        let plan = tx
-            .service_plans
-            .get(service_name)
-            .ok_or_else(|| anyhow::anyhow!("service '{service_name}' not in stack transaction"))?;
-        let tier = daemon
-            .registry
-            .get_tenant(&plan.tenant_id)
-            .map(|t| t.tier)
-            .unwrap_or(SubscriptionTier::Starter);
-        (plan.tenant_id.clone(), plan.previous_release_sha256.clone(), tier)
-    };
+    let tx = load_stack_tx(daemon, tx_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("stack deploy transaction '{tx_id}' not found"))?;
+    if tx.committed || tx.aborted {
+        bail!("stack deploy transaction '{tx_id}' is already finalized");
+    }
+    if now_epoch_s() > tx.expires_at_epoch_s {
+        bail!("stack deploy transaction '{tx_id}' expired");
+    }
+    let plan = tx
+        .service_plans
+        .get(service_name)
+        .ok_or_else(|| anyhow::anyhow!("service '{service_name}' not in stack transaction"))?;
+    let tier = daemon
+        .registry
+        .get_tenant(&plan.tenant_id)
+        .map(|t| t.tier)
+        .unwrap_or(SubscriptionTier::Starter);
+    let (tenant_id, prev_sha) = (plan.tenant_id.clone(), plan.previous_release_sha256.clone());
 
     let sha256 = hex::encode(Sha256::digest(&solid_bytes));
     let quotas = tier.quotas();
 
     // 1. Validate & compile BEFORE writing anything to S3!
-    //    SOLID-010: clamp `[playground]` against `TierQuotas`;
+    //    SOLID-004: validate VFS paths & <= 2048 file count;
+    //    SOLID-013: offload `[playground]` compilation behind `compile_sem` + allowlist;
     //    SOLID-014: offload Cranelift JIT to bounded `spawn_blocking` semaphore + disable supervisor/control!
-    let (entry_comp_bytes, packed_mounts, playground) =
+    let (entry_comp_bytes, packed_mounts, maybe_pg) =
         extract_release_parts(&solid_bytes, &quotas)?;
+    let playground = daemon
+        .build_playground_offloaded(&tenant_id, maybe_pg, &quotas)
+        .await?;
+    let total_vfs_files: usize = packed_mounts.iter().map(|pm| pm.files.len()).sum();
+    if total_vfs_files > MAX_RELEASE_VFS_FILES {
+        bail!("release VFS exceeds {MAX_RELEASE_VFS_FILES} total files maximum");
+    }
+    for pm in &packed_mounts {
+        for rel_path in pm.files.keys() {
+            let clean_rel = rel_path.trim_start_matches('/');
+            if clean_rel.is_empty() || is_cwasm_filename(clean_rel) {
+                continue;
+            }
+            let _ = validate_release_rel_path(clean_rel)?;
+        }
+    }
     daemon.jit_compilations.fetch_add(1, Ordering::Relaxed);
     let (compiled, cwasm_bytes, exports_http) = daemon
         .compile_and_serialize_offloaded(entry_comp_bytes.clone())
@@ -560,41 +618,32 @@ pub async fn stage_stack_service_binary(
         playground,
     };
 
-    let finalized_or_missing = {
-        let mut map = daemon.stack_txs.lock().unwrap();
-        let Some(tx) = map.get_mut(tx_id) else {
-            return Err(anyhow::anyhow!(
-                "stack deploy transaction '{tx_id}' disappeared"
-            ));
-        };
-        if tx.aborted || tx.committed {
-            true
-        } else {
-            if let Some(plan) = tx.service_plans.get_mut(service_name) {
-                let replaced_staged = plan.staged.replace(StagedServiceRelease {
-                    sha256: sha256.clone(),
-                    cached,
-                    is_newly_staged: prev_sha.as_deref() != Some(sha256.as_str()),
-                });
-                if let Some(old) = replaced_staged {
-                    if old.is_newly_staged && old.sha256 != sha256 {
-                        let artifacts = daemon.artifacts.clone();
-                        let tid = tenant_id.clone();
-                        tokio::spawn(async move {
-                            let _ = artifacts.delete_release_dir(&tid, &old.sha256).await;
-                        });
-                    }
-                }
-            }
-            false
-        }
-    };
-    if finalized_or_missing {
+    let mut updated_tx = load_stack_tx(daemon, tx_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("stack deploy transaction '{tx_id}' disappeared"))?;
+    if updated_tx.aborted || updated_tx.committed {
         if prev_sha.as_deref() != Some(sha256.as_str()) {
             let _ = daemon.artifacts.delete_release_dir(&tenant_id, &sha256).await;
         }
         bail!("stack deploy transaction '{tx_id}' was already finalized");
     }
+    if let Some(plan) = updated_tx.service_plans.get_mut(service_name) {
+        let replaced_staged = plan.staged.replace(StagedServiceRelease {
+            sha256: sha256.clone(),
+            cached: Some(cached),
+            is_newly_staged: prev_sha.as_deref() != Some(sha256.as_str()),
+        });
+        if let Some(old) = replaced_staged {
+            if old.is_newly_staged && old.sha256 != sha256 {
+                let artifacts = daemon.artifacts.clone();
+                let tid = tenant_id.clone();
+                tokio::spawn(async move {
+                    let _ = artifacts.delete_release_dir(&tid, &old.sha256).await;
+                });
+            }
+        }
+    }
+    save_stack_tx(daemon, &updated_tx).await?;
 
     Ok(sha256)
 }
@@ -616,18 +665,29 @@ pub async fn verify_stack_upload_ticket(
 /// ALL newly staged S3 release directories, leaving live stacks and tenants 100% untouched.
 /// Enforces strict organisation ownership (SOLID-013).
 pub async fn abort_stack_tx(daemon: &SolidDaemon, org_id: &str, tx_id: &str) -> Result<usize> {
-    let removed = {
-        let mut map = daemon.stack_txs.lock().unwrap();
-        let Some(existing) = map.get(tx_id) else {
+    let Some(existing) = load_stack_tx(daemon, tx_id).await? else {
+        return Ok(0);
+    };
+    if existing.org_id != org_id {
+        bail!("forbidden: transaction '{tx_id}' belongs to another organisation");
+    }
+    let mut removed = if let Some(store) = &daemon.control_store {
+        daemon.stack_txs.lock().unwrap().remove(tx_id);
+        let Some(tx) = store
+            .consume_json_item_atomic::<StackDeployTx>(&format!("STACK_TX#{tx_id}"), "STACK_TX")
+            .await?
+        else {
             return Ok(0);
         };
-        if existing.org_id != org_id {
-            bail!("forbidden: transaction '{tx_id}' belongs to another organisation");
-        }
-        let mut tx = map.remove(tx_id).unwrap();
-        tx.aborted = true;
+        tx
+    } else {
+        let mut map = daemon.stack_txs.lock().unwrap();
+        let Some(tx) = map.remove(tx_id) else {
+            return Ok(0);
+        };
         tx
     };
+    removed.aborted = true;
     cleanup_staged_tx_artifacts(daemon, &removed).await
 }
 
@@ -662,21 +722,38 @@ pub async fn commit_stack_tx(
 ) -> Result<StackDeploySummary> {
     let _commit_guard = daemon.stack_commit_lock.lock().await;
 
-    let tx = {
-        let mut map = daemon.stack_txs.lock().unwrap();
-        let Some(tx) = map.get(tx_id) else {
-            bail!("stack deploy transaction '{tx_id}' not found");
-        };
-        if tx.org_id != org_id {
-            bail!("forbidden: transaction '{tx_id}' belongs to another organisation");
-        }
-        if tx.committed {
-            bail!("stack deploy transaction '{tx_id}' already committed");
-        }
-        if tx.aborted {
-            bail!("stack deploy transaction '{tx_id}' was already aborted");
-        }
-        map.remove(tx_id).unwrap()
+    let preview = load_stack_tx(daemon, tx_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("stack deploy transaction '{tx_id}' not found"))?;
+    if preview.org_id != org_id {
+        bail!("forbidden: transaction '{tx_id}' belongs to another organisation");
+    }
+    if preview.committed {
+        bail!("stack deploy transaction '{tx_id}' already committed");
+    }
+    if preview.aborted {
+        bail!("stack deploy transaction '{tx_id}' was already aborted");
+    }
+    let local_cached: HashMap<String, CachedRelease> = daemon
+        .stack_txs
+        .lock()
+        .unwrap()
+        .remove(tx_id)
+        .map(|local_tx| {
+            local_tx
+                .service_plans
+                .into_iter()
+                .filter_map(|(svc, p)| p.staged.and_then(|s| s.cached.map(|c| (svc, c))))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tx = if let Some(store) = &daemon.control_store {
+        store
+            .consume_json_item_atomic::<StackDeployTx>(&format!("STACK_TX#{tx_id}"), "STACK_TX")
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("stack deploy transaction '{tx_id}' already finalized"))?
+    } else {
+        preview
     };
 
     let commit_res: Result<(StackRecord, Vec<TenantRecord>, AccountRecord, Vec<(String, String)>)> =
@@ -867,6 +944,10 @@ pub async fn commit_stack_tx(
                             .as_ref()
                             .map(|t| t.period_egress_bytes)
                             .unwrap_or(0),
+                        period_fuel_consumed: existing_tenant
+                            .as_ref()
+                            .map(|t| t.period_fuel_consumed)
+                            .unwrap_or(0),
                         owner_account_id: Some(tx.org_id.clone()),
                         storage_mounts: existing_tenant
                             .as_ref()
@@ -992,12 +1073,15 @@ pub async fn commit_stack_tx(
     // 6. Warm local LRU cache (keyed by (tenant_id, sha256) — SOLID-019) and atomically cut over live state.
     {
         let mut cache = daemon.release_cache.lock().unwrap();
-        for plan in tx.service_plans.values() {
+        for (svc, plan) in &tx.service_plans {
             if let Some(staged) = &plan.staged {
-                cache.put(
-                    (plan.tenant_id.clone(), staged.sha256.clone()),
-                    staged.cached.clone(),
-                );
+                if let Some(cached) = staged
+                    .cached
+                    .clone()
+                    .or_else(|| local_cached.get(svc).cloned())
+                {
+                    cache.put((plan.tenant_id.clone(), staged.sha256.clone()), cached);
+                }
             }
         }
     }

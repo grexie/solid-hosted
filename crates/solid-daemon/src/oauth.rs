@@ -102,7 +102,11 @@ const OAUTH_AUTHORIZE_JS: &str = r#"(() => {
   }
 
   async function passkeySignIn() {
-    const opts = await (await fetch("/api/auth/login/options", { method: "POST", body: "{}" })).json();
+    const opts = await (await fetch("/api/auth/login/options", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}"
+    })).json();
     const cred = await navigator.credentials.get({
       publicKey: { ...opts, challenge: b64uToBytes(opts.challenge) }
     });
@@ -177,6 +181,8 @@ pub struct OAuthAuthCode {
     pub org_id: String,
     pub user_id: String,
     pub expires_at_epoch_s: u64,
+    #[serde(default)]
+    pub scopes: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -529,11 +535,14 @@ pub async fn maybe_handle_oauth_route_with_ip(
         let client_id = params.get("client_id").cloned().unwrap_or_default();
         let redirect_uri = params.get("redirect_uri").cloned().unwrap_or_default();
         let state = params.get("state").cloned().unwrap_or_default();
+        let raw_scope = params.get("scope").cloned().unwrap_or_default();
         let code_challenge = params.get("code_challenge").cloned().unwrap_or_default();
         let code_challenge_method = params
             .get("code_challenge_method")
             .cloned()
             .unwrap_or_default();
+
+        let requested_scopes = filter_supported_scopes(&raw_scope);
 
         let Some(client) = load_registered_client(daemon, &client_id).await else {
             return Some(json_resp(
@@ -565,6 +574,7 @@ pub async fn maybe_handle_oauth_route_with_ip(
             &client.client_name,
             &redirect_uri,
             &state,
+            &requested_scopes.join(" "),
             &code_challenge,
             &code_challenge_method,
         );
@@ -584,6 +594,9 @@ pub async fn maybe_handle_oauth_route_with_ip(
 
     // 5. OAuth Approve (called by Passkey-signed-in user on /oauth/authorize -> issues one-time code)
     if path == "/oauth/approve" && method == hyper::Method::POST {
+        if let Err(resp) = crate::api::enforce_cookie_mutation_csrf_if_cookie(headers, false) {
+            return Some(resp);
+        }
         let Some(ctx) = resolve_caller(daemon, headers).await else {
             return Some(json_resp(401, r#"{"error":"sign in with your Passkey first"}"#));
         };
@@ -593,6 +606,8 @@ pub async fn maybe_handle_oauth_route_with_ip(
             redirect_uri: String,
             #[serde(default)]
             state: String,
+            #[serde(default)]
+            scope: String,
             code_challenge: String,
             code_challenge_method: String,
         }
@@ -601,6 +616,19 @@ pub async fn maybe_handle_oauth_route_with_ip(
                 400,
                 r#"{"error":"invalid_request","error_description":"invalid approve payload (client_id, redirect_uri, code_challenge, code_challenge_method required)"}"#,
             ));
+        };
+        let approved_scopes = match parse_and_validate_scopes(&req.scope) {
+            Ok(s) => s,
+            Err(bad) => {
+                return Some(json_resp(
+                    400,
+                    &serde_json::json!({
+                        "error": "invalid_scope",
+                        "error_description": format!("unsupported OAuth scope '{bad}'")
+                    })
+                    .to_string(),
+                ));
+            }
         };
         let Some(client) = load_registered_client(daemon, &req.client_id).await else {
             return Some(json_resp(
@@ -640,6 +668,7 @@ pub async fn maybe_handle_oauth_route_with_ip(
             org_id: ctx.org.account_id.clone(),
             user_id: ctx.user.user_id.clone(),
             expires_at_epoch_s: exp,
+            scopes: approved_scopes,
         };
         if let Some(store) = &daemon.control_store {
             if let Err(e) = store
@@ -782,10 +811,16 @@ pub async fn maybe_handle_oauth_route_with_ip(
             .await
             .map(|c| c.client_name)
             .unwrap_or_else(|| "MCP OAuth Client".into());
-        let (raw_token, tok_rec) = daemon.passkey.mint_mcp_token(
+        let requested_scopes = if rec.scopes.is_empty() {
+            None
+        } else {
+            Some(rec.scopes.as_slice())
+        };
+        let (raw_token, tok_rec) = daemon.passkey.mint_mcp_token_with_scopes(
             &rec.org_id,
             &user,
             format!("{client_name} (OAuth)"),
+            requested_scopes,
             &daemon.accounts,
         );
         if let Some(store) = &daemon.control_store {
@@ -964,11 +999,42 @@ pub fn json_escape_for_script_tag(json: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+fn filter_supported_scopes(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split_whitespace() {
+        let s = part.trim();
+        if solid_hosted_common::ALL_SUPPORTED_OAUTH_SCOPES.contains(&s)
+            && !out.iter().any(|x| x == s)
+        {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+fn parse_and_validate_scopes(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for part in raw.split_whitespace() {
+        let s = part.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if !solid_hosted_common::ALL_SUPPORTED_OAUTH_SCOPES.contains(&s) {
+            return Err(s.to_string());
+        }
+        if !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
+}
+
 fn render_authorize_html(
     client_id: &str,
     client_name: &str,
     redirect_uri: &str,
     state: &str,
+    scope: &str,
     code_challenge: &str,
     code_challenge_method: &str,
 ) -> String {
@@ -977,6 +1043,7 @@ fn render_authorize_html(
             "client_id": client_id,
             "redirect_uri": redirect_uri,
             "state": state,
+            "scope": scope,
             "code_challenge": code_challenge,
             "code_challenge_method": code_challenge_method,
         })
@@ -1034,6 +1101,7 @@ mod tests {
             "<img src=x onerror=alert(1)>",
             "https://app.example/cb",
             "</script><script>alert(1)</script>",
+            "apps:read debug:read",
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
             "S256",
         );

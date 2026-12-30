@@ -20,7 +20,7 @@ const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub fn discovery_json() -> serde_json::Value {
     serde_json::json!({
         "name": "solid-hosted",
-        "version": "0.3.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "transport": "streamable-http",
         "endpoint": "https://solid.grexie.com/mcp",
@@ -52,7 +52,7 @@ pub async fn handle_mcp_jsonrpc(
                 serde_json::json!({
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": { "name": "solid-hosted", "version": "0.3.0" },
+                    "serverInfo": { "name": "solid-hosted", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": format!(
                         "Authenticated as '{}' ({:?}) in org '{}'. Zero free tier: paid Base App slots ($10/yr/app) or prepaid PAYG credits required.",
                         ctx.user.username, ctx.user.role, ctx.org.handle
@@ -100,12 +100,49 @@ pub async fn handle_mcp_jsonrpc(
     }
 }
 
+fn required_scope_for_tool(tool: &str, args: &serde_json::Value) -> Option<&'static str> {
+    match tool {
+        "solid_hosted_account_status"
+        | "solid_hosted_list_apps"
+        | "solid_hosted_list_stacks" => Some("apps:read"),
+        "solid_hosted_debug_metrics" => Some("debug:read"),
+        "solid_hosted_create_app"
+        | "solid_hosted_delete_app"
+        | "solid_hosted_delete_stack" => Some("apps:write"),
+        "solid_hosted_create_deploy_upload"
+        | "solid_hosted_deploy_solid"
+        | "solid_hosted_deploy_stack"
+        | "solid_hosted_commit_stack_deploy"
+        | "solid_hosted_abort_stack_deploy" => Some("apps:deploy"),
+        "solid_hosted_set_app_env" => Some("env:app"),
+        "solid_hosted_set_org_env" => Some("env:org"),
+        "solid_hosted_mount_storage" => Some("storage:write"),
+        "solid_hosted_add_custom_domain" => Some("domains:write"),
+        "solid_hosted_manage_users" => {
+            if args["action"].as_str().unwrap_or("list") == "list" {
+                Some("apps:read")
+            } else {
+                Some("users:manage")
+            }
+        }
+        "solid_hosted_create_checkout" => Some("billing:checkout"),
+        _ => None,
+    }
+}
+
 async fn execute_tool(
     daemon: &SolidDaemon,
     ctx: &AuthContext,
     tool: &str,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if let Some(req_scope) = required_scope_for_tool(tool, &args) {
+        if !ctx.has_scope(req_scope) {
+            return Err(format!(
+                "insufficient_scope: OAuth/MCP token lacks required scope '{req_scope}'"
+            ));
+        }
+    }
     match tool {
         "solid_hosted_account_status" => {
             let org = daemon
@@ -223,17 +260,28 @@ async fn execute_tool(
                 env_vars: BTreeMap::new(),
                 ..TenantRecord::default()
             };
-            daemon
-                .registry
-                .try_upsert_tenant(rec.clone())
-                .map_err(|e| e.to_string())?;
-            if let Some(updated_org) = daemon.accounts.attach_tenant(&org.account_id, &tenant_id) {
-                if let Some(store) = &daemon.control_store {
-                    let _ = store.save_account(&updated_org).await;
-                }
-            }
+            // SOLID-007: Atomic CAS slot check + tenant creation + domain lock across replicas!
             if let Some(store) = &daemon.control_store {
-                let _ = store.save_tenant(&rec).await;
+                let updated_org = store
+                    .create_app_atomic(&org.account_id, &rec)
+                    .await
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        msg
+                    })?;
+                daemon.accounts.upsert_account(updated_org);
+                daemon
+                    .registry
+                    .try_upsert_tenant(rec.clone())
+                    .map_err(|e| e.to_string())?;
+            } else {
+                daemon
+                    .accounts
+                    .try_attach_new_tenant(&org.account_id, &tenant_id)?;
+                if let Err(e) = daemon.registry.try_upsert_tenant(rec.clone()) {
+                    let _ = daemon.accounts.detach_tenant(&org.account_id, &tenant_id);
+                    return Err(e.to_string());
+                }
             }
             Ok(serde_json::json!({
                 "app_id": tenant_id,
@@ -317,6 +365,7 @@ async fn execute_tool(
                         EnvVarEntry {
                             value: val.to_string(),
                             secret,
+                            value_sealed: Some(false),
                         },
                     );
                 }
@@ -346,6 +395,7 @@ async fn execute_tool(
                 .map(|s| EnvVarEntry {
                     value: s.to_string(),
                     secret,
+                    value_sealed: Some(false),
                 });
             let org = daemon
                 .accounts
@@ -386,6 +436,7 @@ async fn execute_tool(
                     .as_str()
                     .ok_or("missing 'secret_access_key'")?
                     .to_string(),
+                secret_access_key_sealed: Some(false),
                 force_path_style: args["force_path_style"].as_bool().unwrap_or(false),
                 readonly: args["readonly"].as_bool().unwrap_or(false),
             };
@@ -466,9 +517,13 @@ async fn execute_tool(
                     if !ctx.user.role.can_manage_target_role(target.role) {
                         return Err("forbidden: insufficient role to reset this user".into());
                     }
-                    let (removed_creds, revoked_tokens, inv, url) =
+                    let (removed_creds, revoked_tokens, updated_user, inv, url) =
                         daemon.passkey.reset_user_passkey(&target, &daemon.accounts);
                     if let Some(store) = &daemon.control_store {
+                        if let Some(ref u) = updated_user {
+                            let _ = store.save_user(u).await;
+                        }
+                        let _ = store.delete_sessions_for_user(&target.user_id).await;
                         for cid in &removed_creds {
                             let _ = store.delete_credential(cid).await;
                         }
@@ -499,6 +554,9 @@ async fn execute_tool(
                         if target.user_id == ctx.user.user_id && !en {
                             return Err("cannot disable yourself".into());
                         }
+                        if !en && target.enabled {
+                            target.auth_epoch = target.auth_epoch.saturating_add(1).max(1);
+                        }
                         target.enabled = en;
                     }
                     if let Some(rstr) = args.get("role").and_then(|v| v.as_str()) {
@@ -511,6 +569,9 @@ async fn execute_tool(
                     daemon.accounts.upsert_user(target.clone());
                     if let Some(store) = &daemon.control_store {
                         let _ = store.save_user(&target).await;
+                        if !target.enabled {
+                            let _ = store.delete_sessions_for_user(&target.user_id).await;
+                        }
                     }
                     Ok(serde_json::json!({ "user": target }))
                 }
@@ -977,6 +1038,56 @@ pub(crate) async fn fetch_solid_https_url(raw_url: &str) -> Result<Vec<u8>, Stri
     let pinned_ip = *addrs
         .first()
         .ok_or("URL resolved to zero allowed IP addresses")?;
+
+    // SOLID-012: Route external `.solid` artifact downloads through zero-IAM `solid-egress`
+    // (`BASTION_EGRESS_URL`) whenever configured so `solid-daemon` never opens raw external TCP/TLS!
+    if let Some(egress) = solid_storage::ByoS3EgressConfig::from_env("platform-mcp") {
+        let env = solid_hosted_egress::BastionEgressEnvelope {
+            tenant_id: egress.tenant_id.clone(),
+            method: "GET".to_string(),
+            uri: raw_url.to_string(),
+            headers: vec![
+                ("User-Agent".to_string(), "solid-daemon/1.0".to_string()),
+                ("Accept-Encoding".to_string(), "identity".to_string()),
+            ],
+            body_b64: String::new(),
+        };
+        let payload = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
+        let client =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build_http::<http_body_util::Full<bytes::Bytes>>();
+        let proxy_req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(&egress.egress_url)
+            .header("content-type", "application/json")
+            .header("x-solid-egress-auth", &egress.shared_secret)
+            .header("x-solid-tenant", &egress.tenant_id)
+            .body(http_body_util::Full::new(bytes::Bytes::from(payload)))
+            .map_err(|e| e.to_string())?;
+        let resp = tokio::time::timeout(Duration::from_secs(30), client.request(proxy_req))
+            .await
+            .map_err(|_| "solid-egress request timed out".to_string())?
+            .map_err(|e| format!("solid-egress unreachable: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("solid-egress rejected request: HTTP {}", resp.status()));
+        }
+        let max_wire = MAX_SOLID_BYTES.saturating_mul(2).saturating_add(1024 * 1024);
+        let raw = solid_hosted_egress::collect_body_with_limit(resp.into_body(), max_wire)
+            .await
+            .map_err(|e| format!("solid-egress response error: {e}"))?;
+        let reply: solid_hosted_egress::BastionEgressReply =
+            serde_json::from_slice(&raw).map_err(|e| format!("invalid egress reply: {e}"))?;
+        if reply.status != 200 {
+            return Err(format!("HTTP {} fetching artifact URL", reply.status));
+        }
+        let decoded = solid_hosted_egress::hex_decode(&reply.body_b64)
+            .map_err(|e| format!("invalid egress body encoding: {e}"))?;
+        if decoded.len() > MAX_SOLID_BYTES {
+            return Err("solid artifact exceeds 32 MiB limit".into());
+        }
+        return Ok(decoded);
+    }
+
     let target = std::net::SocketAddr::new(pinned_ip, 443);
 
     let mut roots = rustls::RootCertStore::empty();

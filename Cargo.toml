@@ -12,20 +12,20 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.9.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/grexie/solid-hosted"
 
 [workspace.dependencies]
 # Open-source Solid runtime crates (github.com/grexie/solid)
-solid-core = { git = "https://github.com/grexie/solid.git", rev = "3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb" }
-solid-pkg = { git = "https://github.com/grexie/solid.git", rev = "3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb" }
-solid-compiler = { git = "https://github.com/grexie/solid.git", rev = "3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb" }
-solid-db = { git = "https://github.com/grexie/solid.git", rev = "3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb", default-features = false }
-solid-crypto = { git = "https://github.com/grexie/solid.git", rev = "3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb" }
-solid-onnx = { git = "https://github.com/grexie/solid.git", rev = "3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb", default-features = false }
-solid-ui = { git = "https://github.com/grexie/solid.git", rev = "3d3c9613ea9266955c42f0cd18fbf7a02c1e31cb", default-features = false, features = ["wasmtime-host"] }
+solid-core = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4" }
+solid-pkg = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4" }
+solid-compiler = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4" }
+solid-db = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4", default-features = false }
+solid-crypto = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4" }
+solid-onnx = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4", default-features = false }
+solid-ui = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4", default-features = false, features = ["wasmtime-host"] }
 
 # Wasmtime & WASI
 wasmtime = { version = "50.0.1", features = ["component-model", "cranelift", "pooling-allocator"] }

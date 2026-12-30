@@ -9,16 +9,167 @@
 
 use crate::mcp::{discovery_json, handle_mcp_jsonrpc, parse_role, validate_env_key};
 use crate::passkey::{extract_cookie, LoginVerifyReq, PasskeyAuth, RegisterOptionsReq, RegisterVerifyReq};
-use crate::stripe::CheckoutRequest;
+use crate::stripe::{CheckoutRequest, StripeWebhookAction};
 use crate::{json_resp, SolidDaemon};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use solid_hosted_common::{
-    generate_unique_public_hostname, public_app_base_domain, render_env_views, AuthContext,
-    DcvValidationMethod, EnvVarEntry, PricingCatalog, S3MountConfig, SubscriptionTier,
-    TenantRecord, DEFAULT_INCLUDED_DB_STORAGE_MB,
+    generate_unique_public_hostname, now_epoch_s, public_app_base_domain, render_env_views,
+    AuthContext, DcvValidationMethod, EnvVarEntry, OrgUser, PasskeyInvite, PricingCatalog,
+    S3MountConfig, SubscriptionTier, TenantRecord, DEFAULT_INCLUDED_DB_STORAGE_MB,
 };
 use std::collections::{BTreeMap, HashSet};
+
+fn is_binary_deploy_route(path: &str) -> bool {
+    path.starts_with("/api/apps/") && path.ends_with("/deploy")
+}
+
+fn is_csrf_exempt_route(path: &str) -> bool {
+    path == "/api/billing/webhook"
+        || path == "/mcp"
+        || path == "/api/auth/invite-info"
+        || path == "/api/auth/register/options"
+        || path == "/api/auth/register/verify"
+        || path == "/api/auth/login/options"
+        || path == "/api/auth/login/verify"
+        || (path.starts_with("/api/apps/") && path.contains("/deploy-upload/"))
+        || (path.starts_with("/api/stacks/tx/") && path.contains("/upload/"))
+}
+
+fn origin_matches_public_url(origin: &str) -> bool {
+    let expected = crate::oauth::public_base_url().to_ascii_lowercase();
+    let got = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+    !got.is_empty() && got == expected
+}
+
+/// Enforces `SOLID-006` browser CSRF controls whenever a state-changing request relies on the
+/// `solid_session` cookie (instead of an `Authorization: Bearer ...` API/MCP token).
+pub(crate) fn enforce_cookie_mutation_csrf_if_cookie(
+    headers: &hyper::HeaderMap,
+    is_binary_deploy: bool,
+) -> Result<(), hyper::Response<Full<Bytes>>> {
+    let has_bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim_start().starts_with("Bearer "))
+        .unwrap_or(false);
+    if has_bearer {
+        return Ok(());
+    }
+    let has_session_cookie = headers
+        .get("cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|c| extract_cookie(c, "solid_session"))
+        .map(|t| !t.is_empty())
+        .unwrap_or(false);
+    if !has_session_cookie {
+        return Ok(());
+    }
+
+    let origin_ok = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(origin_matches_public_url)
+        .unwrap_or(false);
+    if !origin_ok {
+        return Err(json_resp(
+            403,
+            r#"{"error":"CSRF check failed: exact Origin mismatch"}"#,
+        ));
+    }
+
+    let sfs_ok = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().eq_ignore_ascii_case("same-origin"))
+        .unwrap_or(false);
+    if !sfs_ok {
+        return Err(json_resp(
+            403,
+            r#"{"error":"CSRF check failed: Sec-Fetch-Site must be same-origin"}"#,
+        ));
+    }
+
+    if is_binary_deploy {
+        let custom_csrf = headers
+            .get("x-solid-csrf")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        if !custom_csrf {
+            return Err(json_resp(
+                403,
+                r#"{"error":"CSRF check failed: X-Solid-CSRF: 1 header required for binary deploy"}"#,
+            ));
+        }
+    } else {
+        let is_json = headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            })
+            .unwrap_or(false);
+        if !is_json {
+            return Err(json_resp(
+                415,
+                r#"{"error":"Content-Type must be application/json"}"#,
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_stripe_account_id(
+    daemon: &SolidDaemon,
+    account_id: Option<&str>,
+    customer_id: Option<&str>,
+) -> Option<String> {
+    if let Some(aid) = account_id.filter(|s| !s.is_empty()) {
+        return Some(aid.to_string());
+    }
+    if let Some(cid) = customer_id.filter(|s| !s.is_empty()) {
+        if let Some(acc) = daemon.accounts.find_account_by_stripe_customer(cid) {
+            return Some(acc.account_id);
+        }
+        if let Some(store) = &daemon.control_store {
+            let _ = store.hydrate_account_store(&daemon.accounts).await;
+            if let Some(acc) = daemon.accounts.find_account_by_stripe_customer(cid) {
+                return Some(acc.account_id);
+            }
+        }
+    }
+    None
+}
+
+async fn hydrate_invite_if_needed(daemon: &SolidDaemon, token: &str) {
+    if daemon.accounts.get_invite(token).is_some() {
+        return;
+    }
+    if let Some(store) = &daemon.control_store {
+        if let Ok(Some(inv)) = store
+            .load_json_item::<PasskeyInvite>(&format!("INVITE#{token}"), "INVITE")
+            .await
+        {
+            let org_id = inv.org_id.clone();
+            let user_id = inv.user_id.clone();
+            daemon.accounts.upsert_invite(inv);
+            if let Ok(Some(acc)) = store.load_account(&org_id).await {
+                daemon.accounts.upsert_account(acc);
+            }
+            if let Ok(Some(u)) = store
+                .load_json_item::<OrgUser>(&format!("USER#{user_id}"), "USER")
+                .await
+            {
+                daemon.accounts.upsert_user(u);
+            }
+        }
+    }
+}
 
 /// Attempts to handle platform API / auth / billing / MCP routes.
 /// Returns `Some(response)` if handled, or `None` to fall through to tenant domain routing.
@@ -29,6 +180,20 @@ pub async fn maybe_handle_platform_route(
     headers: &hyper::HeaderMap,
     body: Bytes,
 ) -> Option<hyper::Response<Full<Bytes>>> {
+    if matches!(
+        method,
+        &hyper::Method::POST
+            | &hyper::Method::PUT
+            | &hyper::Method::PATCH
+            | &hyper::Method::DELETE
+    ) && !is_csrf_exempt_route(path)
+    {
+        if let Err(resp) =
+            enforce_cookie_mutation_csrf_if_cookie(headers, is_binary_deploy_route(path))
+        {
+            return Some(resp);
+        }
+    }
     // 1. MCP Server (`GET /mcp` discovery + `POST /mcp` JSON-RPC 2.0 with RFC 9728 OAuth challenge)
     if path == "/mcp" {
         if method == hyper::Method::GET {
@@ -62,17 +227,10 @@ pub async fn maybe_handle_platform_route(
             .get("stripe-signature")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        return Some(match daemon.stripe.verify_webhook(sig, &body) {
-            Ok(Some(credit)) => {
-                // SOLID-013: In cluster mode, hydrate target account + claim `STRIPE_EVENT#<id>` +
-                // apply credit in ONE atomic DynamoDB `TransactWriteItems` (with CAS retry loop) so
-                // cold replicas NEVER lose credits and concurrent webhooks NEVER clobber each other!
+        let ttl_s = now_epoch_s().saturating_add(90 * 24 * 3600);
+        return Some(match daemon.stripe.verify_webhook_action(sig, &body) {
+            Ok(Some(StripeWebhookAction::Credit(credit))) => {
                 if let Some(store) = &daemon.control_store {
-                    let ttl_s = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0)
-                        .saturating_add(90 * 24 * 3600);
                     match store
                         .apply_stripe_credit_atomic(
                             &credit.event_id,
@@ -122,6 +280,94 @@ pub async fn maybe_handle_platform_route(
                     credit.add_microcents,
                     credit.stripe_customer_id,
                 );
+                json_resp(200, r#"{"received":true}"#)
+            }
+            Ok(Some(StripeWebhookAction::RevokeSubscription {
+                event_id,
+                account_id,
+                stripe_customer_id,
+                slots_to_remove,
+            })) => {
+                let Some(aid) = resolve_stripe_account_id(
+                    daemon,
+                    account_id.as_deref(),
+                    stripe_customer_id.as_deref(),
+                )
+                .await
+                else {
+                    return Some(json_resp(200, r#"{"received":true,"ignored":true}"#));
+                };
+                if let Some(store) = &daemon.control_store {
+                    match store
+                        .revoke_stripe_slots_atomic(&event_id, &aid, slots_to_remove, ttl_s)
+                        .await
+                    {
+                        Ok(solid_hosted_dynamodb::StripeApplyOutcome::Applied(updated)) => {
+                            daemon.accounts.upsert_account(updated);
+                            return Some(json_resp(200, r#"{"received":true}"#));
+                        }
+                        Ok(solid_hosted_dynamodb::StripeApplyOutcome::Duplicate) => {
+                            return Some(json_resp(200, r#"{"received":true,"duplicate":true}"#));
+                        }
+                        Ok(solid_hosted_dynamodb::StripeApplyOutcome::AccountNotFound) => {
+                            return Some(json_resp(200, r#"{"received":true,"ignored":true}"#));
+                        }
+                        Err(e) => {
+                            tracing::error!("atomic stripe revocation failed: {e:#}");
+                            return Some(json_resp(
+                                500,
+                                r#"{"error":"temporary billing persistence error"}"#,
+                            ));
+                        }
+                    }
+                }
+                let _ = daemon
+                    .accounts
+                    .revoke_stripe_slots(&event_id, &aid, slots_to_remove);
+                json_resp(200, r#"{"received":true}"#)
+            }
+            Ok(Some(StripeWebhookAction::Refund {
+                event_id,
+                account_id,
+                stripe_customer_id,
+                refund_microcents,
+            })) => {
+                let Some(aid) = resolve_stripe_account_id(
+                    daemon,
+                    account_id.as_deref(),
+                    stripe_customer_id.as_deref(),
+                )
+                .await
+                else {
+                    return Some(json_resp(200, r#"{"received":true,"ignored":true}"#));
+                };
+                if let Some(store) = &daemon.control_store {
+                    match store
+                        .apply_stripe_refund_atomic(&event_id, &aid, refund_microcents, ttl_s)
+                        .await
+                    {
+                        Ok(solid_hosted_dynamodb::StripeApplyOutcome::Applied(updated)) => {
+                            daemon.accounts.upsert_account(updated);
+                            return Some(json_resp(200, r#"{"received":true}"#));
+                        }
+                        Ok(solid_hosted_dynamodb::StripeApplyOutcome::Duplicate) => {
+                            return Some(json_resp(200, r#"{"received":true,"duplicate":true}"#));
+                        }
+                        Ok(solid_hosted_dynamodb::StripeApplyOutcome::AccountNotFound) => {
+                            return Some(json_resp(200, r#"{"received":true,"ignored":true}"#));
+                        }
+                        Err(e) => {
+                            tracing::error!("atomic stripe refund failed: {e:#}");
+                            return Some(json_resp(
+                                500,
+                                r#"{"error":"temporary billing persistence error"}"#,
+                            ));
+                        }
+                    }
+                }
+                let _ = daemon
+                    .accounts
+                    .apply_stripe_refund(&event_id, &aid, refund_microcents);
                 json_resp(200, r#"{"received":true}"#)
             }
             Ok(None) => json_resp(200, r#"{"received":true,"ignored":true}"#),
@@ -200,6 +446,9 @@ pub async fn maybe_handle_platform_route(
             handle: None,
             invite_token: None,
         });
+        if let Some(tok) = req.invite_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            hydrate_invite_if_needed(daemon, tok).await;
+        }
         return Some(match daemon.passkey.begin_register(req, &daemon.accounts) {
             Ok(opts) => {
                 // SOLID-012: In cluster mode, move challenge OUT of local RAM into DynamoDB
@@ -322,13 +571,30 @@ pub async fn maybe_handle_platform_route(
                     ));
                 }
             }
+            if let Some(inv) = &verified.consumed_invite {
+                match store.consume_invite_atomic(&inv.token, now_epoch_s()).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        let _ = store.delete_credential(&verified.credential.credential_id).await;
+                        return Some(json_resp(
+                            409,
+                            r#"{"error":"invite link has already been used or expired"}"#,
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = store.delete_credential(&verified.credential.credential_id).await;
+                        tracing::error!("atomic invite consumption failed: {e:#}");
+                        return Some(json_resp(
+                            503,
+                            r#"{"error":"temporary auth store error"}"#,
+                        ));
+                    }
+                }
+            }
             if let Err(e) = async {
                 store.save_account(&verified.account).await?;
                 store.save_user(&verified.user).await?;
                 store.save_session(&verified.session_record).await?;
-                if let Some(inv) = &verified.consumed_invite {
-                    store.save_invite(inv).await?;
-                }
                 Ok::<(), anyhow::Error>(())
             }
             .await
@@ -471,7 +737,7 @@ pub async fn maybe_handle_platform_route(
                 .header("content-type", "application/json; charset=utf-8")
                 .header(
                     "set-cookie",
-                    "solid_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+                    "solid_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0",
                 )
                 .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
                 .unwrap(),
@@ -522,12 +788,15 @@ pub async fn maybe_handle_platform_route(
         struct Req {
             #[serde(default)]
             name: String,
+            #[serde(default)]
+            scopes: Option<Vec<String>>,
         }
         let req: Req = serde_json::from_slice(&body).unwrap_or_default();
-        let (raw_token, rec) = daemon.passkey.mint_mcp_token(
+        let (raw_token, rec) = daemon.passkey.mint_mcp_token_with_scopes(
             &ctx.org.account_id,
             &ctx.user,
             req.name,
+            req.scopes.as_deref(),
             &daemon.accounts,
         );
         if let Some(store) = &daemon.control_store {
@@ -651,9 +920,13 @@ pub async fn maybe_handle_platform_route(
                 if !ctx.user.role.can_manage_target_role(target.role) {
                     return Some(json_resp(403, r#"{"error":"insufficient role to reset user"}"#));
                 }
-                let (removed_creds, revoked_tokens, inv, url) =
+                let (removed_creds, revoked_tokens, updated_user, inv, url) =
                     daemon.passkey.reset_user_passkey(&target, &daemon.accounts);
                 if let Some(store) = &daemon.control_store {
+                    if let Some(ref u) = updated_user {
+                        let _ = store.save_user(u).await;
+                    }
+                    let _ = store.delete_sessions_for_user(&target.user_id).await;
                     for cid in &removed_creds {
                         let _ = store.delete_credential(cid).await;
                     }
@@ -698,6 +971,9 @@ pub async fn maybe_handle_platform_route(
                 if target.user_id == ctx.user.user_id && !en {
                     return Some(json_resp(400, r#"{"error":"cannot disable your own account"}"#));
                 }
+                if !en && target.enabled {
+                    target.auth_epoch = target.auth_epoch.saturating_add(1).max(1);
+                }
                 target.enabled = en;
             }
             if let Some(rstr) = patch.role {
@@ -713,6 +989,9 @@ pub async fn maybe_handle_platform_route(
             daemon.accounts.upsert_user(target.clone());
             if let Some(store) = &daemon.control_store {
                 let _ = store.save_user(&target).await;
+                if !target.enabled {
+                    let _ = store.delete_sessions_for_user(&target.user_id).await;
+                }
             }
             return Some(json_resp(200, &serde_json::to_string(&target).unwrap()));
         }
@@ -750,6 +1029,7 @@ pub async fn maybe_handle_platform_route(
             let entry = req.value.map(|v| EnvVarEntry {
                 value: v,
                 secret: req.secret,
+                value_sealed: Some(false),
             });
             let Some(updated) = daemon.accounts.set_org_env(&ctx.org.account_id, key, entry) else {
                 return Some(json_resp(404, r#"{"error":"org not found"}"#));
@@ -833,7 +1113,7 @@ pub async fn maybe_handle_platform_route(
                 subscription_active: true,
                 // SOLID-013: Org-owned tenants debit the single shared org prepaid balance; never clone!
                 prepaid_microcents: 0,
-                domains: vec![domain],
+                domains: vec![domain.clone()],
                 pending_domains: Vec::new(),
                 active_release_sha256: None,
                 debug_token: format!("dbg_{}", PasskeyAuth::random_hex(16)),
@@ -844,16 +1124,39 @@ pub async fn maybe_handle_platform_route(
                 env_vars: BTreeMap::new(),
                 ..TenantRecord::default()
             };
-            if let Err(e) = daemon.registry.try_upsert_tenant(rec.clone()) {
-                return Some(json_resp(409, &serde_json::json!({"error": e.to_string()}).to_string()));
-            }
-            if let Some(org) = daemon.accounts.attach_tenant(&ctx.org.account_id, &app_id) {
-                if let Some(store) = &daemon.control_store {
-                    let _ = store.save_account(&org).await;
-                }
-            }
+            // SOLID-007: Atomic CAS slot check + tenant creation + domain lock across replicas!
             if let Some(store) = &daemon.control_store {
-                let _ = store.save_tenant(&rec).await;
+                match store.create_app_atomic(&ctx.org.account_id, &rec).await {
+                    Ok(updated_org) => {
+                        daemon.accounts.upsert_account(updated_org);
+                        if let Err(e) = daemon.registry.try_upsert_tenant(rec.clone()) {
+                            return Some(json_resp(
+                                409,
+                                &serde_json::json!({"error": e.to_string()}).to_string(),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = store.release_domain_lock(&domain, &app_id).await;
+                        let msg = e.to_string();
+                        let code = if msg.contains("payment required") { 402 } else { 409 };
+                        return Some(json_resp(code, &serde_json::json!({"error": msg}).to_string()));
+                    }
+                }
+            } else {
+                if let Err(msg) = daemon
+                    .accounts
+                    .try_attach_new_tenant(&ctx.org.account_id, &app_id)
+                {
+                    return Some(json_resp(402, &serde_json::json!({"error": msg}).to_string()));
+                }
+                if let Err(e) = daemon.registry.try_upsert_tenant(rec.clone()) {
+                    let _ = daemon.accounts.detach_tenant(&ctx.org.account_id, &app_id);
+                    return Some(json_resp(
+                        409,
+                        &serde_json::json!({"error": e.to_string()}).to_string(),
+                    ));
+                }
             }
             return Some(json_resp(201, &safe_app_json(rec).to_string()));
         }
@@ -982,6 +1285,7 @@ pub async fn maybe_handle_platform_route(
                             EnvVarEntry {
                                 value: v,
                                 secret: req.secret,
+                                value_sealed: Some(false),
                             },
                         );
                     }
@@ -1009,9 +1313,10 @@ pub async fn maybe_handle_platform_route(
                 if !ctx.user.role.can_deploy_and_edit_apps() {
                     return Some(json_resp(403, r#"{"error":"Developer+ role required"}"#));
                 }
-                let Ok(cfg) = serde_json::from_slice::<S3MountConfig>(&body) else {
+                let Ok(mut cfg) = serde_json::from_slice::<S3MountConfig>(&body) else {
                     return Some(json_resp(400, r#"{"error":"invalid S3MountConfig JSON"}"#));
                 };
+                cfg.secret_access_key_sealed = Some(false);
                 if let Err(e) = solid_storage::validate_s3_mount(&cfg).await {
                     return Some(json_resp(400, &serde_json::json!({"error": e.to_string()}).to_string()));
                 }
@@ -1548,7 +1853,7 @@ fn set_session_cookie_resp(session_token: &str, json_body: &str) -> hyper::Respo
         .header(
             "set-cookie",
             format!(
-                "solid_session={session_token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000"
+                "solid_session={session_token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000"
             ),
         )
         .body(Full::new(Bytes::from(json_body.as_bytes().to_vec())))

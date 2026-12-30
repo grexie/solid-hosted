@@ -280,6 +280,7 @@ async fn hosted_mcp_org_rbac_public_secret_env_and_storage_mount() {
         role: OrgRole::Owner,
         enabled: true,
         created_at_epoch_s: 1,
+        auth_epoch: 1,
     };
     let viewer = OrgUser {
         user_id: "usr_viewer".into(),
@@ -288,13 +289,14 @@ async fn hosted_mcp_org_rbac_public_secret_env_and_storage_mount() {
         role: OrgRole::Viewer,
         enabled: true,
         created_at_epoch_s: 1,
+        auth_epoch: 1,
     };
     daemon.accounts.upsert_account(org.clone());
     daemon.accounts.upsert_user(owner.clone());
     daemon.accounts.upsert_user(viewer.clone());
 
-    let owner_ctx = AuthContext { org: org.clone(), user: owner };
-    let viewer_ctx = AuthContext { org, user: viewer };
+    let owner_ctx = AuthContext { org: org.clone(), user: owner, scopes: None };
+    let viewer_ctx = AuthContext { org, user: viewer, scopes: None };
 
     // 1. Owner sets a public org env var + a write-only secret org env var via MCP
     let set_pub = serde_json::json!({
@@ -1098,10 +1100,11 @@ async fn hosted_stack_atomic_deploy_rollback_grexie_dev_s3_volumes_and_vnet() {
         role: OrgRole::Owner,
         enabled: true,
         created_at_epoch_s: 1,
+        auth_epoch: 1,
     };
     daemon.accounts.upsert_account(org.clone());
     daemon.accounts.upsert_user(dev.clone());
-    let ctx = AuthContext { org, user: dev };
+    let ctx = AuthContext { org, user: dev, scopes: None };
 
     let solid_web = build_test_solid(r#"(module (func (export "run") (nop)))"#, "web");
     let solid_api_a = build_test_solid(r#"(module (func (export "run") (nop) (nop)))"#, "api_a");

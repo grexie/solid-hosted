@@ -14,6 +14,40 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Canonical S3 key layout for `.solid` bundles, expanded release files, and precompiled `.cwasm` cache.
+pub const MAX_RELEASE_VFS_FILES: usize = 2_048;
+
+fn validate_key_component(label: &str, s: &str) -> Result<()> {
+    if s.is_empty()
+        || s == "."
+        || s == ".."
+        || s.contains('/')
+        || s.contains('\\')
+        || s.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        anyhow::bail!("invalid {label} for release S3 key");
+    }
+    Ok(())
+}
+
+/// Validates a relative release S3 path (`SOLID-004`): rejects empty paths, leading/trailing `/`,
+/// empty segments (`//`), `.` / `..` traversal segments, `\`, NUL, and ASCII control characters.
+pub fn validate_release_rel_path(rel_path: &str) -> Result<String> {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.contains('\\')
+        || rel_path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        anyhow::bail!("invalid release relative path: '{rel_path}'");
+    }
+    for seg in rel_path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            anyhow::bail!("path traversal or empty segment in release path: '{rel_path}'");
+        }
+    }
+    Ok(rel_path.to_string())
+}
+
 pub fn solid_key(tenant_id: &str, sha256: &str) -> String {
     format!("tenants/{tenant_id}/releases/{sha256}.solid")
 }
@@ -22,9 +56,16 @@ pub fn release_dir_prefix(tenant_id: &str, sha256: &str) -> String {
     format!("tenants/{tenant_id}/releases/{sha256}/")
 }
 
+pub fn try_release_object_key(tenant_id: &str, sha256: &str, rel_path: &str) -> Result<String> {
+    validate_key_component("tenant_id", tenant_id)?;
+    validate_key_component("sha256", sha256)?;
+    let clean = validate_release_rel_path(rel_path)?;
+    Ok(format!("tenants/{tenant_id}/releases/{sha256}/{clean}"))
+}
+
 pub fn release_object_key(tenant_id: &str, sha256: &str, rel_path: &str) -> String {
-    let clean = rel_path.trim_start_matches('/');
-    format!("tenants/{tenant_id}/releases/{sha256}/{clean}")
+    try_release_object_key(tenant_id, sha256, rel_path)
+        .expect("release_object_key called with unsafe path")
 }
 
 pub fn csolid_key(target_triple: &str, wasmtime_tag: &str, sha256: &str) -> String {
@@ -233,7 +274,7 @@ impl ArtifactRepository for S3ArtifactRepo {
         rel_path: &str,
         data: Bytes,
     ) -> Result<()> {
-        let key = release_object_key(tenant_id, sha256, rel_path);
+        let key = try_release_object_key(tenant_id, sha256, rel_path)?;
         self.client
             .put_object()
             .bucket(&self.bucket)
@@ -255,7 +296,7 @@ impl ArtifactRepository for S3ArtifactRepo {
         sha256: &str,
         rel_path: &str,
     ) -> Result<Option<Bytes>> {
-        let key = release_object_key(tenant_id, sha256, rel_path);
+        let key = try_release_object_key(tenant_id, sha256, rel_path)?;
         if let Some(hit) = self.solid_lru.lock().unwrap().get(&key).cloned() {
             return Ok(Some(hit));
         }
@@ -290,7 +331,7 @@ impl ArtifactRepository for S3ArtifactRepo {
         sha256: &str,
         sub_prefix: &str,
     ) -> Result<Vec<(String, Bytes)>> {
-        let base = release_object_key(tenant_id, sha256, sub_prefix);
+        let base = try_release_object_key(tenant_id, sha256, sub_prefix)?;
         let prefix = if base.ends_with('/') {
             base
         } else {
@@ -313,6 +354,12 @@ impl ArtifactRepository for S3ArtifactRepo {
                 let Some(rel) = k.strip_prefix(&prefix) else { continue };
                 if rel.is_empty() || rel.ends_with('/') {
                     continue;
+                }
+                let _ = validate_release_rel_path(rel)?;
+                if out_files.len() >= MAX_RELEASE_VFS_FILES {
+                    anyhow::bail!(
+                        "release VFS file count exceeds {MAX_RELEASE_VFS_FILES} maximum"
+                    );
                 }
                 let got = self
                     .client
@@ -467,10 +514,8 @@ impl ArtifactRepository for InMemoryArtifactRepo {
         rel_path: &str,
         data: Bytes,
     ) -> Result<()> {
-        self.objects
-            .write()
-            .unwrap()
-            .insert(release_object_key(tenant_id, sha256, rel_path), data);
+        let key = try_release_object_key(tenant_id, sha256, rel_path)?;
+        self.objects.write().unwrap().insert(key, data);
         Ok(())
     }
 
@@ -480,12 +525,8 @@ impl ArtifactRepository for InMemoryArtifactRepo {
         sha256: &str,
         rel_path: &str,
     ) -> Result<Option<Bytes>> {
-        Ok(self
-            .objects
-            .read()
-            .unwrap()
-            .get(&release_object_key(tenant_id, sha256, rel_path))
-            .cloned())
+        let key = try_release_object_key(tenant_id, sha256, rel_path)?;
+        Ok(self.objects.read().unwrap().get(&key).cloned())
     }
 
     async fn list_release_objects(
@@ -494,17 +535,27 @@ impl ArtifactRepository for InMemoryArtifactRepo {
         sha256: &str,
         sub_prefix: &str,
     ) -> Result<Vec<(String, Bytes)>> {
-        let base = release_object_key(tenant_id, sha256, sub_prefix);
+        let base = try_release_object_key(tenant_id, sha256, sub_prefix)?;
         let prefix = if base.ends_with('/') {
             base
         } else {
             format!("{base}/")
         };
         let guard = self.objects.read().unwrap();
-        let mut out: Vec<(String, Bytes)> = guard
-            .iter()
-            .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|rel| (rel.to_string(), v.clone())))
-            .collect();
+        let mut out = Vec::new();
+        for (k, v) in guard.iter() {
+            if let Some(rel) = k.strip_prefix(&prefix) {
+                if validate_release_rel_path(rel).is_err() {
+                    anyhow::bail!("unsafe VFS path in release: '{rel}'");
+                }
+                if out.len() >= MAX_RELEASE_VFS_FILES {
+                    anyhow::bail!(
+                        "release VFS file count exceeds {MAX_RELEASE_VFS_FILES} maximum"
+                    );
+                }
+                out.push((rel.to_string(), v.clone()));
+            }
+        }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
@@ -516,5 +567,34 @@ impl ArtifactRepository for InMemoryArtifactRepo {
         let before = guard.len();
         guard.retain(|k, _| !k.starts_with(&prefix) && k != &legacy);
         Ok(before.saturating_sub(guard.len()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solid_004_release_rel_path_validation() {
+        assert!(validate_release_rel_path("vfs/0/index.html").is_ok());
+        assert!(validate_release_rel_path("manifest.json").is_ok());
+        for bad in [
+            "",
+            "/leading",
+            "trailing/",
+            "vfs/0/../secret",
+            "vfs/0/./file",
+            "vfs\\0\\win",
+            "vfs/0/\x00nul",
+            "vfs/0/\nctrl",
+            "vfs//double",
+        ] {
+            assert!(
+                validate_release_rel_path(bad).is_err(),
+                "path '{bad}' should fail validation"
+            );
+            assert!(try_release_object_key("t1", "abc", bad).is_err());
+        }
+        assert!(try_release_object_key("../escape", "abc", "manifest.json").is_err());
     }
 }

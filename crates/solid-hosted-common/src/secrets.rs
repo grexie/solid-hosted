@@ -22,6 +22,55 @@ pub const ENCRYPTED_SECRET_PREFIX: &str = "enc:v1:";
 const KEK_DOMAIN_SEP: &[u8] = b"solid-hosted:secrets-kek:v1:";
 const AAD_DOMAIN_PREFIX: &str = "solid-hosted:v1:";
 
+/// Explicit dev opt-in allowing control-plane persistence without `SOLID_SECRETS_ENCRYPTION_KEY`.
+/// Production MUST NEVER set this variable (`Grok SOLID-001`).
+pub fn allow_unsealed_secrets_dev() -> bool {
+    std::env::var("SOLID_ALLOW_UNSEALED_SECRETS_DEV").ok().as_deref() == Some("1")
+}
+
+/// Typed representation distinguishing plaintext secrets from AES-256-GCM sealed envelopes
+/// without relying on magic string prefixes (`SOLID-011`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretValue {
+    Plaintext(String),
+    Sealed(String),
+}
+
+impl Drop for SecretValue {
+    fn drop(&mut self) {
+        match self {
+            Self::Plaintext(s) | Self::Sealed(s) => s.zeroize(),
+        }
+    }
+}
+
+impl SecretValue {
+    /// Reconstructs a typed `SecretValue` from a stored field + optional explicit seal flag.
+    /// Legacy records lacking the explicit `sealed` boolean fall back to prefix detection once.
+    pub fn from_stored(value: impl Into<String>, sealed_flag: Option<bool>) -> Self {
+        let s = value.into();
+        let is_sealed = match sealed_flag {
+            Some(flag) => flag,
+            None => s.starts_with(ENCRYPTED_SECRET_PREFIX),
+        };
+        if is_sealed {
+            Self::Sealed(s)
+        } else {
+            Self::Plaintext(s)
+        }
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        matches!(self, Self::Sealed(_))
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Plaintext(s) | Self::Sealed(s) => s.as_str(),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum SecretsCipherError {
     #[error("malformed encrypted secret envelope")]
@@ -76,11 +125,8 @@ impl SecretsCipher {
     }
 
     /// Encrypts `plaintext` with a fresh random 96-bit nonce and `aad_context`-bound AAD.
-    /// Idempotent: already-sealed `"enc:v1:"` values are returned unchanged.
+    /// Never inspects payload prefixes; use `seal_secret` / `SecretValue` for idempotency (`SOLID-011`).
     pub fn seal(&self, aad_context: &str, plaintext: &str) -> Result<String, SecretsCipherError> {
-        if plaintext.starts_with(ENCRYPTED_SECRET_PREFIX) {
-            return Ok(plaintext.to_string());
-        }
         let mut nonce_bytes = [0u8; 12];
         getrandom::getrandom(&mut nonce_bytes).map_err(|_| SecretsCipherError::RngFailed)?;
         let cipher = Aes256Gcm::new_from_slice(&self.key)
@@ -138,19 +184,50 @@ impl SecretsCipher {
         out
     }
 
+    /// Seals a typed `SecretValue` iff it is currently `Plaintext`.
+    pub fn seal_secret(
+        &self,
+        aad_context: &str,
+        value: &SecretValue,
+    ) -> Result<String, SecretsCipherError> {
+        match value {
+            SecretValue::Sealed(ct) => Ok(ct.clone()),
+            SecretValue::Plaintext(pt) => self.seal(aad_context, pt),
+        }
+    }
+
+    /// Unseals a typed `SecretValue` iff it is currently `Sealed`.
+    pub fn unseal_secret(
+        &self,
+        aad_context: &str,
+        value: &SecretValue,
+    ) -> Result<String, SecretsCipherError> {
+        match value {
+            SecretValue::Plaintext(pt) => Ok(pt.clone()),
+            SecretValue::Sealed(ct) => self.unseal(aad_context, ct),
+        }
+    }
+
     /// Returns a clone of `rec` with all secret env vars and BYO S3 `secret_access_key`s sealed.
     pub fn seal_tenant_record(&self, rec: &TenantRecord) -> Result<TenantRecord, SecretsCipherError> {
         let mut out = rec.clone();
         for (k, entry) in out.env_vars.iter_mut() {
             if entry.secret {
                 let ctx = format!("tenant:{}:env:{k}", out.tenant_id);
-                entry.value = self.seal(&ctx, &entry.value)?;
+                let sv = SecretValue::from_stored(entry.value.clone(), entry.value_sealed);
+                entry.value = self.seal_secret(&ctx, &sv)?;
+                entry.value_sealed = Some(true);
             }
         }
         for m in out.storage_mounts.iter_mut() {
             if !m.secret_access_key.is_empty() {
                 let ctx = format!("tenant:{}:s3:{}", out.tenant_id, m.mount_path);
-                m.secret_access_key = self.seal(&ctx, &m.secret_access_key)?;
+                let sv = SecretValue::from_stored(
+                    m.secret_access_key.clone(),
+                    m.secret_access_key_sealed,
+                );
+                m.secret_access_key = self.seal_secret(&ctx, &sv)?;
+                m.secret_access_key_sealed = Some(true);
             }
         }
         Ok(out)
@@ -165,13 +242,20 @@ impl SecretsCipher {
         for (k, entry) in out.env_vars.iter_mut() {
             if entry.secret {
                 let ctx = format!("tenant:{}:env:{k}", out.tenant_id);
-                entry.value = self.unseal(&ctx, &entry.value)?;
+                let sv = SecretValue::from_stored(entry.value.clone(), entry.value_sealed);
+                entry.value = self.unseal_secret(&ctx, &sv)?;
+                entry.value_sealed = Some(false);
             }
         }
         for m in out.storage_mounts.iter_mut() {
             if !m.secret_access_key.is_empty() {
                 let ctx = format!("tenant:{}:s3:{}", out.tenant_id, m.mount_path);
-                m.secret_access_key = self.unseal(&ctx, &m.secret_access_key)?;
+                let sv = SecretValue::from_stored(
+                    m.secret_access_key.clone(),
+                    m.secret_access_key_sealed,
+                );
+                m.secret_access_key = self.unseal_secret(&ctx, &sv)?;
+                m.secret_access_key_sealed = Some(false);
             }
         }
         Ok(out)
@@ -186,7 +270,9 @@ impl SecretsCipher {
         for (k, entry) in out.env_vars.iter_mut() {
             if entry.secret {
                 let ctx = format!("org:{}:env:{k}", out.account_id);
-                entry.value = self.seal(&ctx, &entry.value)?;
+                let sv = SecretValue::from_stored(entry.value.clone(), entry.value_sealed);
+                entry.value = self.seal_secret(&ctx, &sv)?;
+                entry.value_sealed = Some(true);
             }
         }
         Ok(out)
@@ -201,7 +287,9 @@ impl SecretsCipher {
         for (k, entry) in out.env_vars.iter_mut() {
             if entry.secret {
                 let ctx = format!("org:{}:env:{k}", out.account_id);
-                entry.value = self.unseal(&ctx, &entry.value)?;
+                let sv = SecretValue::from_stored(entry.value.clone(), entry.value_sealed);
+                entry.value = self.unseal_secret(&ctx, &sv)?;
+                entry.value_sealed = Some(false);
             }
         }
         Ok(out)
@@ -229,6 +317,7 @@ mod tests {
             EnvVarEntry {
                 value: "https://example.com".to_string(),
                 secret: false,
+                value_sealed: Some(false),
             },
         );
         rec.env_vars.insert(
@@ -236,6 +325,15 @@ mod tests {
             EnvVarEntry {
                 value: "super-secret-value-42".to_string(),
                 secret: true,
+                value_sealed: Some(false),
+            },
+        );
+        rec.env_vars.insert(
+            "PREFIX_COLLISION_SECRET".to_string(),
+            EnvVarEntry {
+                value: "enc:v1:user-literal-secret".to_string(),
+                secret: true,
+                value_sealed: Some(false),
             },
         );
         rec.storage_mounts.push(S3MountConfig {
@@ -246,6 +344,7 @@ mod tests {
             region: "eu-west-1".to_string(),
             access_key_id: "AKIAEXAMPLE".to_string(),
             secret_access_key: "byo-s3-secret-key-99".to_string(),
+            secret_access_key_sealed: Some(false),
             force_path_style: false,
             readonly: false,
         });
@@ -255,22 +354,42 @@ mod tests {
         assert!(sealed.env_vars["DB_PASSWORD"]
             .value
             .starts_with(ENCRYPTED_SECRET_PREFIX));
+        assert_eq!(sealed.env_vars["DB_PASSWORD"].value_sealed, Some(true));
         assert!(!sealed.env_vars["DB_PASSWORD"]
             .value
             .contains("super-secret-value-42"));
+        assert_ne!(
+            sealed.env_vars["PREFIX_COLLISION_SECRET"].value,
+            "enc:v1:user-literal-secret"
+        );
         assert!(sealed.storage_mounts[0]
             .secret_access_key
             .starts_with(ENCRYPTED_SECRET_PREFIX));
+        assert_eq!(
+            sealed.storage_mounts[0].secret_access_key_sealed,
+            Some(true)
+        );
         assert!(!sealed.storage_mounts[0]
             .secret_access_key
             .contains("byo-s3-secret-key-99"));
 
-        // Round-trip unseal restores exact plaintext.
+        // Round-trip unseal restores exact plaintext, including secrets beginning with `enc:v1:`.
         let unsealed = cipher.unseal_tenant_record(&sealed).unwrap();
         assert_eq!(unsealed.env_vars["DB_PASSWORD"].value, "super-secret-value-42");
         assert_eq!(
+            unsealed.env_vars["PREFIX_COLLISION_SECRET"].value,
+            "enc:v1:user-literal-secret"
+        );
+        assert_eq!(
             unsealed.storage_mounts[0].secret_access_key,
             "byo-s3-secret-key-99"
+        );
+
+        // Sealing again when already sealed is a no-op via SecretValue::Sealed (`SOLID-011`).
+        let resealed = cipher.seal_tenant_record(&sealed).unwrap();
+        assert_eq!(
+            resealed.env_vars["PREFIX_COLLISION_SECRET"].value,
+            sealed.env_vars["PREFIX_COLLISION_SECRET"].value
         );
 
         // Cross-tenant ciphertext swap MUST fail AAD authentication!
@@ -282,8 +401,10 @@ mod tests {
         let wrong_cipher = SecretsCipher::from_key_material("different-master-key").unwrap();
         assert!(wrong_cipher.unseal_tenant_record(&sealed).is_err());
 
-        // Legacy plaintext rows remain readable for zero-downtime migration.
-        let legacy_unsealed = cipher.unseal_tenant_record(&rec).unwrap();
+        // Legacy plaintext rows without explicit `value_sealed` remain readable (`Some(None)`).
+        let mut legacy = rec.clone();
+        legacy.env_vars.remove("PREFIX_COLLISION_SECRET");
+        let legacy_unsealed = cipher.unseal_tenant_record(&legacy).unwrap();
         assert_eq!(
             legacy_unsealed.env_vars["DB_PASSWORD"].value,
             "super-secret-value-42"

@@ -176,6 +176,22 @@ pub struct PlaygroundHost {
     modules: HashMap<String, Component>,
 }
 
+/// Returns `true` only if `[playground]` execution is explicitly allowlisted for `tenant_id`
+/// via `SOLID_PLAYGROUND_ALLOWLIST` (comma-separated tenant IDs, or `*` for dev) (`SOLID-013`).
+pub fn is_playground_allowed_for_tenant(tenant_id: &str) -> bool {
+    let raw = std::env::var("SOLID_PLAYGROUND_ALLOWLIST")
+        .ok()
+        .or_else(|| std::env::var("SOLID_PLAYGROUND_ALLOWED_TENANTS").ok())
+        .unwrap_or_default();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed == "*" || (!trimmed.is_empty() && trimmed == tenant_id) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Clamps untrusted `[playground]` manifest limits strictly against the tenant's `TierQuotas` (SOLID-010).
 pub fn clamp_playground_config(
     mut config: PlaygroundSection,

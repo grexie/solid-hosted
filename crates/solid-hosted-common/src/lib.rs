@@ -9,12 +9,16 @@ pub mod cloudflare;
 pub mod names;
 pub mod secrets;
 pub mod stack;
-pub use secrets::{SecretsCipher, SecretsCipherError, ENCRYPTED_SECRET_PREFIX};
+pub use secrets::{
+    allow_unsealed_secrets_dev, SecretValue, SecretsCipher, SecretsCipherError,
+    ENCRYPTED_SECRET_PREFIX,
+};
 pub use billing::{
-    render_env_views, AccountRecord, AccountStore, AuthContext, BasePackagePricing, BillingMode,
-    EnvVarEntry, EnvVarView, McpTokenRecord, OrgRole, OrgUser, PasskeyCredential, PasskeyInvite,
-    PaygPricing, PricingCatalog, SessionRecord, BASE_APP_ANNUAL_USD_CENTS,
-    BASE_APP_MONTHLY_MIN_APPS, BASE_APP_MONTHLY_USD_CENTS, MICROCENTS_PER_USD,
+    now_epoch_s, render_env_views, AccountRecord, AccountStore, AuthContext, BasePackagePricing,
+    BillingMode, EnvVarEntry, EnvVarView, McpTokenRecord, OrgRole, OrgUser, PasskeyCredential,
+    PasskeyInvite, PaygPricing, PricingCatalog, SessionRecord, ALL_SUPPORTED_OAUTH_SCOPES,
+    BASE_APP_ANNUAL_USD_CENTS, BASE_APP_MONTHLY_MIN_APPS, BASE_APP_MONTHLY_USD_CENTS,
+    DEFAULT_MCP_TOKEN_TTL_SECS, DEFAULT_SESSION_TTL_SECS, MICROCENTS_PER_USD,
 };
 pub use cloudflare::{
     is_reserved_platform_hostname, CloudflareSaasConfig, CloudflareSaasError, CloudflareSaasState,
@@ -189,6 +193,8 @@ pub struct S3MountConfig {
     pub region: String,
     pub access_key_id: String,
     pub secret_access_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_access_key_sealed: Option<bool>,
     #[serde(default)]
     pub force_path_style: bool,
     #[serde(default)]
@@ -266,6 +272,9 @@ pub struct TenantRecord {
     pub allow_egress_tunnel: bool,
     /// Total egress bytes already consumed in the current billing period.
     pub period_egress_bytes: u64,
+    /// Total Wasm fuel already consumed in the current billing period.
+    #[serde(default)]
+    pub period_fuel_consumed: u64,
     /// Optional Passkey organisation ID owning this app (`org_...`).
     #[serde(default)]
     pub owner_account_id: Option<String>,
@@ -314,6 +323,7 @@ impl Default for TenantRecord {
             debug_token: String::new(),
             allow_egress_tunnel: false,
             period_egress_bytes: 0,
+            period_fuel_consumed: 0,
             owner_account_id: None,
             storage_mounts: Vec::new(),
             env_vars: std::collections::BTreeMap::new(),
@@ -460,14 +470,29 @@ impl TenantRegistry {
 
     /// Reconciles the in-memory registry against the authoritative control-plane tenant list,
     /// removing tenants deleted by other replicas and refreshing domain pointers atomically
-    /// without allowing a duplicate record to overwrite an earlier tenant's binding.
+    /// without allowing a duplicate record to overwrite an earlier tenant's binding or letting
+    /// stale control-plane clones reset locally metered counters (`SOLID-007`).
     pub fn reconcile_tenants(&self, mut live: Vec<TenantRecord>) {
         live.sort_by(|a, b| a.tenant_id.cmp(&b.tenant_id));
         let mut tmap = self.tenants.write().unwrap();
         let mut dmap = self.domain_index.write().unwrap();
-        tmap.clear();
+        let prev_map = std::mem::take(&mut *tmap);
         dmap.clear();
-        for record in live {
+        for mut record in live {
+            if let Some(prev) = prev_map.get(&record.tenant_id) {
+                record.period_egress_bytes =
+                    record.period_egress_bytes.max(prev.period_egress_bytes);
+                record.period_fuel_consumed =
+                    record.period_fuel_consumed.max(prev.period_fuel_consumed);
+                if record.owner_account_id.is_none() {
+                    record.prepaid_microcents =
+                        record.prepaid_microcents.min(prev.prepaid_microcents);
+                }
+                if record.db_storage_billing_month == prev.db_storage_billing_month {
+                    record.db_storage_mb_billed =
+                        record.db_storage_mb_billed.max(prev.db_storage_mb_billed);
+                }
+            }
             for d in &record.domains {
                 let clean = normalize_domain_key(d);
                 if !clean.is_empty() {
@@ -595,6 +620,72 @@ impl TenantRegistry {
         bytes: u64,
     ) -> Result<u64, BillingError> {
         self.authorize_and_charge_egress_with_org(tenant_id, bytes, None)
+    }
+
+    /// Charges metered fuel + DynamoDB RCU/WCU usage (included 50M fuel/mo allowance first for fuel,
+    /// then org/tenant prepaid credits) (`SOLID-007`).
+    pub fn authorize_and_charge_compute_with_org(
+        &self,
+        tenant_id: &str,
+        fuel: u64,
+        rcu: f64,
+        wcu: f64,
+        accounts: Option<&AccountStore>,
+    ) -> Result<u64, BillingError> {
+        const INCLUDED_FUEL_PER_MONTH: u64 = 50_000_000;
+        let mut tmap = self.tenants.write().unwrap();
+        let rec = tmap
+            .get_mut(tenant_id)
+            .ok_or_else(|| BillingError::TenantNotFound(tenant_id.to_string()))?;
+        if !rec.subscription_active {
+            return Err(BillingError::PaymentRequired(tenant_id.to_string()));
+        }
+        let quotas = rec.tier.quotas();
+        let prev_fuel = rec.period_fuel_consumed;
+        let next_fuel = prev_fuel.saturating_add(fuel);
+        let overage_fuel = next_fuel
+            .saturating_sub(INCLUDED_FUEL_PER_MONTH)
+            .saturating_sub(prev_fuel.saturating_sub(INCLUDED_FUEL_PER_MONTH));
+
+        let fuel_cost = if overage_fuel > 0 {
+            let units = overage_fuel.div_ceil(1_000_000);
+            units.saturating_mul(quotas.microcents_per_1m_fuel)
+        } else {
+            0
+        };
+        let rcu_cost = (rcu.max(0.0).ceil() as u64).saturating_mul(quotas.microcents_per_rcu);
+        let wcu_cost = (wcu.max(0.0).ceil() as u64).saturating_mul(quotas.microcents_per_wcu);
+        let cost = fuel_cost.saturating_add(rcu_cost).saturating_add(wcu_cost);
+
+        if cost > 0 {
+            if let (Some(acc_store), Some(org_id)) = (accounts, rec.owner_account_id.as_deref()) {
+                acc_store.charge_org_overage(org_id, cost).map_err(|_| {
+                    BillingError::PaymentRequired(format!(
+                        "{tenant_id}: compute/db allowance exhausted and insufficient org prepaid balance"
+                    ))
+                })?;
+            } else {
+                if rec.prepaid_microcents < cost {
+                    return Err(BillingError::PaymentRequired(format!(
+                        "{tenant_id}: compute/db allowance exhausted and insufficient prepaid balance"
+                    )));
+                }
+                rec.prepaid_microcents -= cost;
+            }
+        }
+        rec.period_fuel_consumed = next_fuel;
+
+        if cost > 0 {
+            let mut deltas = self.pending_deltas.lock().unwrap();
+            let d = deltas
+                .entry(tenant_id.to_string())
+                .or_insert_with(|| UsageDelta {
+                    tenant_id: tenant_id.to_string(),
+                    ..Default::default()
+                });
+            d.microcents_charged = d.microcents_charged.saturating_add(cost);
+        }
+        Ok(cost)
     }
 
     /// Records metered `solid:db` storage volume (in bytes & MB/month) and draws overage charges

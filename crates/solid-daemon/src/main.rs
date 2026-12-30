@@ -79,6 +79,7 @@ async fn main() -> Result<()> {
         let ctrl_table = std::env::var("SOLID_CONTROL_TABLE")
             .unwrap_or_else(|_| "solid-hosted-control".to_string());
         let control = ControlPlaneStore::new(ddb.clone(), ctrl_table);
+        control.require_secrets_cipher()?;
         let mut loaded = None;
         for attempt in 1..=8u32 {
             match control.load_all_tenants().await {

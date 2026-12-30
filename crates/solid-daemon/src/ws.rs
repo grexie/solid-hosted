@@ -215,7 +215,18 @@ impl WsHub {
             .collect()
     }
 
+    pub fn is_frame_within_limit(frame: &OutboundWsFrame) -> bool {
+        match frame {
+            OutboundWsFrame::Text(b) | OutboundWsFrame::Binary(b) => b.len() <= MAX_WS_FRAME_BYTES,
+            OutboundWsFrame::Pong(b) => b.len() <= 125,
+            OutboundWsFrame::Close(_, _) => true,
+        }
+    }
+
     pub fn send_to(&self, tenant_id: &str, conn_id: &str, frame: OutboundWsFrame) -> bool {
+        if !Self::is_frame_within_limit(&frame) {
+            return false;
+        }
         let map = self.connections.read().unwrap();
         if let Some(entry) = map.get(tenant_id).and_then(|m| m.get(conn_id)) {
             return entry.tx.try_send(frame).is_ok();
@@ -225,6 +236,9 @@ impl WsHub {
 
     /// Sends `frame` to every active connection of `tenant_id` tagged with exact `key`.
     pub fn send_to_key(&self, tenant_id: &str, key: &str, frame: OutboundWsFrame) -> usize {
+        if !Self::is_frame_within_limit(&frame) {
+            return 0;
+        }
         let map = self.connections.read().unwrap();
         let Some(tmap) = map.get(tenant_id) else {
             return 0;
@@ -239,6 +253,9 @@ impl WsHub {
     }
 
     pub fn broadcast(&self, tenant_id: &str, frame: OutboundWsFrame) -> usize {
+        if !Self::is_frame_within_limit(&frame) {
+            return 0;
+        }
         let map = self.connections.read().unwrap();
         let Some(tmap) = map.get(tenant_id) else {
             return 0;
@@ -614,6 +631,14 @@ impl WsHub {
                 )
             }
             ("POST", "/v1/internal/ws/send") => {
+                if body.len() > MAX_WS_FRAME_BYTES {
+                    return (
+                        413,
+                        serde_json::json!({ "error": "WS frame exceeds 512 KiB cap" })
+                            .to_string()
+                            .into_bytes(),
+                    );
+                }
                 let is_bin = params
                     .get("opcode")
                     .map(|s| s.eq_ignore_ascii_case("binary"))
@@ -636,6 +661,14 @@ impl WsHub {
                 )
             }
             ("POST", "/v1/internal/ws/request") => {
+                if body.len() > MAX_WS_FRAME_BYTES {
+                    return (
+                        413,
+                        serde_json::json!({ "error": "WS request frame exceeds 512 KiB cap" })
+                            .to_string()
+                            .into_bytes(),
+                    );
+                }
                 let Some(key) = params.get("key").filter(|k| !k.is_empty()) else {
                     return (
                         400,
@@ -885,6 +918,12 @@ impl NetworkTunnel for WsControlTunnel {
                 ))
             }
             ("POST", "/v1/send") => {
+                if req.body.len() > MAX_WS_FRAME_BYTES {
+                    return Ok(Self::json_response(
+                        413,
+                        serde_json::json!({ "error": "WS frame exceeds 512 KiB cap" }),
+                    ));
+                }
                 let is_bin = params
                     .get("opcode")
                     .map(|s| s.eq_ignore_ascii_case("binary"))
@@ -910,6 +949,12 @@ impl NetworkTunnel for WsControlTunnel {
                 Ok(Self::json_response(200, serde_json::json!({ "sent": sent })))
             }
             ("POST", "/v1/request") => {
+                if req.body.len() > MAX_WS_FRAME_BYTES {
+                    return Ok(Self::json_response(
+                        413,
+                        serde_json::json!({ "error": "WS request frame exceeds 512 KiB cap" }),
+                    ));
+                }
                 let Some(key) = params.get("key").filter(|k| !k.is_empty()) else {
                     return Ok(Self::json_response(
                         400,
@@ -1382,7 +1427,7 @@ async fn run_ws_connection(
             .await
             .map(|b| b.to_bytes().to_vec())
             .unwrap_or_default();
-        if st < 400 && !body.is_empty() {
+        if st < 400 && !body.is_empty() && body.len() <= MAX_WS_FRAME_BYTES {
             let out_frame = if msg_opcode == 0x1 {
                 OutboundWsFrame::Text(body)
             } else {

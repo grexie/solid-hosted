@@ -17,7 +17,7 @@
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::client::legacy::Client;
@@ -263,17 +263,17 @@ impl NetworkTunnel for StackVnetTunnel {
                         .header("content-type", "application/json")
                         .header(VNET_AUTH_HEADER, shared_secret)
                         .body(Full::new(Bytes::from(serde_json::to_vec(&route_req)?)))?;
-                    let resp = client
-                        .request(http_req)
-                        .await
-                        .context("central solid-vnet router unreachable")?;
+                    let resp = tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        client.request(http_req),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("central solid-vnet router timed out"))?
+                    .context("central solid-vnet router unreachable")?;
                     if !resp.status().is_success() {
                         let status = resp.status();
-                        let err_body = resp
-                            .into_body()
-                            .collect()
+                        let err_body = collect_body_with_limit(resp.into_body(), 16 * 1024)
                             .await
-                            .map(|b| b.to_bytes())
                             .unwrap_or_default();
                         bail!(
                             "solid-vnet router rejected request (HTTP {status}): {}",
@@ -343,9 +343,7 @@ impl StackVnetRouter {
     pub async fn sync_from_control_plane(&self) {
         if let Some(store) = &self.control_store {
             if let Ok(list) = store.load_all_stacks().await {
-                for s in list {
-                    self.stacks.upsert_stack(s);
-                }
+                self.stacks.reconcile_stacks(list);
             }
         }
     }
@@ -424,10 +422,13 @@ impl StackVnetRouter {
 
         let http_req = builder.body(Full::new(Bytes::from(decoded_body)))?;
         let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
-        let resp = client
-            .request(http_req)
-            .await
-            .with_context(|| format!("upstream solid-daemon unreachable at {target_url}"))?;
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            client.request(http_req),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("upstream solid-daemon timed out at {target_url}"))?
+        .with_context(|| format!("upstream solid-daemon unreachable at {target_url}"))?;
 
         let status = resp.status().as_u16();
         let headers: Vec<(String, String)> = resp

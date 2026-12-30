@@ -72,6 +72,23 @@ pub struct VerifiedStripeCredit {
     pub stripe_customer_id: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub enum StripeWebhookAction {
+    Credit(VerifiedStripeCredit),
+    RevokeSubscription {
+        event_id: String,
+        account_id: Option<String>,
+        stripe_customer_id: Option<String>,
+        slots_to_remove: Option<u32>,
+    },
+    Refund {
+        event_id: String,
+        account_id: Option<String>,
+        stripe_customer_id: Option<String>,
+        refund_microcents: u64,
+    },
+}
+
 impl StripeClient {
     pub fn new(
         secret_key: Option<String>,
@@ -265,6 +282,21 @@ impl StripeClient {
         verify_stripe_signature(secret, sig_header, raw_body)?;
         parse_stripe_webhook_event(raw_body)
     }
+
+    /// Verifies `Stripe-Signature` HMAC-SHA256 and returns the full lifecycle webhook action
+    /// (checkout credits/slots, subscription cancellation, payment failure, or refund) (`SOLID-007`).
+    pub fn verify_webhook_action(
+        &self,
+        sig_header: &str,
+        raw_body: &[u8],
+    ) -> Result<Option<StripeWebhookAction>> {
+        let secret = self
+            .webhook_secret
+            .as_deref()
+            .ok_or_else(|| anyhow!("STRIPE_WEBHOOK_SECRET not configured"))?;
+        verify_stripe_signature(secret, sig_header, raw_body)?;
+        parse_stripe_webhook_action(raw_body)
+    }
 }
 
 pub fn verify_stripe_signature(secret: &str, sig_header: &str, raw_body: &[u8]) -> Result<()> {
@@ -317,6 +349,13 @@ pub fn verify_stripe_signature_at(
 }
 
 pub fn parse_stripe_webhook_event(raw_body: &[u8]) -> Result<Option<VerifiedStripeCredit>> {
+    match parse_stripe_webhook_action(raw_body)? {
+        Some(StripeWebhookAction::Credit(c)) => Ok(Some(c)),
+        _ => Ok(None),
+    }
+}
+
+pub fn parse_stripe_webhook_action(raw_body: &[u8]) -> Result<Option<StripeWebhookAction>> {
     let ev: serde_json::Value = serde_json::from_slice(raw_body)?;
     let event_id = ev["id"]
         .as_str()
@@ -325,49 +364,123 @@ pub fn parse_stripe_webhook_event(raw_body: &[u8]) -> Result<Option<VerifiedStri
         .ok_or_else(|| anyhow!("Stripe event missing id"))?
         .to_string();
     let kind = ev["type"].as_str().unwrap_or("");
-    if kind != "checkout.session.completed" {
-        return Ok(None);
-    }
     let obj = &ev["data"]["object"];
-    // SOLID-013: Strictly require payment_status == "paid" before granting slots or prepaid credits!
-    let payment_status = obj["payment_status"].as_str().unwrap_or("");
-    if payment_status != "paid" {
-        return Ok(None);
-    }
     let meta = &obj["metadata"];
-    let account_id = meta["account_id"]
-        .as_str()
-        .or_else(|| obj["client_reference_id"].as_str())
-        .ok_or_else(|| anyhow!("Stripe checkout event missing account_id"))?
-        .to_string();
-    let customer = obj["customer"].as_str().map(|s| s.to_string());
-    let purchase_kind = meta["kind"].as_str().unwrap_or("");
 
-    let (add_app_slots, add_microcents) = match purchase_kind {
-        "base_apps" => {
-            let slots: u32 = meta["app_count"]
+    match kind {
+        "checkout.session.completed" => {
+            // SOLID-013: Strictly require payment_status == "paid" before granting slots or prepaid credits!
+            let payment_status = obj["payment_status"].as_str().unwrap_or("");
+            if payment_status != "paid" {
+                return Ok(None);
+            }
+            if let Some(currency) = obj["currency"].as_str() {
+                if !currency.eq_ignore_ascii_case("usd") {
+                    bail!("Stripe checkout currency must be USD (got '{currency}')");
+                }
+            }
+            let account_id = meta["account_id"]
                 .as_str()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1);
-            (slots, 0)
-        }
-        "credits" => {
-            let usd: u64 = meta["amount_usd"]
-                .as_str()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            (0, usd.saturating_mul(MICROCENTS_PER_USD))
-        }
-        _ => (0, 0),
-    };
+                .or_else(|| obj["client_reference_id"].as_str())
+                .ok_or_else(|| anyhow!("Stripe checkout event missing account_id"))?
+                .to_string();
+            let customer = obj["customer"].as_str().map(|s| s.to_string());
+            let purchase_kind = meta["kind"].as_str().unwrap_or("");
+            let amount_total_cents = obj["amount_total"].as_u64();
 
-    Ok(Some(VerifiedStripeCredit {
-        event_id,
-        account_id,
-        add_app_slots,
-        add_microcents,
-        stripe_customer_id: customer,
-    }))
+            let (add_app_slots, add_microcents) = match purchase_kind {
+                "base_apps" => {
+                    let slots: u32 = meta["app_count"]
+                        .as_str()
+                        .and_then(|s| s.parse().ok())
+                        .ok_or_else(|| anyhow!("Stripe base_apps event missing app_count"))?;
+                    if slots == 0 {
+                        bail!("Stripe base_apps event app_count must be > 0");
+                    }
+                    if let Some(total_cents) = amount_total_cents {
+                        let min_cents = (slots as u64).saturating_mul(BASE_APP_MONTHLY_USD_CENTS);
+                        if total_cents < min_cents {
+                            bail!("Stripe amount_total ({total_cents}c) below minimum expected ({min_cents}c)");
+                        }
+                    }
+                    (slots, 0)
+                }
+                "credits" => {
+                    let usd: u64 = meta["amount_usd"]
+                        .as_str()
+                        .and_then(|s| s.parse().ok())
+                        .ok_or_else(|| anyhow!("Stripe credits event missing amount_usd"))?;
+                    if usd == 0 {
+                        bail!("Stripe credits event amount_usd must be > 0");
+                    }
+                    if let Some(total_cents) = amount_total_cents {
+                        let expected_cents = usd.saturating_mul(100);
+                        if total_cents < expected_cents {
+                            bail!("Stripe amount_total ({total_cents}c) below expected ({expected_cents}c)");
+                        }
+                    }
+                    (0, usd.saturating_mul(MICROCENTS_PER_USD))
+                }
+                _ => (0, 0),
+            };
+
+            Ok(Some(StripeWebhookAction::Credit(VerifiedStripeCredit {
+                event_id,
+                account_id,
+                add_app_slots,
+                add_microcents,
+                stripe_customer_id: customer,
+            })))
+        }
+        "customer.subscription.deleted" => {
+            let account_id = meta["account_id"].as_str().map(|s| s.to_string());
+            let customer = obj["customer"].as_str().map(|s| s.to_string());
+            let slots_to_remove = meta["app_count"]
+                .as_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|n| *n > 0);
+            Ok(Some(StripeWebhookAction::RevokeSubscription {
+                event_id,
+                account_id,
+                stripe_customer_id: customer,
+                slots_to_remove,
+            }))
+        }
+        "invoice.payment_failed" => {
+            let account_id = meta["account_id"]
+                .as_str()
+                .or_else(|| obj["subscription_details"]["metadata"]["account_id"].as_str())
+                .map(|s| s.to_string());
+            let customer = obj["customer"].as_str().map(|s| s.to_string());
+            Ok(Some(StripeWebhookAction::RevokeSubscription {
+                event_id,
+                account_id,
+                stripe_customer_id: customer,
+                slots_to_remove: None,
+            }))
+        }
+        "charge.refunded" => {
+            if let Some(currency) = obj["currency"].as_str() {
+                if !currency.eq_ignore_ascii_case("usd") {
+                    return Ok(None);
+                }
+            }
+            let refunded_cents = obj["amount_refunded"].as_u64().unwrap_or(0);
+            if refunded_cents == 0 {
+                return Ok(None);
+            }
+            let account_id = meta["account_id"].as_str().map(|s| s.to_string());
+            let customer = obj["customer"].as_str().map(|s| s.to_string());
+            let refund_microcents = refunded_cents.saturating_mul(MICROCENTS_PER_USD / 100);
+            Ok(Some(StripeWebhookAction::Refund {
+                event_id,
+                account_id,
+                stripe_customer_id: customer,
+                refund_microcents,
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 async fn stripe_https_post(path: &str, secret_key: &str, form_body: &str) -> Result<(u16, Vec<u8>)> {
@@ -539,5 +652,44 @@ mod tests {
         })
         .to_string();
         assert!(parse_stripe_webhook_event(unpaid.as_bytes()).unwrap().is_none());
+
+        // Non-USD or underpaid checkout session is rejected (`SOLID-007`).
+        let bad_currency = serde_json::json!({
+            "id": "evt_eur",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "payment_status": "paid",
+                    "currency": "eur",
+                    "amount_total": 2500,
+                    "metadata": { "account_id": "acc_abc", "kind": "credits", "amount_usd": "25" }
+                }
+            }
+        })
+        .to_string();
+        assert!(parse_stripe_webhook_action(bad_currency.as_bytes()).is_err());
+
+        // Subscription deleted & charge refunded events parse into lifecycle revocation actions (`SOLID-007`).
+        let sub_del = serde_json::json!({
+            "id": "evt_sub_del",
+            "type": "customer.subscription.deleted",
+            "data": { "object": { "customer": "cus_solid_1", "metadata": { "account_id": "acc_abc", "app_count": "2" } } }
+        })
+        .to_string();
+        assert!(matches!(
+            parse_stripe_webhook_action(sub_del.as_bytes()).unwrap(),
+            Some(StripeWebhookAction::RevokeSubscription { slots_to_remove: Some(2), .. })
+        ));
+
+        let refund = serde_json::json!({
+            "id": "evt_ref",
+            "type": "charge.refunded",
+            "data": { "object": { "customer": "cus_solid_1", "currency": "usd", "amount_refunded": 500 } }
+        })
+        .to_string();
+        assert!(matches!(
+            parse_stripe_webhook_action(refund.as_bytes()).unwrap(),
+            Some(StripeWebhookAction::Refund { refund_microcents, .. }) if refund_microcents == 5 * MICROCENTS_PER_USD
+        ));
     }
 }

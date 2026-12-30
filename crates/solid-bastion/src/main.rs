@@ -195,6 +195,47 @@ fn generate_self_signed_fallback(domains: &[String]) -> Result<Arc<CertifiedKey>
     Ok(Arc::new(CertifiedKey::new(vec![cert_der], signing_key)))
 }
 
+fn validate_egress_shared_secret(raw: Option<&str>) -> Result<String> {
+    let secret = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("fatal: EGRESS_SHARED_SECRET must be set"))?;
+    if secret == "change-me-bastion-egress-secret"
+        || secret.eq_ignore_ascii_case("UNSET")
+        || secret.len() < 16
+    {
+        anyhow::bail!(
+            "fatal: EGRESS_SHARED_SECRET must be a strong non-placeholder secret (>= 16 chars)"
+        );
+    }
+    Ok(secret.to_string())
+}
+
+fn normalize_host_without_port(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.starts_with('[') {
+        trimmed
+            .split(']')
+            .next()
+            .map(|s| format!("{s}]"))
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    } else {
+        trimmed
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    }
+}
+
+fn host_matches_sni(host_hdr: &str, sni: &str) -> bool {
+    let sni_clean = normalize_host_without_port(sni);
+    let host_clean = normalize_host_without_port(host_hdr);
+    !sni_clean.is_empty() && !host_clean.is_empty() && sni_clean == host_clean
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -215,8 +256,8 @@ async fn main() -> Result<()> {
     let egress_bind: SocketAddr = std::env::var("EGRESS_BIND")
         .unwrap_or_else(|_| "0.0.0.0:8444".to_string())
         .parse()?;
-    let egress_secret = std::env::var("EGRESS_SHARED_SECRET")
-        .unwrap_or_else(|_| "change-me-bastion-egress-secret".to_string());
+    let egress_env = std::env::var("EGRESS_SHARED_SECRET").ok();
+    let egress_secret = validate_egress_shared_secret(egress_env.as_deref())?;
 
     // When Cloudflare for SaaS terminates SNI directly into the auto-scaling ECS ALB,
     // `solid-bastion` runs in dedicated external egress-only mode (`EGRESS_ONLY=true`).
@@ -392,6 +433,17 @@ async fn forward_to_fargate(
         .unwrap_or(sni)
         .to_string();
 
+    // SOLID-012: Prevent HTTP/1.1 virtual-host domain fronting by requiring `Host == TLS SNI`.
+    if !host_matches_sni(&host_hdr, sni) {
+        return hyper::Response::builder()
+            .status(421)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"error":"Host header does not match TLS SNI (421 Misdirected Request)"}"#,
+            )))
+            .unwrap();
+    }
+
     let mut out_builder = http::Request::builder()
         .method(method)
         .uri(format!("{}{}", upstream_base.trim_end_matches('/'), pq))
@@ -428,8 +480,15 @@ async fn forward_to_fargate(
         }
     };
 
-    match client.request(out_req).await {
-        Ok(resp) => {
+    match tokio::time::timeout(std::time::Duration::from_secs(30), client.request(out_req)).await {
+        Err(_) => hyper::Response::builder()
+            .status(504)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"error":"upstream solid-daemon timed out"}"#,
+            )))
+            .unwrap(),
+        Ok(Ok(resp)) => {
             let status = resp.status();
             let headers = resp.headers().clone();
             let bytes = collect_body_with_limit(resp.into_body(), MAX_INGRESS_BODY_BYTES)
@@ -443,7 +502,7 @@ async fn forward_to_fargate(
             }
             b.body(Full::new(bytes)).unwrap()
         }
-        Err(e) => hyper::Response::builder()
+        Ok(Err(e)) => hyper::Response::builder()
             .status(502)
             .header("content-type", "application/json")
             .body(Full::new(Bytes::from(
@@ -709,5 +768,20 @@ mod tests {
         assert!(!verify_egress_auth("", ""));
         assert!(!verify_egress_auth("wrong", "secret"));
         assert!(verify_egress_auth("secret-value", "secret-value"));
+    }
+
+    #[test]
+    fn bastion_fails_closed_on_placeholder_secret_and_enforces_host_sni() {
+        assert!(validate_egress_shared_secret(None).is_err());
+        assert!(validate_egress_shared_secret(Some("")).is_err());
+        assert!(validate_egress_shared_secret(Some("change-me-bastion-egress-secret")).is_err());
+        assert!(validate_egress_shared_secret(Some("UNSET")).is_err());
+        assert!(validate_egress_shared_secret(Some("too-short")).is_err());
+        assert!(validate_egress_shared_secret(Some("strong-random-egress-secret-32b")).is_ok());
+
+        assert!(host_matches_sni("app.solid.grexie.com:443", "app.solid.grexie.com"));
+        assert!(host_matches_sni("APP.SOLID.GREXIE.COM.", "app.solid.grexie.com"));
+        assert!(!host_matches_sni("evil.solid.grexie.com", "app.solid.grexie.com"));
+        assert!(!host_matches_sni("app.solid.grexie.com", ""));
     }
 }

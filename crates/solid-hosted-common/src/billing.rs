@@ -16,10 +16,38 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 pub const MICROCENTS_PER_USD: u64 = 100_000_000; // $1.00 = 100,000,000 microcents
 pub const BASE_APP_ANNUAL_USD_CENTS: u64 = 1_000; // $10.00 / year / app
 pub const BASE_APP_MONTHLY_USD_CENTS: u64 = 100; // $1.00 / month / app
 pub const BASE_APP_MONTHLY_MIN_APPS: u32 = 5; // Minimum 5 apps ($5/mo) on monthly billing
+pub const DEFAULT_SESSION_TTL_SECS: u64 = 2_592_000; // 30 days
+pub const DEFAULT_MCP_TOKEN_TTL_SECS: u64 = 2_592_000; // 30 days
+
+pub fn now_epoch_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub const ALL_SUPPORTED_OAUTH_SCOPES: &[&str] = &[
+    "apps:read",
+    "apps:write",
+    "apps:deploy",
+    "env:app",
+    "env:org",
+    "storage:write",
+    "domains:write",
+    "users:manage",
+    "debug:read",
+    "billing:checkout",
+];
+
+fn default_auth_epoch() -> u64 {
+    1
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +98,9 @@ pub struct EnvVarEntry {
     pub value: String,
     #[serde(default)]
     pub secret: bool,
+    /// Explicit encryption state flag (`Some(false)` = plaintext, `Some(true)` = AES-256-GCM envelope).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_sealed: Option<bool>,
 }
 
 impl Drop for EnvVarEntry {
@@ -159,6 +190,9 @@ pub struct OrgUser {
     pub role: OrgRole,
     pub enabled: bool,
     pub created_at_epoch_s: u64,
+    /// Monotonic authentication epoch bumped on passkey reset or revocation (`SOLID-005`).
+    #[serde(default = "default_auth_epoch")]
+    pub auth_epoch: u64,
 }
 
 /// One-time secure Passkey invite/reset link issued by an Owner or Manager.
@@ -194,6 +228,10 @@ pub struct SessionRecord {
     pub token_sha256: String,
     pub org_id: String,
     pub user_id: String,
+    #[serde(default = "default_auth_epoch")]
+    pub auth_epoch: u64,
+    #[serde(default)]
+    pub expires_at_epoch_s: u64,
 }
 
 /// Scoped bearer token minted by a Passkey-authenticated user for AI agents calling `/mcp`.
@@ -208,6 +246,10 @@ pub struct McpTokenRecord {
     pub scopes: Vec<String>,
     pub created_at_epoch_s: u64,
     pub revoked: bool,
+    #[serde(default = "default_auth_epoch")]
+    pub auth_epoch: u64,
+    #[serde(default)]
+    pub expires_at_epoch_s: u64,
 }
 
 /// Authenticated caller context resolved from either a Passkey session cookie or a user MCP token.
@@ -215,6 +257,20 @@ pub struct McpTokenRecord {
 pub struct AuthContext {
     pub org: AccountRecord,
     pub user: OrgUser,
+    /// `None` for interactive browser Passkey sessions (full user role access);
+    /// `Some(scopes)` for Bearer MCP / OAuth tokens (`SOLID-005`).
+    pub scopes: Option<Vec<String>>,
+}
+
+impl AuthContext {
+    pub fn has_scope(&self, required: &str) -> bool {
+        match &self.scopes {
+            None => true,
+            Some(list) => list
+                .iter()
+                .any(|s| s == "*" || s == "full" || s == "mcp:full" || s == required),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,6 +425,9 @@ impl AccountStore {
     pub fn consume_invite(&self, token: &str) -> Option<PasskeyInvite> {
         let mut map = self.invites.write().unwrap();
         let inv = map.get_mut(token)?;
+        if inv.consumed || now_epoch_s() > inv.expires_at_epoch_s {
+            return None;
+        }
         inv.consumed = true;
         Some(inv.clone())
     }
@@ -405,8 +464,12 @@ impl AccountStore {
             .collect()
     }
 
-    /// Revokes all Passkey credentials, active sessions, and MCP tokens for a user (used on reset).
-    pub fn revoke_all_user_auth(&self, user_id: &str) -> (Vec<String>, Vec<McpTokenRecord>) {
+    /// Revokes all Passkey credentials, active sessions, and MCP tokens for a user (used on reset),
+    /// and bumps `OrgUser.auth_epoch` so stale sessions/tokens are invalidated across replicas (`SOLID-005`).
+    pub fn revoke_all_user_auth(
+        &self,
+        user_id: &str,
+    ) -> (Vec<String>, Vec<McpTokenRecord>, Option<OrgUser>) {
         let removed_creds: Vec<String> = {
             let mut map = self.credentials.write().unwrap();
             let ids: Vec<String> = map
@@ -434,7 +497,16 @@ impl AccountStore {
             }
             out
         };
-        (removed_creds, revoked_tokens)
+        let updated_user = {
+            let mut umap = self.users.write().unwrap();
+            if let Some(u) = umap.get_mut(user_id) {
+                u.auth_epoch = u.auth_epoch.saturating_add(1).max(1);
+                Some(u.clone())
+            } else {
+                None
+            }
+        };
+        (removed_creds, revoked_tokens, updated_user)
     }
 
     pub fn insert_session(&self, rec: SessionRecord) {
@@ -446,12 +518,19 @@ impl AccountStore {
 
     pub fn resolve_session(&self, token_sha256: &str) -> Option<AuthContext> {
         let sess = self.sessions.read().unwrap().get(token_sha256)?.clone();
-        let org = self.get_account(&sess.org_id)?;
-        let user = self.get_user(&sess.user_id)?;
-        if !user.enabled {
+        if sess.expires_at_epoch_s == 0 || now_epoch_s() >= sess.expires_at_epoch_s {
             return None;
         }
-        Some(AuthContext { org, user })
+        let org = self.get_account(&sess.org_id)?;
+        let user = self.get_user(&sess.user_id)?;
+        if !user.enabled || sess.auth_epoch != user.auth_epoch {
+            return None;
+        }
+        Some(AuthContext {
+            org,
+            user,
+            scopes: None,
+        })
     }
 
     pub fn remove_session(&self, token_sha256: &str) {
@@ -473,12 +552,19 @@ impl AccountStore {
             .get(token_sha256)
             .filter(|t| !t.revoked)?
             .clone();
-        let org = self.get_account(&rec.account_id)?;
-        let user = self.get_user(&rec.user_id)?;
-        if !user.enabled {
+        if rec.expires_at_epoch_s == 0 || now_epoch_s() >= rec.expires_at_epoch_s {
             return None;
         }
-        Some(AuthContext { org, user })
+        let org = self.get_account(&rec.account_id)?;
+        let user = self.get_user(&rec.user_id)?;
+        if !user.enabled || rec.auth_epoch != user.auth_epoch {
+            return None;
+        }
+        Some(AuthContext {
+            org,
+            user,
+            scopes: Some(rec.scopes),
+        })
     }
 
     pub fn list_mcp_tokens_for_user(&self, user_id: &str) -> Vec<McpTokenRecord> {
@@ -586,6 +672,81 @@ impl AccountStore {
         Some(acc.clone())
     }
 
+    pub fn find_account_by_stripe_customer(&self, customer_id: &str) -> Option<AccountRecord> {
+        self.accounts
+            .read()
+            .unwrap()
+            .values()
+            .find(|a| a.stripe_customer_id.as_deref() == Some(customer_id))
+            .cloned()
+    }
+
+    pub fn revoke_stripe_slots(
+        &self,
+        event_id: &str,
+        account_id: &str,
+        slots_to_remove: Option<u32>,
+    ) -> Option<AccountRecord> {
+        {
+            let mut ev = self.processed_stripe_events.write().unwrap();
+            if ev.contains_key(event_id) {
+                return self.get_account(account_id);
+            }
+            ev.insert(event_id.to_string(), true);
+        }
+        let mut map = self.accounts.write().unwrap();
+        let acc = map.get_mut(account_id)?;
+        match slots_to_remove {
+            Some(n) => {
+                acc.paid_app_slots = acc.paid_app_slots.saturating_sub(n);
+            }
+            None => {
+                acc.paid_app_slots = 0;
+            }
+        }
+        if acc.paid_app_slots == 0 && acc.prepaid_microcents > 0 {
+            acc.billing_mode = BillingMode::Payg;
+        }
+        Some(acc.clone())
+    }
+
+    pub fn apply_stripe_refund(
+        &self,
+        event_id: &str,
+        account_id: &str,
+        refund_microcents: u64,
+    ) -> Option<AccountRecord> {
+        {
+            let mut ev = self.processed_stripe_events.write().unwrap();
+            if ev.contains_key(event_id) {
+                return self.get_account(account_id);
+            }
+            ev.insert(event_id.to_string(), true);
+        }
+        let mut map = self.accounts.write().unwrap();
+        let acc = map.get_mut(account_id)?;
+        acc.prepaid_microcents = acc.prepaid_microcents.saturating_sub(refund_microcents);
+        Some(acc.clone())
+    }
+
+    /// Atomically verifies available paid slots / PAYG credits and attaches `tenant_id`
+    /// under the accounts write lock so concurrent requests cannot oversubscribe (`SOLID-007`).
+    pub fn try_attach_new_tenant(
+        &self,
+        account_id: &str,
+        tenant_id: &str,
+    ) -> Result<AccountRecord, String> {
+        let mut map = self.accounts.write().unwrap();
+        let acc = map
+            .get_mut(account_id)
+            .ok_or_else(|| "organisation not found".to_string())?;
+        if !acc.owned_tenants.iter().any(|t| t == tenant_id) {
+            acc.can_create_app()?;
+            acc.owned_tenants.push(tenant_id.to_string());
+        }
+        Ok(acc.clone())
+    }
+
     pub fn attach_tenant(&self, account_id: &str, tenant_id: &str) -> Option<AccountRecord> {
         let mut map = self.accounts.write().unwrap();
         let acc = map.get_mut(account_id)?;
@@ -663,6 +824,7 @@ mod tests {
                         EnvVarEntry {
                             value: org.into(),
                             secret: false,
+                            value_sealed: Some(false),
                         },
                     ),
                     (
@@ -670,6 +832,7 @@ mod tests {
                         EnvVarEntry {
                             value: "super-secret".into(),
                             secret: true,
+                            value_sealed: Some(false),
                         },
                     ),
                 ]),
@@ -683,6 +846,7 @@ mod tests {
                 role: OrgRole::Owner,
                 enabled: true,
                 created_at_epoch_s: 1,
+                auth_epoch: 1,
             });
         }
         assert!(store.username_exists_in_org("org_a", "ALICE"));
@@ -698,11 +862,38 @@ mod tests {
             token_sha256: "hash1".into(),
             org_id: "org_a".into(),
             user_id: "usr_org_a_alice".into(),
+            auth_epoch: 1,
+            expires_at_epoch_s: now_epoch_s() + 3600,
         });
         assert!(store.resolve_session("hash1").is_some());
         let mut u = store.get_user("usr_org_a_alice").unwrap();
         u.enabled = false;
         store.upsert_user(u);
         assert!(store.resolve_session("hash1").is_none());
+
+        // Bumping auth_epoch via revoke_all_user_auth rejects sessions on re-enabled user (`SOLID-005`).
+        let mut u = store.get_user("usr_org_a_alice").unwrap();
+        u.enabled = true;
+        store.upsert_user(u);
+        store.insert_session(SessionRecord {
+            token_sha256: "hash2".into(),
+            org_id: "org_a".into(),
+            user_id: "usr_org_a_alice".into(),
+            auth_epoch: 1,
+            expires_at_epoch_s: now_epoch_s() + 3600,
+        });
+        let (_creds, _toks, updated) = store.revoke_all_user_auth("usr_org_a_alice");
+        assert_eq!(updated.unwrap().auth_epoch, 2);
+        assert!(store.resolve_session("hash2").is_none());
+
+        // Expired session is rejected (`SOLID-005`).
+        store.insert_session(SessionRecord {
+            token_sha256: "hash_exp".into(),
+            org_id: "org_a".into(),
+            user_id: "usr_org_a_alice".into(),
+            auth_epoch: 2,
+            expires_at_epoch_s: 1,
+        });
+        assert!(store.resolve_session("hash_exp").is_none());
     }
 }

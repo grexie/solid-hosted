@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solid_hosted_common::{
     AccountRecord, AccountStore, BillingMode, McpTokenRecord, OrgRole, OrgUser, PasskeyCredential,
-    PasskeyInvite, SessionRecord,
+    PasskeyInvite, SessionRecord, DEFAULT_MCP_TOKEN_TTL_SECS, DEFAULT_SESSION_TTL_SECS,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -254,7 +254,7 @@ impl PasskeyAuth {
         }
         let new_sign_count =
             u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
-        if cred.sign_count > 0 && new_sign_count > 0 && new_sign_count <= cred.sign_count {
+        if (cred.sign_count > 0 || new_sign_count > 0) && new_sign_count <= cred.sign_count {
             bail!("passkey sign_count did not advance");
         }
 
@@ -377,6 +377,7 @@ impl PasskeyAuth {
             role,
             enabled: true,
             created_at_epoch_s: now_s,
+            auth_epoch: 1,
         };
         let invite = PasskeyInvite {
             token: format!("inv_{}", Self::random_hex(24)),
@@ -394,13 +395,14 @@ impl PasskeyAuth {
     }
 
     /// Resets a user's Passkey: revokes all existing credentials, sessions, and MCP tokens,
-    /// and issues a brand-new unique one-time Passkey signup link.
+    /// bumps `auth_epoch`, and issues a brand-new unique one-time Passkey signup link.
     pub fn reset_user_passkey(
         &self,
         target: &OrgUser,
         store: &AccountStore,
-    ) -> (Vec<String>, Vec<McpTokenRecord>, PasskeyInvite, String) {
-        let (removed_creds, revoked_tokens) = store.revoke_all_user_auth(&target.user_id);
+    ) -> (Vec<String>, Vec<McpTokenRecord>, Option<OrgUser>, PasskeyInvite, String) {
+        let (removed_creds, revoked_tokens, updated_user) =
+            store.revoke_all_user_auth(&target.user_id);
         let now_s = now_epoch_s();
         let invite = PasskeyInvite {
             token: format!("inv_{}", Self::random_hex(24)),
@@ -413,7 +415,7 @@ impl PasskeyAuth {
         };
         store.upsert_invite(invite.clone());
         let url = self.invite_signup_url(&invite.token);
-        (removed_creds, revoked_tokens, invite, url)
+        (removed_creds, revoked_tokens, updated_user, invite, url)
     }
 
     /// Step 1 of Passkey registration:
@@ -591,6 +593,7 @@ impl PasskeyAuth {
                 role: OrgRole::Owner,
                 enabled: true,
                 created_at_epoch_s: now_s,
+                auth_epoch: 1,
             };
             (account, user, None)
         };
@@ -614,6 +617,8 @@ impl PasskeyAuth {
             token_sha256: Self::sha256_hex(&session_token),
             org_id: account.account_id.clone(),
             user_id: user.user_id.clone(),
+            auth_epoch: user.auth_epoch,
+            expires_at_epoch_s: now_s + DEFAULT_SESSION_TTL_SECS,
         };
 
         Ok(AuthSuccess {
@@ -721,7 +726,7 @@ impl PasskeyAuth {
         }
         let new_sign_count =
             u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
-        if cred.sign_count > 0 && new_sign_count > 0 && new_sign_count <= cred.sign_count {
+        if (cred.sign_count > 0 || new_sign_count > 0) && new_sign_count <= cred.sign_count {
             bail!("passkey sign_count did not advance");
         }
 
@@ -746,6 +751,8 @@ impl PasskeyAuth {
             token_sha256: Self::sha256_hex(&session_token),
             org_id: account.account_id.clone(),
             user_id: user.user_id.clone(),
+            auth_epoch: user.auth_epoch,
+            expires_at_epoch_s: now_epoch_s() + DEFAULT_SESSION_TTL_SECS,
         };
         store.insert_session(session_record.clone());
 
@@ -768,10 +775,22 @@ impl PasskeyAuth {
         name: String,
         store: &AccountStore,
     ) -> (String, McpTokenRecord) {
+        self.mint_mcp_token_with_scopes(org_id, user, name, None, store)
+    }
+
+    /// Mints a per-user scoped bearer token intersected with `requested_scopes` (`SOLID-005`).
+    pub fn mint_mcp_token_with_scopes(
+        &self,
+        org_id: &str,
+        user: &OrgUser,
+        name: String,
+        requested_scopes: Option<&[String]>,
+        store: &AccountStore,
+    ) -> (String, McpTokenRecord) {
         let raw_token = format!("sh_live_{}", Self::random_hex(24));
-        let mut scopes = vec!["apps:read".into(), "debug:read".into()];
+        let mut role_scopes: Vec<String> = vec!["apps:read".into(), "debug:read".into()];
         if user.role.can_deploy_and_edit_apps() {
-            scopes.extend([
+            role_scopes.extend([
                 "apps:write".into(),
                 "apps:deploy".into(),
                 "env:app".into(),
@@ -780,14 +799,22 @@ impl PasskeyAuth {
             ]);
         }
         if user.role.can_manage_org_env() {
-            scopes.push("env:org".into());
+            role_scopes.push("env:org".into());
         }
         if user.role.can_manage_users() {
-            scopes.push("users:manage".into());
+            role_scopes.push("users:manage".into());
         }
         if user.role.can_manage_billing() {
-            scopes.push("billing:checkout".into());
+            role_scopes.push("billing:checkout".into());
         }
+        let scopes = match requested_scopes {
+            Some(req) if !req.is_empty() => role_scopes
+                .into_iter()
+                .filter(|s| req.iter().any(|r| r == s))
+                .collect(),
+            _ => role_scopes,
+        };
+        let now_s = now_epoch_s();
         let rec = McpTokenRecord {
             token_id: format!("tok_{}", Self::random_hex(6)),
             token_sha256: Self::sha256_hex(&raw_token),
@@ -799,8 +826,10 @@ impl PasskeyAuth {
                 name.trim().chars().take(64).collect()
             },
             scopes,
-            created_at_epoch_s: now_epoch_s(),
+            created_at_epoch_s: now_s,
             revoked: false,
+            auth_epoch: user.auth_epoch,
+            expires_at_epoch_s: now_s + DEFAULT_MCP_TOKEN_TTL_SECS,
         };
         store.upsert_mcp_token(rec.clone());
         (raw_token, rec)
@@ -818,11 +847,16 @@ impl PasskeyAuth {
             kind: String,
             challenge: String,
             origin: String,
+            #[serde(rename = "crossOrigin", default)]
+            cross_origin: Option<bool>,
         }
         let cd: ClientData = serde_json::from_slice(client_data_bytes)
             .map_err(|e| anyhow!("malformed clientDataJSON: {e}"))?;
         if cd.kind != expected_type {
             bail!("unexpected clientData type '{}' (expected '{}')", cd.kind, expected_type);
+        }
+        if cd.cross_origin == Some(true) {
+            bail!("cross-origin WebAuthn ceremonies are forbidden");
         }
         if cd.challenge != expected_challenge {
             bail!("WebAuthn challenge mismatch");
@@ -1241,7 +1275,7 @@ mod tests {
         assert_eq!(reg_alice.user.role, OrgRole::Developer);
 
         // 4. Owner resets Alice's Passkey -> old credential & session revoked, fresh invite issued
-        let (removed, _, reset_inv, _) = auth.reset_user_passkey(&alice, &store);
+        let (removed, _, _, reset_inv, _) = auth.reset_user_passkey(&alice, &store);
         assert_eq!(removed.len(), 1);
         assert!(store.resolve_session(&reg_alice.session_record.token_sha256).is_none());
         assert!(!reset_inv.consumed);
@@ -1413,5 +1447,50 @@ mod tests {
             )
             .is_err());
         assert!(auth.finish_login(login_req, &store).is_err());
+
+        // 6. crossOrigin == true MUST be rejected (`SOLID-011`).
+        let cross_cd = serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": "ch1",
+            "origin": "https://solid.grexie.com",
+            "crossOrigin": true
+        })
+        .to_string();
+        assert!(auth
+            .verify_client_data(cross_cd.as_bytes(), "webauthn.get", "ch1")
+            .is_err());
+
+        // 7. sign_count rollback/zeroing when cred.sign_count > 0 MUST be rejected (`SOLID-011`).
+        let cred_id = B64U.encode(b"shared-cred-id");
+        let mut updated_cred = store.get_credential(&cred_id).unwrap();
+        updated_cred.sign_count = 10;
+        store.upsert_credential(updated_cred);
+        let lopts2 = auth.begin_login();
+        let lch2 = lopts2["challenge"].as_str().unwrap().to_string();
+        let lcd2 = serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": lch2,
+            "origin": "https://solid.grexie.com"
+        })
+        .to_string();
+        let mut lad_zero = Vec::new();
+        lad_zero.extend_from_slice(&Sha256::digest(b"solid.grexie.com"));
+        lad_zero.push(0x05); // UP | UV
+        lad_zero.extend_from_slice(&0u32.to_be_bytes());
+        let mut msg2 = lad_zero.clone();
+        msg2.extend_from_slice(&Sha256::digest(lcd2.as_bytes()));
+        let sig2 = sk.sign(&msg2);
+        assert!(auth
+            .finish_login(
+                LoginVerifyReq {
+                    challenge: lch2,
+                    id: cred_id,
+                    client_data_json: B64U.encode(lcd2.as_bytes()),
+                    authenticator_data: B64U.encode(&lad_zero),
+                    signature: B64U.encode(sig2.to_bytes()),
+                },
+                &store,
+            )
+            .is_err());
     }
 }

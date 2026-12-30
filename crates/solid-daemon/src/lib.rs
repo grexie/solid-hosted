@@ -334,7 +334,18 @@ pub struct ControlPlaneLedgerSink(pub ControlPlaneStore);
 #[async_trait::async_trait]
 impl LedgerSink for ControlPlaneLedgerSink {
     async fn flush(&self, deltas: &[UsageDelta]) -> Result<()> {
-        self.0.flush_usage_deltas(deltas).await
+        self.0.flush_usage_deltas(deltas).await?;
+        for d in deltas {
+            self.0
+                .record_meter_delta_atomic(
+                    &d.tenant_id,
+                    d.egress_bytes,
+                    d.fuel_consumed,
+                    (d.db_storage_bytes > 0).then_some(d.db_storage_bytes),
+                )
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -1076,6 +1087,31 @@ impl SolidDaemon {
             db_delta.wcu_consumed,
             false,
         );
+        if let Ok(compute_cost) = self.registry.authorize_and_charge_compute_with_org(
+            &rec.tenant_id,
+            effective_fuel,
+            db_delta.rcu_consumed,
+            db_delta.wcu_consumed,
+            Some(&self.accounts),
+        ) {
+            if compute_cost > 0 {
+                if let Some(store) = &self.control_store {
+                    if let Some(org_id) = &rec.owner_account_id {
+                        match store
+                            .debit_account_overage_atomic(org_id, compute_cost)
+                            .await
+                        {
+                            Ok(Some(updated_org)) => {
+                                self.accounts.upsert_account(updated_org);
+                            }
+                            Ok(None) | Err(_) => {}
+                        }
+                    } else if let Some(updated_tenant) = self.registry.get_tenant(&rec.tenant_id) {
+                        let _ = store.save_tenant(&updated_tenant).await;
+                    }
+                }
+            }
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1138,11 +1174,31 @@ impl SolidDaemon {
         let quotas = rec.tier.quotas();
 
         // 1. Validate & compile BEFORE touching S3 or disrupting the active release!
-        //    SOLID-010: clamp `[playground]` against `TierQuotas`;
+        //    SOLID-004: validate VFS paths & <= 2,048 file count;
+        //    SOLID-013: offload `[playground]` compilation behind `compile_sem` + allowlist;
         //    SOLID-014: offload Cranelift JIT to bounded `spawn_blocking` semaphore + disable supervisor/control;
         //    SOLID-019: HMAC-authenticate `.cwasm` before storing in S3!
-        let (entry_comp_bytes, packed_mounts, playground) =
+        let (entry_comp_bytes, packed_mounts, maybe_pg) =
             extract_release_parts(&solid_bytes, &quotas)?;
+        let playground = self
+            .build_playground_offloaded(tenant_id, maybe_pg, &quotas)
+            .await?;
+        let total_vfs_files: usize = packed_mounts.iter().map(|pm| pm.files.len()).sum();
+        if total_vfs_files > solid_hosted_s3::MAX_RELEASE_VFS_FILES {
+            anyhow::bail!(
+                "release VFS exceeds {} total files maximum",
+                solid_hosted_s3::MAX_RELEASE_VFS_FILES
+            );
+        }
+        for pm in &packed_mounts {
+            for rel_path in pm.files.keys() {
+                let clean_rel = rel_path.trim_start_matches('/');
+                if clean_rel.is_empty() || is_cwasm_filename(clean_rel) {
+                    continue;
+                }
+                let _ = solid_hosted_s3::validate_release_rel_path(clean_rel)?;
+            }
+        }
         self.jit_compilations.fetch_add(1, Ordering::Relaxed);
         let (compiled, cwasm_bytes, exports_http) = self
             .compile_and_serialize_offloaded(entry_comp_bytes.clone())
@@ -1322,6 +1378,22 @@ impl SolidDaemon {
         sha256: &str,
         mount_specs: &[ReleaseMountSpec],
     ) -> Result<Vec<MountEntry>> {
+        // SOLID-004: Strictly verify every manifest mount prefix belongs to `tenants/<tid>/releases/<sha>/vfs/...`
+        // so a tampered `manifest.json` can NEVER mount arbitrary S3 prefixes or `entry.wasm`!
+        for m in mount_specs {
+            let clean_sub = solid_hosted_s3::validate_release_rel_path(&m.sub_prefix)?;
+            if !clean_sub.starts_with("vfs/") {
+                anyhow::bail!("invalid release mount sub_prefix '{}'", m.sub_prefix);
+            }
+            let expected_key =
+                solid_hosted_s3::try_release_object_key(tenant_id, sha256, &clean_sub)?;
+            if m.s3_prefix != expected_key {
+                anyhow::bail!(
+                    "manifest s3_prefix mismatch: expected '{expected_key}', got '{}'",
+                    m.s3_prefix
+                );
+            }
+        }
         if let Some((s3_client, bucket)) = self.artifacts.s3_client_and_bucket() {
             Ok(mount_specs
                 .iter()
@@ -1429,9 +1501,10 @@ impl SolidDaemon {
         origin: InvocationOrigin,
     ) -> hyper::Response<Full<Bytes>> {
         let read_timeout = Duration::from_millis(quotas.max_timeout_ms.saturating_add(2_000));
-        match invoke_http_component(
+        let is_head = method.eq_ignore_ascii_case("HEAD");
+        let invoke_res = match invoke_http_component(
             sup,
-            spec,
+            spec.clone(),
             method,
             path_and_query,
             guest_headers,
@@ -1440,10 +1513,43 @@ impl SolidDaemon {
         )
         .await
         {
-            Ok(guest_resp) => {
+            Ok(resp) => Ok(resp),
+            Err(head_err) if is_head => {
+                // SOLID-012: If a guest traps or produces a stream mismatch on HEAD, fall back
+                // cleanly to GET and strip the body per RFC 9110 §9.3.2 instead of returning 502.
+                invoke_http_component(
+                    sup,
+                    spec,
+                    "GET",
+                    path_and_query,
+                    guest_headers,
+                    body,
+                    read_timeout,
+                )
+                .await
+                .map_err(|_| head_err)
+            }
+            Err(e) => Err(e),
+        };
+        match invoke_res {
+            Ok(mut guest_resp) => {
                 let io_bytes = body.len().saturating_add(guest_resp.body.len());
                 self.record_db_metering(rec, rt, guest_resp.fuel_consumed, io_bytes, quotas)
                     .await;
+                if is_head {
+                    let body_len = guest_resp.body.len();
+                    guest_resp.body.clear();
+                    if body_len > 0
+                        && !guest_resp
+                            .forwarded_headers
+                            .iter()
+                            .any(|(k, _)| k == "content-length")
+                    {
+                        guest_resp
+                            .forwarded_headers
+                            .push(("content-length".to_string(), body_len.to_string()));
+                    }
+                }
                 rt.debug_hub.emit(
                     0,
                     "http.request",
@@ -1456,10 +1562,6 @@ impl SolidDaemon {
                         "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0
                     }),
                 );
-                let guest_has_csp = guest_resp
-                    .forwarded_headers
-                    .iter()
-                    .any(|(k, _)| k == "content-security-policy");
                 let mut builder = hyper::Response::builder()
                     .status(guest_resp.status)
                     .header("content-type", guest_resp.content_type)
@@ -1467,11 +1569,26 @@ impl SolidDaemon {
                     .header("x-frame-options", "DENY")
                     .header("referrer-policy", "no-referrer")
                     .header("x-solid-hosted", "ecs-fargate");
-                if !guest_has_csp {
-                    let csp = app_csp
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; frame-src 'self' data:; img-src 'self' data:; object-src 'none'; base-uri 'none'");
-                    builder = builder.header("content-security-policy", csp);
+
+                let default_csp = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; frame-src 'self' data:; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+                let guest_csp_idx = guest_resp
+                    .forwarded_headers
+                    .iter()
+                    .position(|(k, _)| k == "content-security-policy");
+                let enforce_platform_csp_directives = is_platform_host(host);
+                if let Some(idx) = guest_csp_idx {
+                    if enforce_platform_csp_directives {
+                        let (_, val) = &mut guest_resp.forwarded_headers[idx];
+                        *val = ensure_platform_csp_directives(val);
+                    }
+                } else {
+                    let raw_csp = app_csp.filter(|s| !s.is_empty()).unwrap_or(default_csp);
+                    let final_csp = if enforce_platform_csp_directives {
+                        ensure_platform_csp_directives(raw_csp)
+                    } else {
+                        raw_csp.to_string()
+                    };
+                    builder = builder.header("content-security-policy", final_csp);
                 }
                 for (k, v) in guest_resp.forwarded_headers {
                     if let (Ok(hn), Ok(hv)) = (
@@ -1532,6 +1649,9 @@ impl SolidDaemon {
             .await?
         {
             let manifest: ReleaseManifest = serde_json::from_slice(&manifest_bytes)?;
+            if manifest.sha256 != sha {
+                anyhow::bail!("release manifest sha256 mismatch for {}", rec.tenant_id);
+            }
             let cached_comp = match self
                 .artifacts
                 .get_csolid(&self.target_triple, &self.csolid_cache_tag, sha)
@@ -1611,13 +1731,17 @@ impl SolidDaemon {
             let mounts = self
                 .build_release_vfs_mounts(&rec.tenant_id, sha, &manifest.mounts)
                 .await?;
-            let playground = if manifest.has_playground {
+            let playground = if manifest.has_playground
+                && playground::is_playground_allowed_for_tenant(&rec.tenant_id)
+            {
                 if let Some(bundle_bytes) = self
                     .artifacts
                     .get_release_object(&rec.tenant_id, sha, "bundle.solid")
                     .await?
                 {
-                    extract_entry_and_mounts(&bundle_bytes, &quotas)?.2
+                    let (_, _, maybe_pg) = extract_entry_and_mounts(&bundle_bytes, &quotas)?;
+                    self.build_playground_offloaded(&rec.tenant_id, maybe_pg, &quotas)
+                        .await?
                 } else {
                     None
                 }
@@ -1643,7 +1767,10 @@ impl SolidDaemon {
             .get_solid(&rec.tenant_id, sha)
             .await?
             .ok_or_else(|| anyhow::anyhow!("release {sha} missing in S3"))?;
-        let (entry_bytes, mounts, playground) = extract_entry_and_mounts(&solid_bytes, &quotas)?;
+        let (entry_bytes, mounts, maybe_pg) = extract_entry_and_mounts(&solid_bytes, &quotas)?;
+        let playground = self
+            .build_playground_offloaded(&rec.tenant_id, maybe_pg, &quotas)
+            .await?;
 
         let cached_comp = match self
             .artifacts
@@ -1814,9 +1941,7 @@ impl SolidDaemon {
                 self.registry.reconcile_tenants(tenants);
             }
             if let Ok(stacks) = store.load_all_stacks().await {
-                for s in stacks {
-                    self.stacks.upsert_stack(s);
-                }
+                self.stacks.reconcile_stacks(stacks);
             }
             if let Ok(hostnames) = store.load_all_custom_hostnames().await {
                 for ch in hostnames {
@@ -2496,22 +2621,24 @@ impl SolidDaemon {
             }
         };
 
-        // If the deployed `.solid` bundle enables `[playground]`, handle `/api/playground/*`
-        // directly inside the zero-trust metered sandbox (e.g. `https://solid.grexie.com`).
+        // If the deployed `.solid` bundle enables `[playground]` and the tenant is allowlisted,
+        // handle `/api/playground/*` inside the zero-trust metered sandbox.
         if let Some(pg) = &release.playground {
-            let clean_path = path_and_query.split('?').next().unwrap_or(path_and_query);
-            if clean_path == "/api/playground/limits" && method.eq_ignore_ascii_case("GET") {
-                return pg.limits_response();
-            }
-            if clean_path == "/api/playground/run" && method.eq_ignore_ascii_case("POST") {
-                self.registry
-                    .record_request_usage(&rec.tenant_id, 100_000, 0.0, 0.0, false);
-                return pg.handle_run(client_ip, body).await;
-            }
-            if clean_path == "/api/playground/compile" && method.eq_ignore_ascii_case("POST") {
-                self.registry
-                    .record_request_usage(&rec.tenant_id, 250_000, 0.0, 0.0, false);
-                return pg.handle_compile(client_ip, body).await;
+            if playground::is_playground_allowed_for_tenant(&rec.tenant_id) {
+                let clean_path = path_and_query.split('?').next().unwrap_or(path_and_query);
+                if clean_path == "/api/playground/limits" && method.eq_ignore_ascii_case("GET") {
+                    return pg.limits_response();
+                }
+                if clean_path == "/api/playground/run" && method.eq_ignore_ascii_case("POST") {
+                    self.registry
+                        .record_request_usage(&rec.tenant_id, 100_000, 0.0, 0.0, false);
+                    return pg.handle_run(client_ip, body).await;
+                }
+                if clean_path == "/api/playground/compile" && method.eq_ignore_ascii_case("POST") {
+                    self.registry
+                        .record_request_usage(&rec.tenant_id, 250_000, 0.0, 0.0, false);
+                    return pg.handle_compile(client_ip, body).await;
+                }
             }
         }
 
@@ -2621,8 +2748,17 @@ impl SolidDaemon {
                 shared_secret: self.config.bastion_egress_secret.clone(),
                 tenant_id: rec.tenant_id.clone(),
             });
+        let byo_s3_metering = solid_storage::ByoS3Metering {
+            tenant_id: rec.tenant_id.clone(),
+            registry: Arc::new(self.registry.clone()),
+            accounts: Arc::new(self.accounts.clone()),
+        };
         for s3_cfg in &rec.storage_mounts {
-            match solid_storage::build_s3_mount_entry_with_egress(s3_cfg, byo_s3_egress.clone()) {
+            match solid_storage::build_s3_mount_entry_with_egress_and_metering(
+                s3_cfg,
+                byo_s3_egress.clone(),
+                Some(byo_s3_metering.clone()),
+            ) {
                 Ok(entry) => all_mounts.push(entry),
                 Err(e) => tracing::warn!(
                     tenant = %rec.tenant_id,
@@ -2750,14 +2886,14 @@ impl SolidDaemon {
                 if daemon_flush.is_draining() {
                     break;
                 }
-                daemon_flush.sync_tenants_from_control_plane().await;
-                daemon_flush.sync_ws_mesh_peers(mesh_url_bg.as_deref()).await;
                 let deltas = daemon_flush.registry.drain_usage_deltas();
                 if !deltas.is_empty() {
                     if let Err(e) = daemon_flush.ledger_sink.flush(&deltas).await {
                         tracing::warn!("periodic ledger flush failed: {e:#}");
                     }
                 }
+                daemon_flush.sync_tenants_from_control_plane().await;
+                daemon_flush.sync_ws_mesh_peers(mesh_url_bg.as_deref()).await;
             }
         });
 
@@ -2857,14 +2993,11 @@ impl SolidDaemon {
         // `/v1/internal/*`, `/_solid/healthz`, `/healthz`, `/readyz`) are strictly restricted to
         // direct (non-edge-proxied) private/loopback/mesh callers and NEVER exposed via Cloudflare/ALB
         // edge forwarding, empty Host headers, or public IP literals!
-        let is_proxied_from_edge = req.headers().contains_key("cf-ray")
-            || req.headers().contains_key("cf-connecting-ip")
-            || req.headers().contains_key("x-forwarded-for")
-            || req.headers().contains_key("x-forwarded-proto");
+        let is_proxied_from_edge = is_request_proxied_from_edge(req.headers());
         let is_internal_host = !is_proxied_from_edge
             && is_private_or_loopback_ip(peer_ip)
             && is_internal_health_host(&host);
-        let is_debug_host = is_platform_host(&host) || is_internal_host;
+        let is_debug_host = is_platform_host_for_request(&host, is_proxied_from_edge) || is_internal_host;
 
         // SOLID-011: Daemon health endpoint moved to `/_solid/healthz` on internal hosts only
         // (counters only returned to authenticated admins), and `/healthz` + `/readyz` are ONLY
@@ -2911,6 +3044,27 @@ impl SolidDaemon {
                 }
                 return json_resp(200, r#"{"ready":true}"#);
             }
+        } else if (path == "/readyz" || path == "/healthz") && is_internal_health_host(&host) {
+            let hdr_vals = |name: &str| -> String {
+                req.headers()
+                    .get_all(name)
+                    .iter()
+                    .map(|v| v.to_str().unwrap_or("<non-utf8>"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            tracing::warn!(
+                peer_ip = %peer_ip,
+                host = %host,
+                is_proxied_from_edge = is_proxied_from_edge,
+                x_forwarded_proto = %hdr_vals("x-forwarded-proto"),
+                x_forwarded_for = %hdr_vals("x-forwarded-for"),
+                x_real_ip = %hdr_vals("x-real-ip"),
+                forwarded = %hdr_vals("forwarded"),
+                cf_ray = %hdr_vals("cf-ray"),
+                x_envoy_internal = %hdr_vals("x-envoy-internal"),
+                "internal health probe rejected as non-internal"
+            );
         }
 
         // SOLID-013: Control-plane & internal endpoints are strictly isolated to internal/mesh/loopback
@@ -3260,7 +3414,7 @@ impl SolidDaemon {
         // MCP OAuth 2.1 + PKCE (`/.well-known/oauth-*`, `/oauth/*`) backed by Passkeys.
         // Scoped strictly to the Solid platform host (`solid.grexie.com`) so tenant apps
         // and custom domains (e.g. `pinot.grexie.com`) own their own `/.well-known/*` and `/oauth/*`.
-        if is_platform_host(&host)
+        if is_platform_host_for_request(&host, is_proxied_from_edge)
             && (path.starts_with("/.well-known/oauth-")
                 || path == "/.well-known/openid-configuration"
                 || path.starts_with("/oauth/"))
@@ -3286,7 +3440,7 @@ impl SolidDaemon {
         // `/api/stacks/*`, `/api/billing/*`).
         // Scoped strictly to the Solid platform host (`solid.grexie.com`) so tenant apps and
         // custom domains can host their own `/mcp`, `/api/*`, and webhook routes untouched.
-        if is_platform_host(&host) && is_platform_api_path(&path) {
+        if is_platform_host_for_request(&host, is_proxied_from_edge) && is_platform_api_path(&path) {
             let headers = req.headers().clone();
             let max_bytes = if path.ends_with("/deploy")
                 || path.contains("/deploy-upload/")
@@ -3323,7 +3477,10 @@ impl SolidDaemon {
                 .and_then(|v| v.to_str().ok())
                 .map(|p| p.trim().eq_ignore_ascii_case("http"))
                 .unwrap_or(false);
-        if is_plain_http_edge && !host.is_empty() && !is_platform_host(&host) {
+        if is_plain_http_edge
+            && !host.is_empty()
+            && !is_platform_host_for_request(&host, is_proxied_from_edge)
+        {
             let clean_host = host.split(':').next().unwrap_or(&host).trim();
             // SOLIDHOSTED-005: Only issue a 308 HTTPS redirect for registered tenant domains;
             // unregistered Host headers fall through to 404 (prevents open redirect).
@@ -3433,24 +3590,25 @@ pub(crate) fn is_cwasm_filename(path: &str) -> bool {
 
 pub(crate) fn extract_release_parts(
     raw: &[u8],
-    quotas: &TierQuotas,
+    _quotas: &TierQuotas,
 ) -> Result<(
     Vec<u8>,
     Vec<PackedMount>,
-    Option<Arc<playground::PlaygroundHost>>,
+    Option<(PackedBundle, solid_pkg::PlaygroundSection)>,
 )> {
     if is_solid_bundle(raw) {
         let bundle: PackedBundle = load_solid_bundle_bytes(raw)?
             .ok_or_else(|| anyhow::anyhow!("corrupt .solid bundle"))?;
         bundle.verify(None)?;
         let entry = bundle.entry_artifact()?;
-        let pg = match &bundle.manifest.playground {
-            Some(pg_cfg) if pg_cfg.enabled => Some(Arc::new(
-                playground::PlaygroundHost::from_bundle(&bundle, pg_cfg.clone(), quotas)?,
-            )),
-            _ => None,
-        };
-        Ok((entry.component_bytes, bundle.mounts, pg))
+        let mounts = bundle.mounts.clone();
+        let pg = bundle
+            .manifest
+            .playground
+            .clone()
+            .filter(|p| p.enabled)
+            .map(|p| (bundle, p));
+        Ok((entry.component_bytes, mounts, pg))
     } else if SolidArtifact::is_solid_envelope(raw) {
         let art = SolidArtifact::from_bytes(raw)?;
         Ok((art.component_bytes, Vec::new(), None))
@@ -3461,11 +3619,11 @@ pub(crate) fn extract_release_parts(
 
 fn extract_entry_and_mounts(
     raw: &[u8],
-    quotas: &TierQuotas,
+    _quotas: &TierQuotas,
 ) -> Result<(
     Vec<u8>,
     Vec<solid_core::MountEntry>,
-    Option<Arc<playground::PlaygroundHost>>,
+    Option<(PackedBundle, solid_pkg::PlaygroundSection)>,
 )> {
     if is_solid_bundle(raw) {
         let bundle: PackedBundle = load_solid_bundle_bytes(raw)?
@@ -3473,12 +3631,12 @@ fn extract_entry_and_mounts(
         bundle.verify(None)?;
         let entry = bundle.entry_artifact()?;
         let mounts = bundle.build_mount_entries();
-        let pg = match &bundle.manifest.playground {
-            Some(pg_cfg) if pg_cfg.enabled => Some(Arc::new(
-                playground::PlaygroundHost::from_bundle(&bundle, pg_cfg.clone(), quotas)?,
-            )),
-            _ => None,
-        };
+        let pg = bundle
+            .manifest
+            .playground
+            .clone()
+            .filter(|p| p.enabled)
+            .map(|p| (bundle, p));
         Ok((entry.component_bytes, mounts, pg))
     } else if SolidArtifact::is_solid_envelope(raw) {
         let art = SolidArtifact::from_bytes(raw)?;
@@ -3486,6 +3644,57 @@ fn extract_entry_and_mounts(
     } else {
         bail!("uploaded artifact is neither a .solid envelope nor a .solid bundle")
     }
+}
+
+impl SolidDaemon {
+    pub(crate) async fn build_playground_offloaded(
+        &self,
+        tenant_id: &str,
+        pg_input: Option<(PackedBundle, solid_pkg::PlaygroundSection)>,
+        quotas: &TierQuotas,
+    ) -> Result<Option<Arc<playground::PlaygroundHost>>> {
+        let Some((bundle, pg_cfg)) = pg_input else {
+            return Ok(None);
+        };
+        if !pg_cfg.enabled || !playground::is_playground_allowed_for_tenant(tenant_id) {
+            return Ok(None);
+        }
+        let _permit = self
+            .compile_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("compile semaphore closed"))?;
+        let quotas_c = quotas.clone();
+        let host = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || {
+                playground::PlaygroundHost::from_bundle(&bundle, pg_cfg, &quotas_c)
+            }),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("playground host initialization timed out"))?
+        .map_err(|e| anyhow::anyhow!("playground compile task panicked: {e}"))??;
+        Ok(Some(Arc::new(host)))
+    }
+}
+
+fn ensure_platform_csp_directives(raw_csp: &str) -> String {
+    let lower = raw_csp.to_ascii_lowercase();
+    let mut out = raw_csp.trim().trim_end_matches(';').to_string();
+    if !lower.contains("frame-ancestors") {
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str("frame-ancestors 'none'");
+    }
+    if !lower.contains("form-action") {
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str("form-action 'self'");
+    }
+    out
 }
 
 struct GuestHttpResponse {
@@ -3560,7 +3769,6 @@ pub fn is_forwarded_guest_header(name: &str) -> bool {
             | "etag"
             | "last-modified"
             | "location"
-            | "x-powered-by"
             // RFC 9728 OAuth 2.1 / MCP discovery, Streamable HTTP session, and rate-limit headers
             | "www-authenticate"
             | "mcp-session-id"
@@ -3753,6 +3961,9 @@ fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
             v6.is_loopback()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_private_or_loopback_ip(IpAddr::V4(v4)))
         }
     }
 }
@@ -3822,7 +4033,82 @@ fn platform_host_from_env() -> String {
         .unwrap_or_else(|| "solid.grexie.com".to_string())
 }
 
-fn is_platform_host(host: &str) -> bool {
+fn is_request_proxied_from_edge(headers: &hyper::HeaderMap) -> bool {
+    for name in [
+        "cf-ray",
+        "cf-connecting-ip",
+        "cf-connecting-ipv6",
+        "true-client-ip",
+        "forwarded",
+    ] {
+        if headers.contains_key(name) {
+            return true;
+        }
+    }
+
+    if headers.contains_key("x-real-ip") {
+        let mut saw_any = false;
+        for val in headers.get_all("x-real-ip") {
+            let Ok(s) = val.to_str() else {
+                return true;
+            };
+            let entry = s.trim();
+            if entry.is_empty() {
+                return true;
+            }
+            let Ok(ip) = entry.parse::<IpAddr>() else {
+                return true;
+            };
+            if !is_private_or_loopback_ip(ip) {
+                return true;
+            }
+            saw_any = true;
+        }
+        if !saw_any {
+            return true;
+        }
+    }
+
+    if headers.contains_key("x-forwarded-proto") {
+        for val in headers.get_all("x-forwarded-proto") {
+            let Ok(s) = val.to_str() else {
+                return true;
+            };
+            if !s.trim().eq_ignore_ascii_case("http") {
+                return true;
+            }
+        }
+    }
+
+    if headers.contains_key("x-forwarded-for") {
+        let mut saw_any = false;
+        for val in headers.get_all("x-forwarded-for") {
+            let Ok(s) = val.to_str() else {
+                return true;
+            };
+            for part in s.split(',') {
+                let entry = part.trim();
+                if entry.is_empty() {
+                    return true;
+                }
+                let Ok(ip) = entry.parse::<IpAddr>() else {
+                    return true;
+                };
+                if !is_private_or_loopback_ip(ip) {
+                    return true;
+                }
+                saw_any = true;
+            }
+        }
+        if !saw_any {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn is_platform_host_for_request(host: &str, is_proxied_from_edge: bool) -> bool {
     let trimmed = host.trim();
     let bare = if trimmed.starts_with('[') {
         trimmed
@@ -3840,9 +4126,12 @@ fn is_platform_host(host: &str) -> bool {
             .to_ascii_lowercase()
     };
     bare == platform_host_from_env()
-        || bare == "localhost"
-        || bare == "127.0.0.1"
-        || bare == "[::1]"
+        || (!is_proxied_from_edge
+            && (bare == "localhost" || bare == "127.0.0.1" || bare == "[::1]"))
+}
+
+fn is_platform_host(host: &str) -> bool {
+    is_platform_host_for_request(host, false)
 }
 
 fn is_platform_api_path(path: &str) -> bool {
@@ -4654,6 +4943,7 @@ mod tests {
             role: OrgRole::Developer,
             enabled: true,
             created_at_epoch_s: 1,
+            auth_epoch: 1,
         };
         let viewer_user = OrgUser {
             user_id: "usr_view".into(),
@@ -4662,6 +4952,7 @@ mod tests {
             role: OrgRole::Viewer,
             enabled: true,
             created_at_epoch_s: 1,
+            auth_epoch: 1,
         };
         daemon.registry.upsert_tenant(TenantRecord {
             tenant_id: "app_demo_1234".into(),
@@ -4682,10 +4973,12 @@ mod tests {
         let dev_ctx = solid_hosted_common::AuthContext {
             org: org.clone(),
             user: dev_user,
+            scopes: None,
         };
         let viewer_ctx = solid_hosted_common::AuthContext {
             org,
             user: viewer_user,
+            scopes: None,
         };
 
         // Viewer is denied by RBAC.
@@ -4955,6 +5248,7 @@ mod tests {
             role: OrgRole::Owner,
             enabled: true,
             created_at_epoch_s: 1,
+            auth_epoch: 1,
         };
         let cred = PasskeyCredential {
             credential_id: cred_id.clone(),
@@ -5217,6 +5511,115 @@ mod tests {
         )
         .await;
         assert!(proxied.starts_with("HTTP/1.1 404"), "unexpected: {proxied}");
+
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn ecs_service_connect_envoy_internal_health_and_edge_proxy_isolation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let daemon = SolidDaemon::new(
+            DaemonConfig {
+                admin_token: "test-strong-admin-token-0123456789".to_string(),
+                ..DaemonConfig::default()
+            },
+            TenantRegistry::new(),
+            Arc::new(solid_hosted_s3::InMemoryArtifactRepo::new()),
+            HashMap::new(),
+            None,
+            Arc::new(InMemoryLedgerSink::default()),
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let d_srv = daemon.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..7 {
+                let (stream, peer) = listener.accept().await.unwrap();
+                let d = d_srv.clone();
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |req| {
+                        let d = d.clone();
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                d.handle_http_with_peer(req, peer.ip()).await,
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        async fn raw_http(addr: SocketAddr, req: &str) -> String {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        // 1. ECS Service Connect Envoy loopback hop forwarding ALB health check (`XFF: 172.31.10.2`, `XFP: http`) -> 200 {"ready":true}!
+        let sc_ready = raw_http(
+            addr,
+            "GET /readyz HTTP/1.1\r\nHost: 172.31.34.75:8080\r\nX-Forwarded-For: 172.31.10.2\r\nX-Forwarded-Proto: http\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(sc_ready.starts_with("HTTP/1.1 200"), "unexpected: {sc_ready}");
+        assert!(sc_ready.contains(r#"{"ready":true}"#), "unexpected body: {sc_ready}");
+
+        // 2. Public IP anywhere in X-Forwarded-For -> treated as edge-proxied, internal /metrics MUST be blocked (404)!
+        let edge_metrics = raw_http(
+            addr,
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Forwarded-For: 127.0.0.1, 203.0.113.5\r\nX-Forwarded-Proto: http\r\nAuthorization: Bearer test-strong-admin-token-0123456789\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(edge_metrics.starts_with("HTTP/1.1 404"), "unexpected: {edge_metrics}");
+
+        // 3. `X-Forwarded-Proto: https` even with private X-Forwarded-For -> treated as edge-proxied, /readyz blocked (404)!
+        let edge_https_ready = raw_http(
+            addr,
+            "GET /readyz HTTP/1.1\r\nHost: 172.31.34.75:8080\r\nX-Forwarded-For: 172.31.10.2\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(edge_https_ready.starts_with("HTTP/1.1 404"), "unexpected: {edge_https_ready}");
+
+        // 4. Service Connect Envoy attaching `X-Forwarded-Proto: http` WITHOUT `X-Forwarded-For` -> 200 {"ready":true}!
+        let sc_xfp_only = raw_http(
+            addr,
+            "GET /readyz HTTP/1.1\r\nHost: 172.31.18.71:8080\r\nX-Forwarded-Proto: http\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(sc_xfp_only.starts_with("HTTP/1.1 200"), "unexpected: {sc_xfp_only}");
+        assert!(sc_xfp_only.contains(r#"{"ready":true}"#), "unexpected body: {sc_xfp_only}");
+
+        // 5. Private `X-Real-Ip: 172.31.1.2` -> 200 {"ready":true}!
+        let sc_xreal_priv = raw_http(
+            addr,
+            "GET /readyz HTTP/1.1\r\nHost: 172.31.18.71:8080\r\nX-Real-Ip: 172.31.1.2\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(sc_xreal_priv.starts_with("HTTP/1.1 200"), "unexpected: {sc_xreal_priv}");
+
+        // 6. Public `X-Real-Ip: 203.0.113.9` -> blocked (404)!
+        let edge_xreal_pub = raw_http(
+            addr,
+            "GET /readyz HTTP/1.1\r\nHost: 172.31.18.71:8080\r\nX-Real-Ip: 203.0.113.9\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(edge_xreal_pub.starts_with("HTTP/1.1 404"), "unexpected: {edge_xreal_pub}");
+
+        // 7. IPv4-mapped IPv6 private address `::ffff:172.31.10.2` in X-Forwarded-For -> 200 {"ready":true}!
+        let sc_v4mapped = raw_http(
+            addr,
+            "GET /readyz HTTP/1.1\r\nHost: 172.31.18.71:8080\r\nX-Forwarded-For: ::ffff:172.31.10.2\r\nX-Forwarded-Proto: http\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(sc_v4mapped.starts_with("HTTP/1.1 200"), "unexpected: {sc_v4mapped}");
 
         let _ = srv.await;
     }
