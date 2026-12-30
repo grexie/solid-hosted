@@ -58,6 +58,12 @@ Parameters:
     Default: UNSET
     MinLength: 1
     Description: Stripe webhook signing secret (use UNSET sentinel when Stripe webhooks are not yet configured).
+  SecretsEncryptionKey:
+    Type: String
+    NoEcho: true
+    Default: UNSET
+    MinLength: 1
+    Description: Optional 32-byte hex (or passphrase) key for application-level AES-256-GCM sealing of tenant secret env vars and BYO S3 keys in DynamoDB (SOLIDHOSTED-003).
 
 Conditions:
   HasAcmCert: !Not [!Equals [!Ref AcmCertificateArn, '']]
@@ -138,6 +144,12 @@ Resources:
     Properties:
       Name: !Sub 'solid-hosted/${AWS::StackName}/stripe-webhook-secret'
       SecretString: !Ref StripeWebhookSecret
+
+  SolidSecretsEncryptionKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'solid-hosted/${AWS::StackName}/secrets-encryption-key'
+      SecretString: !Ref SecretsEncryptionKey
 
   # ---------------------------------------------------------------------------
   # 2. Cost-Controlled Amazon DynamoDB Subscription-Tier Buckets
@@ -255,6 +267,7 @@ Resources:
                   - !Ref SolidVnetSharedSecret
                   - !Ref SolidStripeSecretKeySecret
                   - !Ref SolidStripeWebhookSecret
+                  - !Ref SolidSecretsEncryptionKeySecret
 
   SolidDaemonTaskRole:
     Type: AWS::IAM::Role
@@ -760,6 +773,8 @@ Resources:
               ValueFrom: !Ref SolidStripeSecretKeySecret
             - Name: STRIPE_WEBHOOK_SECRET
               ValueFrom: !Ref SolidStripeWebhookSecret
+            - Name: SOLID_SECRETS_ENCRYPTION_KEY
+              ValueFrom: !Ref SolidSecretsEncryptionKeySecret
           LogConfiguration:
             LogDriver: awslogs
             Options:

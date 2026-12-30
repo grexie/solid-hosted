@@ -1238,28 +1238,22 @@ mod tests {
             "http://1.1.1.1",       // http:// forbidden (https:// port 443 only!)
             "https://1.1.1.1:8443", // non-443 port forbidden!
         ] {
-            let cfg = S3MountConfig {
-                endpoint_url: Some(bad_ep.into()),
-                ..bad.clone()
-            };
+            let mut cfg = bad.clone();
+            cfg.endpoint_url = Some(bad_ep.into());
             assert!(
                 validate_s3_mount(&cfg).await.is_err(),
                 "expected endpoint '{bad_ep}' to be rejected"
             );
         }
 
-        let bad_region = S3MountConfig {
-            endpoint_url: None,
-            region: "us-east-1.evil.com#".into(),
-            ..bad.clone()
-        };
+        let mut bad_region = bad.clone();
+        bad_region.endpoint_url = None;
+        bad_region.region = "us-east-1.evil.com#".into();
         assert!(validate_s3_mount(&bad_region).await.is_err());
 
-        let bad_path = S3MountConfig {
-            mount_path: "/../etc".into(),
-            endpoint_url: None,
-            ..bad.clone()
-        };
+        let mut bad_path = bad.clone();
+        bad_path.mount_path = "/../etc".into();
+        bad_path.endpoint_url = None;
         assert!(validate_s3_mount(&bad_path).await.is_err());
 
         let good = S3MountConfig {

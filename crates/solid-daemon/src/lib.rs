@@ -240,7 +240,8 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             bind_addr: "0.0.0.0:8080".parse().unwrap(),
-            admin_token: "change-me-admin-token".to_string(),
+            // SOLIDHOSTED-001: Fail closed by default; callers must configure a real token.
+            admin_token: String::new(),
             bastion_egress_url: None,
             bastion_egress_secret: String::new(),
             vnet_router_url: None,
@@ -248,6 +249,35 @@ impl Default for DaemonConfig {
             stack_volumes_bucket: None,
             pooling_max_instances: 64,
             csolid_lru_capacity: 64,
+        }
+    }
+}
+
+/// Resolves `ADMIN_API_TOKEN`, failing closed in production (`has_prod_store == true`)
+/// whenever the token is missing, blank, or left at a known development placeholder (`SOLIDHOSTED-001`).
+pub fn resolve_admin_token(raw: Option<&str>, has_prod_store: bool) -> Result<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        Some(tok)
+            if has_prod_store
+                && (tok.eq_ignore_ascii_case("dev-admin-token")
+                    || tok.eq_ignore_ascii_case("change-me-admin-token")
+                    || tok.eq_ignore_ascii_case("UNSET")
+                    || tok.len() < 16) =>
+        {
+            bail!(
+                "fatal: ADMIN_API_TOKEN must be a strong (>=16 char) non-default secret in production"
+            );
+        }
+        Some(tok) => Ok(tok.to_string()),
+        None if has_prod_store => {
+            bail!("fatal: ADMIN_API_TOKEN must be explicitly set in production");
+        }
+        None => {
+            let mut rnd = [0u8; 24];
+            getrandom::getrandom(&mut rnd)
+                .map_err(|e| anyhow::anyhow!("failed generating ephemeral dev admin token: {e}"))?;
+            Ok(format!("ephemeral-dev-{}", hex::encode(rnd)))
         }
     }
 }
@@ -359,6 +389,7 @@ pub struct SolidDaemon {
     pub stripe: stripe::StripeClient,
     pub ws_hub: ws::WsHub,
     pub replica_id: String,
+    ephemeral_cwasm_hmac_key: String,
     pub(crate) target_triple: String,
     pub(crate) csolid_cache_tag: String,
     pub(crate) old_release_cleanup_delay: Duration,
@@ -403,6 +434,9 @@ impl SolidDaemon {
         let mut rid_bytes = [0u8; 8];
         let _ = getrandom::getrandom(&mut rid_bytes);
         let replica_id = format!("rep_{}", hex::encode(rid_bytes));
+        let mut hmac_bytes = [0u8; 32];
+        let _ = getrandom::getrandom(&mut hmac_bytes);
+        let ephemeral_cwasm_hmac_key = hex::encode(hmac_bytes);
 
         Ok(Self {
             config,
@@ -433,6 +467,7 @@ impl SolidDaemon {
             stripe: stripe::StripeClient::from_env(),
             ws_hub,
             replica_id,
+            ephemeral_cwasm_hmac_key,
             target_triple: current_target_triple(),
             csolid_cache_tag: host_csolid_cache_tag(),
             old_release_cleanup_delay: Duration::from_secs(20),
@@ -638,7 +673,15 @@ impl SolidDaemon {
         std::env::var("CWASM_HMAC_SECRET")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| self.config.admin_token.clone())
+            .or_else(|| {
+                let tok = self.config.admin_token.trim();
+                if tok.is_empty() {
+                    None
+                } else {
+                    Some(tok.to_string())
+                }
+            })
+            .unwrap_or_else(|| self.ephemeral_cwasm_hmac_key.clone())
     }
 
     // ---- SOLID-001: Globally unique domain locks & DCV-gated custom domain activation ----
@@ -2599,8 +2642,8 @@ impl SolidDaemon {
             std::collections::BTreeMap::new();
         if let Some(org_id) = &rec.owner_account_id {
             if let Some(org) = self.accounts.get_account(org_id) {
-                for (k, entry) in org.env_vars {
-                    merged_env.insert(k, entry.value);
+                for (k, entry) in &org.env_vars {
+                    merged_env.insert(k.clone(), entry.value.clone());
                 }
             }
         }
@@ -2810,10 +2853,17 @@ impl SolidDaemon {
         let admin_bearer = format!("Bearer {}", self.config.admin_token);
         let is_admin_authed = !self.config.admin_token.is_empty()
             && constant_time_eq(auth.as_bytes(), admin_bearer.as_bytes());
-        // SOLID-013: Internal/operator endpoints (`/metrics`, `/v1/admin/*`, `/v1/internal/*`,
-        // `/_solid/healthz`, `/healthz`, `/readyz`) are strictly restricted to internal/loopback/mesh
-        // hosts (`is_internal_host`) and NEVER exposed on public `Host: solid.grexie.com`!
-        let is_internal_host = is_internal_health_host(&host);
+        // SOLID-013 / SOLIDHOSTED-002: Internal/operator endpoints (`/metrics`, `/v1/admin/*`,
+        // `/v1/internal/*`, `/_solid/healthz`, `/healthz`, `/readyz`) are strictly restricted to
+        // direct (non-edge-proxied) private/loopback/mesh callers and NEVER exposed via Cloudflare/ALB
+        // edge forwarding, empty Host headers, or public IP literals!
+        let is_proxied_from_edge = req.headers().contains_key("cf-ray")
+            || req.headers().contains_key("cf-connecting-ip")
+            || req.headers().contains_key("x-forwarded-for")
+            || req.headers().contains_key("x-forwarded-proto");
+        let is_internal_host = !is_proxied_from_edge
+            && is_private_or_loopback_ip(peer_ip)
+            && is_internal_health_host(&host);
         let is_debug_host = is_platform_host(&host) || is_internal_host;
 
         // SOLID-011: Daemon health endpoint moved to `/_solid/healthz` on internal hosts only
@@ -3275,7 +3325,9 @@ impl SolidDaemon {
                 .unwrap_or(false);
         if is_plain_http_edge && !host.is_empty() && !is_platform_host(&host) {
             let clean_host = host.split(':').next().unwrap_or(&host).trim();
-            if !clean_host.is_empty() {
+            // SOLIDHOSTED-005: Only issue a 308 HTTPS redirect for registered tenant domains;
+            // unregistered Host headers fall through to 404 (prevents open redirect).
+            if !clean_host.is_empty() && self.registry.resolve_domain(clean_host).is_some() {
                 let location = format!("https://{clean_host}{pq}");
                 return hyper::Response::builder()
                     .status(308)
@@ -3692,12 +3744,25 @@ pub fn resolve_verified_client_ip(headers: &hyper::HeaderMap, peer_ip: IpAddr) -
     peer_ip
 }
 
-/// Returns `true` if `host` represents an internal ALB target-group probe, IP literal, loopback,
-/// or ECS Service Connect mesh hostname (never a public tenant domain).
+fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Returns `true` ONLY if `host` represents a non-empty loopback, private VPC/ALB IP literal,
+/// or ECS Service Connect mesh hostname (`SOLIDHOSTED-002`: rejects empty Host and public IPs).
 fn is_internal_health_host(host: &str) -> bool {
     let trimmed = host.trim();
     if trimmed.is_empty() {
-        return true;
+        return false;
     }
     let bare = if trimmed.starts_with('[') {
         trimmed
@@ -3714,11 +3779,18 @@ fn is_internal_health_host(host: &str) -> bool {
             .trim_end_matches('.')
             .to_ascii_lowercase()
     };
-    bare.is_empty()
-        || bare == "localhost"
-        || bare.parse::<IpAddr>().is_ok()
+    if bare.is_empty() {
+        return false;
+    }
+    if bare == "localhost"
         || bare.ends_with(".solid-hosted.mesh")
         || bare.ends_with(".internal")
+    {
+        return true;
+    }
+    bare.parse::<IpAddr>()
+        .map(is_private_or_loopback_ip)
+        .unwrap_or(false)
 }
 
 const MAX_FORWARDED_HEADER_COUNT: usize = 128;
@@ -5026,5 +5098,126 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(replay_resp.status(), 400);
+    }
+
+    #[test]
+    fn solidhosted_001_and_002_fail_closed_admin_token_and_strict_internal_host_gate() {
+        // SOLIDHOSTED-001: production fails closed on missing, placeholder, or short tokens
+        assert!(resolve_admin_token(None, true).is_err());
+        assert!(resolve_admin_token(Some(""), true).is_err());
+        assert!(resolve_admin_token(Some("dev-admin-token"), true).is_err());
+        assert!(resolve_admin_token(Some("change-me-admin-token"), true).is_err());
+        assert!(resolve_admin_token(Some("short"), true).is_err());
+        assert_eq!(
+            resolve_admin_token(Some("prod-strong-admin-token-0123456789"), true).unwrap(),
+            "prod-strong-admin-token-0123456789"
+        );
+        // Non-production generates a unique ephemeral token rather than a static hardcoded literal
+        let dev_a = resolve_admin_token(None, false).unwrap();
+        let dev_b = resolve_admin_token(None, false).unwrap();
+        assert_ne!(dev_a, dev_b);
+        assert!(dev_a.starts_with("ephemeral-dev-"));
+        assert!(DaemonConfig::default().admin_token.is_empty());
+
+        // SOLIDHOSTED-002: reject empty Host and public IP literals; allow loopback/private/mesh only
+        assert!(!is_internal_health_host(""));
+        assert!(!is_internal_health_host("   "));
+        assert!(!is_internal_health_host("1.2.3.4"));
+        assert!(!is_internal_health_host("54.12.34.56:8080"));
+        assert!(!is_internal_health_host("[2606:4700::1]:443"));
+        assert!(!is_internal_health_host("solid.grexie.com"));
+        assert!(is_internal_health_host("127.0.0.1:8080"));
+        assert!(is_internal_health_host("[::1]:8080"));
+        assert!(is_internal_health_host("172.31.10.42:8080"));
+        assert!(is_internal_health_host("localhost:8080"));
+        assert!(is_internal_health_host("daemon.solid-hosted.mesh:8080"));
+    }
+
+    #[tokio::test]
+    async fn solidhosted_005_plain_http_redirect_rejects_unregistered_hosts_and_allows_registered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let registry = TenantRegistry::new();
+        registry.upsert_tenant(TenantRecord {
+            tenant_id: "app_redir".to_string(),
+            tier: SubscriptionTier::Starter,
+            subscription_active: true,
+            domains: vec!["registered.example.com".to_string()],
+            ..Default::default()
+        });
+        let daemon = SolidDaemon::new(
+            DaemonConfig {
+                admin_token: "test-strong-admin-token-0123456789".to_string(),
+                ..DaemonConfig::default()
+            },
+            registry,
+            Arc::new(solid_hosted_s3::InMemoryArtifactRepo::new()),
+            HashMap::new(),
+            None,
+            Arc::new(InMemoryLedgerSink::default()),
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let d_srv = daemon.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (stream, peer) = listener.accept().await.unwrap();
+                let d = d_srv.clone();
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |req| {
+                        let d = d.clone();
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                d.handle_http_with_peer(req, peer.ip()).await,
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        async fn raw_http(addr: SocketAddr, req: &str) -> String {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        // 1. Unregistered Host over plain HTTP MUST NOT return a 308 open redirect (returns 404).
+        let unreg = raw_http(
+            addr,
+            "GET /evil?next=1 HTTP/1.1\r\nHost: attacker.example.org\r\nX-Forwarded-Proto: http\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(unreg.starts_with("HTTP/1.1 404"), "unexpected: {unreg}");
+        assert!(!unreg.to_ascii_lowercase().contains("\r\nlocation:"));
+
+        // 2. Registered tenant Host over plain HTTP still upgrades cleanly via 308 HTTPS redirect.
+        let reg = raw_http(
+            addr,
+            "GET /hello?a=1 HTTP/1.1\r\nHost: registered.example.com\r\nX-Forwarded-Proto: http\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(reg.starts_with("HTTP/1.1 308"), "unexpected: {reg}");
+        assert!(
+            reg.contains("location: https://registered.example.com/hello?a=1"),
+            "unexpected: {reg}"
+        );
+
+        // 3. SOLIDHOSTED-002: edge-proxied request with loopback/private Host MUST NOT reach /metrics.
+        let proxied = raw_http(
+            addr,
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Forwarded-For: 203.0.113.5\r\nAuthorization: Bearer test-strong-admin-token-0123456789\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(proxied.starts_with("HTTP/1.1 404"), "unexpected: {proxied}");
+
+        let _ = srv.await;
     }
 }

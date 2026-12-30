@@ -16,7 +16,8 @@ use solid_db::{
 };
 use solid_hosted_common::{
     AccountRecord, AccountStore, BillingMode, CustomHostnameRecord, McpTokenRecord, OrgUser,
-    PasskeyCredential, PasskeyInvite, SessionRecord, StackRecord, TenantRecord, UsageDelta,
+    PasskeyCredential, PasskeyInvite, SecretsCipher, SessionRecord, StackRecord, TenantRecord,
+    UsageDelta,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -495,6 +496,7 @@ fn parse_ddb_item(row: &HashMap<String, AttributeValue>) -> Option<Item> {
 pub struct ControlPlaneStore {
     client: DynamoClient,
     table_name: String,
+    secrets_cipher: Option<Arc<SecretsCipher>>,
 }
 
 impl ControlPlaneStore {
@@ -502,11 +504,53 @@ impl ControlPlaneStore {
         Self {
             client,
             table_name: table_name.into(),
+            secrets_cipher: SecretsCipher::from_env().map(Arc::new),
+        }
+    }
+
+    pub fn with_secrets_cipher(mut self, cipher: Option<Arc<SecretsCipher>>) -> Self {
+        self.secrets_cipher = cipher;
+        self
+    }
+
+    fn serialize_tenant(&self, rec: &TenantRecord) -> Result<String> {
+        if let Some(c) = &self.secrets_cipher {
+            let sealed = c.seal_tenant_record(rec)?;
+            Ok(serde_json::to_string(&sealed)?)
+        } else {
+            Ok(serde_json::to_string(rec)?)
+        }
+    }
+
+    fn deserialize_tenant(&self, json: &str) -> Result<TenantRecord> {
+        let rec = serde_json::from_str::<TenantRecord>(json)?;
+        if let Some(c) = &self.secrets_cipher {
+            Ok(c.unseal_tenant_record(&rec)?)
+        } else {
+            Ok(rec)
+        }
+    }
+
+    fn serialize_account(&self, acc: &AccountRecord) -> Result<String> {
+        if let Some(c) = &self.secrets_cipher {
+            let sealed = c.seal_account_record(acc)?;
+            Ok(serde_json::to_string(&sealed)?)
+        } else {
+            Ok(serde_json::to_string(acc)?)
+        }
+    }
+
+    fn deserialize_account(&self, json: &str) -> Result<AccountRecord> {
+        let acc = serde_json::from_str::<AccountRecord>(json)?;
+        if let Some(c) = &self.secrets_cipher {
+            Ok(c.unseal_account_record(&acc)?)
+        } else {
+            Ok(acc)
         }
     }
 
     pub async fn save_tenant(&self, rec: &TenantRecord) -> Result<()> {
-        let json = serde_json::to_string(rec)?;
+        let json = self.serialize_tenant(rec)?;
         self.client
             .put_item()
             .table_name(&self.table_name)
@@ -538,7 +582,7 @@ impl ControlPlaneStore {
                 .context("control-plane load_all_tenants failed")?;
             for row in out.items() {
                 if let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) {
-                    if let Ok(rec) = serde_json::from_str::<TenantRecord>(json) {
+                    if let Ok(rec) = self.deserialize_tenant(json) {
                         list.push(rec);
                     }
                 }
@@ -668,7 +712,7 @@ impl ControlPlaneStore {
         acc_item.insert("sk".into(), AttributeValue::S("ACCOUNT".to_string()));
         acc_item.insert(
             "record_json".into(),
-            AttributeValue::S(serde_json::to_string(account)?),
+            AttributeValue::S(self.serialize_account(account)?),
         );
         tx_items.push(
             TransactWriteItem::builder()
@@ -691,7 +735,7 @@ impl ControlPlaneStore {
             t_item.insert("sk".into(), AttributeValue::S("META".to_string()));
             t_item.insert(
                 "record_json".into(),
-                AttributeValue::S(serde_json::to_string(t)?),
+                AttributeValue::S(self.serialize_tenant(t)?),
             );
             tx_items.push(
                 TransactWriteItem::builder()
@@ -803,7 +847,7 @@ impl ControlPlaneStore {
         acc_item.insert("sk".into(), AttributeValue::S("ACCOUNT".to_string()));
         acc_item.insert(
             "record_json".into(),
-            AttributeValue::S(serde_json::to_string(account)?),
+            AttributeValue::S(self.serialize_account(account)?),
         );
         tx_items.push(
             TransactWriteItem::builder()
@@ -866,7 +910,7 @@ impl ControlPlaneStore {
         acc_item.insert("sk".into(), AttributeValue::S("ACCOUNT".to_string()));
         acc_item.insert(
             "record_json".into(),
-            AttributeValue::S(serde_json::to_string(account)?),
+            AttributeValue::S(self.serialize_account(account)?),
         );
         let tx_items = vec![
             TransactWriteItem::builder()
@@ -897,13 +941,32 @@ impl ControlPlaneStore {
     }
 
     pub async fn save_account(&self, rec: &AccountRecord) -> Result<()> {
-        self.put_meta(&format!("ACCOUNT#{}", rec.account_id), "ACCOUNT", rec).await
+        let json = self.serialize_account(rec)?;
+        self.client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(format!("ACCOUNT#{}", rec.account_id)))
+            .item("sk", AttributeValue::S("ACCOUNT".to_string()))
+            .item("record_json", AttributeValue::S(json))
+            .send()
+            .await
+            .context("control-plane save_account failed")?;
+        Ok(())
     }
 
     /// O(1) direct `GetItem` lookup for an organisation `AccountRecord`.
     pub async fn load_account(&self, account_id: &str) -> Result<Option<AccountRecord>> {
-        self.load_json_item::<AccountRecord>(&format!("ACCOUNT#{account_id}"), "ACCOUNT")
-            .await
+        let Some(rec) = self
+            .load_json_item::<AccountRecord>(&format!("ACCOUNT#{account_id}"), "ACCOUNT")
+            .await?
+        else {
+            return Ok(None);
+        };
+        if let Some(c) = &self.secrets_cipher {
+            Ok(Some(c.unseal_account_record(&rec)?))
+        } else {
+            Ok(Some(rec))
+        }
     }
 
     pub async fn save_user(&self, user: &OrgUser) -> Result<()> {
@@ -1046,10 +1109,7 @@ impl ControlPlaneStore {
         let org_id = cred.account_id.clone();
         let user_id = cred.user_id.clone();
         store.upsert_credential(cred);
-        if let Some(org) = self
-            .load_json_item::<AccountRecord>(&format!("ACCOUNT#{org_id}"), "ACCOUNT")
-            .await?
-        {
+        if let Some(org) = self.load_account(&org_id).await? {
             store.upsert_account(org);
         }
         if let Some(user) = self
@@ -1166,7 +1226,14 @@ impl ControlPlaneStore {
                 .send()
                 .await
             {
-                Ok(_) => return Ok(StripeApplyOutcome::Applied(updated)),
+                Ok(_) => {
+                    let unsealed = if let Some(c) = &self.secrets_cipher {
+                        c.unseal_account_record(&updated)?
+                    } else {
+                        updated
+                    };
+                    return Ok(StripeApplyOutcome::Applied(unsealed));
+                }
                 Err(sdk_err) => {
                     if let Some(
                         aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::TransactionCanceledException(tce),
@@ -1402,10 +1469,7 @@ impl ControlPlaneStore {
         let org_id = tok.account_id.clone();
         let user_id = tok.user_id.clone();
         store.upsert_mcp_token(tok);
-        if let Some(org) = self
-            .load_json_item::<AccountRecord>(&format!("ACCOUNT#{org_id}"), "ACCOUNT")
-            .await?
-        {
+        if let Some(org) = self.load_account(&org_id).await? {
             store.upsert_account(org);
         }
         if let Some(user) = self
@@ -1432,10 +1496,7 @@ impl ControlPlaneStore {
         let org_id = sess.org_id.clone();
         let user_id = sess.user_id.clone();
         store.insert_session(sess);
-        if let Some(org) = self
-            .load_json_item::<AccountRecord>(&format!("ACCOUNT#{org_id}"), "ACCOUNT")
-            .await?
-        {
+        if let Some(org) = self.load_account(&org_id).await? {
             store.upsert_account(org);
         }
         if let Some(user) = self
@@ -1477,7 +1538,7 @@ impl ControlPlaneStore {
                 };
                 match sk {
                     Some("ACCOUNT") => {
-                        if let Ok(rec) = serde_json::from_str::<AccountRecord>(json) {
+                        if let Ok(rec) = self.deserialize_account(json) {
                             store.upsert_account(rec);
                         }
                     }

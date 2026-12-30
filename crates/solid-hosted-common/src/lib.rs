@@ -7,7 +7,9 @@
 pub mod billing;
 pub mod cloudflare;
 pub mod names;
+pub mod secrets;
 pub mod stack;
+pub use secrets::{SecretsCipher, SecretsCipherError, ENCRYPTED_SECRET_PREFIX};
 pub use billing::{
     render_env_views, AccountRecord, AccountStore, AuthContext, BasePackagePricing, BillingMode,
     EnvVarEntry, EnvVarView, McpTokenRecord, OrgRole, OrgUser, PasskeyCredential, PasskeyInvite,
@@ -191,6 +193,13 @@ pub struct S3MountConfig {
     pub force_path_style: bool,
     #[serde(default)]
     pub readonly: bool,
+}
+
+impl Drop for S3MountConfig {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.secret_access_key.zeroize();
+    }
 }
 
 fn default_s3_region() -> String {

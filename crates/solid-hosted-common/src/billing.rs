@@ -72,6 +72,15 @@ pub struct EnvVarEntry {
     pub secret: bool,
 }
 
+impl Drop for EnvVarEntry {
+    fn drop(&mut self) {
+        if self.secret {
+            use zeroize::Zeroize;
+            self.value.zeroize();
+        }
+    }
+}
+
 /// Safe API view of an environment variable: `value` is `Some(...)` for public vars and
 /// ALWAYS `None` for secret vars (write-only; never readable once set).
 #[derive(Debug, Clone, Serialize, Deserialize)]

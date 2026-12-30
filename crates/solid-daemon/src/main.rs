@@ -38,10 +38,15 @@ async fn main() -> Result<()> {
         None => "dev-vnet-shared-secret".to_string(),
     };
 
+    // SOLIDHOSTED-001: Fail closed in production if ADMIN_API_TOKEN is missing or set to a default placeholder!
+    let admin_token = solid_daemon::resolve_admin_token(
+        std::env::var("ADMIN_API_TOKEN").ok().as_deref(),
+        has_prod_store,
+    )?;
+
     let config = DaemonConfig {
         bind_addr,
-        admin_token: std::env::var("ADMIN_API_TOKEN")
-            .unwrap_or_else(|_| "dev-admin-token".to_string()),
+        admin_token,
         bastion_egress_url: std::env::var("BASTION_EGRESS_URL")
             .ok()
             .filter(|s| !s.is_empty()),

@@ -1,0 +1,292 @@
+//! Application-level AES-256-GCM envelope encryption & zeroization for tenant secrets
+//! stored in control-plane DynamoDB records (`SOLIDHOSTED-003`).
+//!
+//! - Encrypts write-only tenant & org secret env vars (`EnvVarEntry.secret == true`) and
+//!   BYO S3 `S3MountConfig.secret_access_key` with random 96-bit nonces and tenant/field-bound AAD.
+//! - Key material is held in a `ZeroizeOnDrop` buffer and derived via domain-separated SHA-256
+//!   (or loaded directly from a 64-hex-char 256-bit `SOLID_SECRETS_ENCRYPTION_KEY`).
+//! - Ciphertext format: `"enc:v1:<24-hex-nonce>:<hex-ciphertext+tag>"`.
+//! - Legacy unencrypted records without the `"enc:v1:"` prefix remain readable for zero-downtime
+//!   rolling migration and are transparently encrypted on next write.
+
+use crate::{AccountRecord, TenantRecord};
+use aes_gcm::{
+    aead::{Aead, KeyInit, Payload},
+    Aes256Gcm, Nonce,
+};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+pub const ENCRYPTED_SECRET_PREFIX: &str = "enc:v1:";
+const KEK_DOMAIN_SEP: &[u8] = b"solid-hosted:secrets-kek:v1:";
+const AAD_DOMAIN_PREFIX: &str = "solid-hosted:v1:";
+
+#[derive(Debug, Error)]
+pub enum SecretsCipherError {
+    #[error("malformed encrypted secret envelope")]
+    MalformedEnvelope,
+    #[error("encrypted secret authentication failed (wrong key, tampered ciphertext, or mismatched tenant/field AAD)")]
+    AuthenticationFailed,
+    #[error("random nonce generation failed")]
+    RngFailed,
+    #[error("decrypted secret is not valid UTF-8")]
+    InvalidUtf8,
+}
+
+/// Application-level AES-256-GCM cipher for sealing tenant & org secrets before DynamoDB persistence.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct SecretsCipher {
+    key: [u8; 32],
+}
+
+impl SecretsCipher {
+    /// Creates a cipher directly from a 32-byte key.
+    pub fn from_raw_key(key: [u8; 32]) -> Self {
+        Self { key }
+    }
+
+    /// Parses a key from a 64-char hex string or derives a 256-bit key via domain-separated SHA-256.
+    pub fn from_key_material(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("UNSET") {
+            return None;
+        }
+        if trimmed.len() == 64 {
+            if let Ok(bytes) = hex::decode(trimmed) {
+                if bytes.len() == 32 {
+                    let mut key = [0u8; 32];
+                    key.copy_from_slice(&bytes);
+                    return Some(Self { key });
+                }
+            }
+        }
+        let mut h = Sha256::new();
+        h.update(KEK_DOMAIN_SEP);
+        h.update(trimmed.as_bytes());
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&h.finalize());
+        Some(Self { key })
+    }
+
+    /// Loads the sealing cipher from `SOLID_SECRETS_ENCRYPTION_KEY`, if configured.
+    pub fn from_env() -> Option<Self> {
+        let raw = std::env::var("SOLID_SECRETS_ENCRYPTION_KEY").ok()?;
+        Self::from_key_material(&raw)
+    }
+
+    /// Encrypts `plaintext` with a fresh random 96-bit nonce and `aad_context`-bound AAD.
+    /// Idempotent: already-sealed `"enc:v1:"` values are returned unchanged.
+    pub fn seal(&self, aad_context: &str, plaintext: &str) -> Result<String, SecretsCipherError> {
+        if plaintext.starts_with(ENCRYPTED_SECRET_PREFIX) {
+            return Ok(plaintext.to_string());
+        }
+        let mut nonce_bytes = [0u8; 12];
+        getrandom::getrandom(&mut nonce_bytes).map_err(|_| SecretsCipherError::RngFailed)?;
+        let cipher = Aes256Gcm::new_from_slice(&self.key)
+            .map_err(|_| SecretsCipherError::AuthenticationFailed)?;
+        let aad = format!("{AAD_DOMAIN_PREFIX}{aad_context}");
+        #[allow(deprecated)]
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ct = cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| SecretsCipherError::AuthenticationFailed)?;
+        Ok(format!(
+            "{ENCRYPTED_SECRET_PREFIX}{}:{}",
+            hex::encode(nonce_bytes),
+            hex::encode(ct)
+        ))
+    }
+
+    /// Decrypts a sealed `"enc:v1:"` secret and verifies its GCM tag + `aad_context`.
+    /// Legacy plaintext values without `"enc:v1:"` pass through unchanged for zero-downtime migration.
+    pub fn unseal(&self, aad_context: &str, stored: &str) -> Result<String, SecretsCipherError> {
+        let Some(rest) = stored.strip_prefix(ENCRYPTED_SECRET_PREFIX) else {
+            return Ok(stored.to_string());
+        };
+        let (nonce_hex, ct_hex) = rest
+            .split_once(':')
+            .ok_or(SecretsCipherError::MalformedEnvelope)?;
+        let nonce_bytes =
+            hex::decode(nonce_hex).map_err(|_| SecretsCipherError::MalformedEnvelope)?;
+        if nonce_bytes.len() != 12 {
+            return Err(SecretsCipherError::MalformedEnvelope);
+        }
+        let ct = hex::decode(ct_hex).map_err(|_| SecretsCipherError::MalformedEnvelope)?;
+        let cipher = Aes256Gcm::new_from_slice(&self.key)
+            .map_err(|_| SecretsCipherError::AuthenticationFailed)?;
+        let aad = format!("{AAD_DOMAIN_PREFIX}{aad_context}");
+        #[allow(deprecated)]
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let mut pt = cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: &ct,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| SecretsCipherError::AuthenticationFailed)?;
+        let out = String::from_utf8(pt.clone()).map_err(|_| SecretsCipherError::InvalidUtf8);
+        pt.zeroize();
+        out
+    }
+
+    /// Returns a clone of `rec` with all secret env vars and BYO S3 `secret_access_key`s sealed.
+    pub fn seal_tenant_record(&self, rec: &TenantRecord) -> Result<TenantRecord, SecretsCipherError> {
+        let mut out = rec.clone();
+        for (k, entry) in out.env_vars.iter_mut() {
+            if entry.secret {
+                let ctx = format!("tenant:{}:env:{k}", out.tenant_id);
+                entry.value = self.seal(&ctx, &entry.value)?;
+            }
+        }
+        for m in out.storage_mounts.iter_mut() {
+            if !m.secret_access_key.is_empty() {
+                let ctx = format!("tenant:{}:s3:{}", out.tenant_id, m.mount_path);
+                m.secret_access_key = self.seal(&ctx, &m.secret_access_key)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Unseals all secret env vars and BYO S3 `secret_access_key`s on a loaded `TenantRecord`.
+    pub fn unseal_tenant_record(
+        &self,
+        rec: &TenantRecord,
+    ) -> Result<TenantRecord, SecretsCipherError> {
+        let mut out = rec.clone();
+        for (k, entry) in out.env_vars.iter_mut() {
+            if entry.secret {
+                let ctx = format!("tenant:{}:env:{k}", out.tenant_id);
+                entry.value = self.unseal(&ctx, &entry.value)?;
+            }
+        }
+        for m in out.storage_mounts.iter_mut() {
+            if !m.secret_access_key.is_empty() {
+                let ctx = format!("tenant:{}:s3:{}", out.tenant_id, m.mount_path);
+                m.secret_access_key = self.unseal(&ctx, &m.secret_access_key)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns a clone of `acc` with all secret `env_vars` sealed.
+    pub fn seal_account_record(
+        &self,
+        acc: &AccountRecord,
+    ) -> Result<AccountRecord, SecretsCipherError> {
+        let mut out = acc.clone();
+        for (k, entry) in out.env_vars.iter_mut() {
+            if entry.secret {
+                let ctx = format!("org:{}:env:{k}", out.account_id);
+                entry.value = self.seal(&ctx, &entry.value)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Unseals all secret `env_vars` on a loaded `AccountRecord`.
+    pub fn unseal_account_record(
+        &self,
+        acc: &AccountRecord,
+    ) -> Result<AccountRecord, SecretsCipherError> {
+        let mut out = acc.clone();
+        for (k, entry) in out.env_vars.iter_mut() {
+            if entry.secret {
+                let ctx = format!("org:{}:env:{k}", out.account_id);
+                entry.value = self.unseal(&ctx, &entry.value)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EnvVarEntry, S3MountConfig};
+
+    #[test]
+    fn solidhosted_003_envelope_encryption_binds_tenant_aad_and_supports_legacy_plaintext() {
+        let cipher = SecretsCipher::from_key_material(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+
+        let mut rec = TenantRecord {
+            tenant_id: "app_alpha".to_string(),
+            ..Default::default()
+        };
+        rec.env_vars.insert(
+            "PUBLIC_URL".to_string(),
+            EnvVarEntry {
+                value: "https://example.com".to_string(),
+                secret: false,
+            },
+        );
+        rec.env_vars.insert(
+            "DB_PASSWORD".to_string(),
+            EnvVarEntry {
+                value: "super-secret-value-42".to_string(),
+                secret: true,
+            },
+        );
+        rec.storage_mounts.push(S3MountConfig {
+            mount_path: "/data".to_string(),
+            bucket: "my-bucket".to_string(),
+            prefix: String::new(),
+            endpoint_url: None,
+            region: "eu-west-1".to_string(),
+            access_key_id: "AKIAEXAMPLE".to_string(),
+            secret_access_key: "byo-s3-secret-key-99".to_string(),
+            force_path_style: false,
+            readonly: false,
+        });
+
+        let sealed = cipher.seal_tenant_record(&rec).unwrap();
+        assert_eq!(sealed.env_vars["PUBLIC_URL"].value, "https://example.com");
+        assert!(sealed.env_vars["DB_PASSWORD"]
+            .value
+            .starts_with(ENCRYPTED_SECRET_PREFIX));
+        assert!(!sealed.env_vars["DB_PASSWORD"]
+            .value
+            .contains("super-secret-value-42"));
+        assert!(sealed.storage_mounts[0]
+            .secret_access_key
+            .starts_with(ENCRYPTED_SECRET_PREFIX));
+        assert!(!sealed.storage_mounts[0]
+            .secret_access_key
+            .contains("byo-s3-secret-key-99"));
+
+        // Round-trip unseal restores exact plaintext.
+        let unsealed = cipher.unseal_tenant_record(&sealed).unwrap();
+        assert_eq!(unsealed.env_vars["DB_PASSWORD"].value, "super-secret-value-42");
+        assert_eq!(
+            unsealed.storage_mounts[0].secret_access_key,
+            "byo-s3-secret-key-99"
+        );
+
+        // Cross-tenant ciphertext swap MUST fail AAD authentication!
+        let mut swapped = sealed.clone();
+        swapped.tenant_id = "app_beta".to_string();
+        assert!(cipher.unseal_tenant_record(&swapped).is_err());
+
+        // Wrong key MUST fail closed.
+        let wrong_cipher = SecretsCipher::from_key_material("different-master-key").unwrap();
+        assert!(wrong_cipher.unseal_tenant_record(&sealed).is_err());
+
+        // Legacy plaintext rows remain readable for zero-downtime migration.
+        let legacy_unsealed = cipher.unseal_tenant_record(&rec).unwrap();
+        assert_eq!(
+            legacy_unsealed.env_vars["DB_PASSWORD"].value,
+            "super-secret-value-42"
+        );
+    }
+}

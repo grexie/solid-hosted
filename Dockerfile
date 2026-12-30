@@ -5,7 +5,10 @@
 #   docker buildx build --platform linux/arm64 --target egress -t <repo>/solid-egress:latest .
 #   docker buildx build --platform linux/arm64 --target vnet   -t <repo>/solid-vnet:latest .
 
-FROM --platform=linux/arm64 rust:1-bookworm AS builder
+ARG RUST_BUILDER_IMAGE=rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+ARG RUNTIME_BASE_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+
+FROM --platform=linux/arm64 ${RUST_BUILDER_IMAGE} AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
       pkg-config libssl-dev cmake clang lld git ca-certificates \
     && ln -sf /usr/bin/ld.lld /usr/bin/ld \
@@ -13,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build/solid-hosted
-COPY Cargo.toml /build/solid-hosted/Cargo.toml
+COPY Cargo.toml Cargo.lock /build/solid-hosted/
 COPY crates /build/solid-hosted/crates
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -23,13 +26,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64 \
     CARGO_PROFILE_RELEASE_LTO=false \
     CARGO_PROFILE_RELEASE_DEBUG=0 \
-    cargo build --release -j 1 --bin solid-daemon --bin solid-bastion --bin solid-vnet \
+    cargo build --release --locked -j 1 --bin solid-daemon --bin solid-bastion --bin solid-vnet \
     && cp /build/solid-hosted/target/release/solid-daemon /usr/local/bin/solid-daemon \
     && cp /build/solid-hosted/target/release/solid-bastion /usr/local/bin/solid-bastion \
     && cp /build/solid-hosted/target/release/solid-vnet /usr/local/bin/solid-vnet
 
 # --- Target 1: AWS ECS Fargate ARM64 multi-tenant daemon (`solid-daemon`) ---
-FROM --platform=linux/arm64 debian:bookworm-slim AS daemon
+FROM --platform=linux/arm64 ${RUNTIME_BASE_IMAGE} AS daemon
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
@@ -45,7 +48,7 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
 ENTRYPOINT ["/usr/local/bin/solid-daemon"]
 
 # --- Target 2: Dedicated Zero-Trust External Egress Proxy (`solid-egress`) ---
-FROM --platform=linux/arm64 debian:bookworm-slim AS egress
+FROM --platform=linux/arm64 ${RUNTIME_BASE_IMAGE} AS egress
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
@@ -60,7 +63,7 @@ STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/solid-bastion"]
 
 # --- Target 3: Central Stack Virtual Network Router (`solid-vnet`) ---
-FROM --platform=linux/arm64 debian:bookworm-slim AS vnet
+FROM --platform=linux/arm64 ${RUNTIME_BASE_IMAGE} AS vnet
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
