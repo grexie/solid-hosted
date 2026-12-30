@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ruby (`solid build --ruby`) · Solid</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Solid Runtime">
+  <meta property="og:title" content="Ruby (`solid build --ruby`) · Solid">
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <link rel="alternate" type="text/markdown" href="/langs/ruby.md?raw=1">
+  <link rel="stylesheet" href="/styles.css?v=20261224c">
+  <link rel="stylesheet" href="/reader.css?v=20261224d">
+  <script defer src="/lang-runner.js"></script>
+</head>
+<body class="reader">
+  <a class="skip" href="#article">Skip to content</a>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
+        <span>Solid</span>
+      </a>
+      <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="raw" href="/langs/ruby.md?raw=1" type="text/markdown">
+        <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
+        <span>View </span>Markdown
+      </a>
+    </div>
+    <div class="progress" aria-hidden="true"></div>
+  </header>
+  <main>
+    <div class="mast">
+      <div class="measure">
+        <div class="identity">
+          <strong>SOL-RB</strong>
+          <span class="status">Embedded Pure Rust · Zero LLVM</span>
+          <span class="category">Bundler · Gemfile</span>
+        </div>
+        <h1>Ruby (<code>solid build --ruby</code>)</h1>
+        <div class="seal" aria-hidden="true">
+          <svg viewBox="0 0 260 260" fill="none">
+            <circle cx="130" cy="130" r="118" stroke="#2997ff" stroke-opacity=".24" stroke-dasharray="2 7"/>
+            <circle cx="130" cy="130" r="92" stroke="#64d2ff" stroke-opacity=".35"/>
+            <polygon points="130,38 208,83 208,177 130,222 52,177 52,83" stroke="#2997ff" stroke-width="1.6" stroke-opacity=".65" fill="rgba(0,113,227,0.10)"/>
+            <polygon points="130,68 182,98 182,162 130,192 78,162 78,98" stroke="#64d2ff" stroke-width="1.4" stroke-opacity=".8" fill="rgba(41,151,255,0.16)"/>
+            <circle cx="130" cy="130" r="14" fill="#64d2ff" fill-opacity=".85"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+    <div class="measure layout">
+      <aside>
+        <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#packaging-standard-bundler-gemfile-gemspec">Packaging Standard (Bundler Gemfile + *.gemspec)</a><a href="#type-mapping">Type Mapping</a><a href="#cli-usage">CLI Usage</a><a href="#runnable-examples">Runnable Examples</a><a href="#differences-from-official-ruby-cruby-yarv">Differences from Official Ruby (CRuby / YARV)</a></nav></details>
+        <div class="aside-links"><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
+      </aside>
+      <article id="article">
+        <dl class="metadata"><dt>CLI Flag</dt><dd><code>--ruby</code></dd><dt>Packaging Standard</dt><dd>Bundler (<code>Gemfile</code> with local <code>path:</code> gems, <code>*.gemspec</code>, <code>lib/**/*.rb</code>, <code>bin/*</code> / <code>main.rb</code>)</dd><dt>Solid Manifest Integration</dt><dd>Sibling <code>solid.toml</code> in gem/app root</dd><dt>Compiler Backend</dt><dd>Pure-Rust Solid frontend -&gt; Canonical <code>IrProgram</code> -&gt; Compact WASI P2 (Zero CRuby / mruby VM)</dd><dt>Browser Wasm Compiler</dt><dd><code>/compilers/solid-ruby.wasm</code> (lazy-loaded on demand — ~900 KiB uncompressed, zero TypeScript/C++ weight!)</dd></dl>
+<h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
+<p>Solid&#x27;s <code>--ruby</code> compiler brings expressive Ruby (<code>def</code>/<code>end</code>, <code>class</code>, <code>#{...}</code> string interpolation, <code>if</code>/<code>elsif</code>/<code>else</code>/<code>end</code>, <code>while</code>, <code>puts</code>, arrays) to Solid&#x27;s canonical IR and compact WASI Preview 2 component pipeline — with zero CRuby interpreter overhead and instant browser-side compilation via the lazy-loaded <code>solid-ruby.wasm</code> frontend.</p>
+<h2 id="packaging-standard-bundler-gemfile-gemspec">Packaging Standard (Bundler <code>Gemfile</code> + <code>*.gemspec</code>)<a class="anchor" href="#packaging-standard-bundler-gemfile-gemspec" aria-label="Link to Packaging Standard (Bundler `Gemfile` + `*.gemspec`)">#</a></h2>
+<div class="listing"><div class="tools"><span>ruby</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code># Gemfile
+source &quot;https://rubygems.org&quot;
+
+gem &quot;solid_math&quot;, path: &quot;../solid_math&quot;</code></pre></div>
+<div class="listing"><div class="tools"><span>ruby</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code># pricing.gemspec
+Gem::Specification.new do |spec|
+  spec.name = &quot;pricing&quot;
+  spec.version = &quot;0.1.0&quot;
+  spec.files = Dir[&quot;lib/**/*.rb&quot;]
+end</code></pre></div>
+<p>Solid discovers <code>lib/**/*.rb</code>, local <code>path:</code> gem dependencies from <code>Gemfile</code>, and entry files (<code>main.rb</code>, <code>app.rb</code>, or <code>lib/&lt;gem&gt;.rb</code>).</p>
+<h2 id="type-mapping">Type Mapping<a class="anchor" href="#type-mapping" aria-label="Link to Type Mapping">#</a></h2>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Ruby Value / Expression</th><th>Solid Canonical IR (<code>IrType</code>)</th><th>Wasm Representation</th></tr></thead><tbody><tr><td><code>Float</code> literals / arithmetic</td><td><code>IrType::Number</code></td><td><code>f64</code></td></tr><tr><td><code>Integer</code></td><td><code>IrType::BigInt</code></td><td><code>i64</code></td></tr><tr><td><code>true</code> / <code>false</code></td><td><code>IrType::Boolean</code></td><td><code>i32</code></td></tr><tr><td><code>String</code> (<code>&quot;...&quot;</code>, <code>#{expr}</code>)</td><td><code>IrType::String</code></td><td>UTF-8 heap ptr (<code>i32</code>)</td></tr><tr><td><code>Array</code> (<code>[...]</code>)</td><td><code>IrType::Array(T)</code></td><td>Contiguous typed array (<code>i32</code>)</td></tr><tr><td><code>class ... end</code></td><td><code>IrType::Class</code></td><td>Deterministic struct + methods</td></tr></tbody></table></div>
+<h2 id="cli-usage">CLI Usage<a class="anchor" href="#cli-usage" aria-label="Link to CLI Usage">#</a></h2>
+<div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>solid build --ruby . -o pricing.solid
+solid run --ruby .</code></pre></div>
+<h2 id="runnable-examples">Runnable Examples<a class="anchor" href="#runnable-examples" aria-label="Link to Runnable Examples">#</a></h2>
+<div class="runnable-card" data-lang="ruby"><div class="tools"><span>lib/main.rb · <strong>ruby</strong></span><div class="tools-actions"><button type="button" class="btn-run-wasm">Run in Browser (Wasm)</button><button type="button" class="btn-run-sandbox">Run in Metered Sandbox</button><button type="button" class="btn-reset">Reset</button><button type="button" class="btn-copy">Copy</button></div></div><textarea class="runnable-editor" spellcheck="false" aria-label="Editable ruby example">class Account
+  def initialize(owner, balance)
+    @owner = owner
+    @balance = balance
+  end
+
+  def deposit(amount)
+    @balance = @balance + amount
+    return @balance
+  end
+end
+
+def factorial(n)
+  result = 1
+  i = 2
+  while i &lt;= n
+    result = result * i
+    i = i + 1
+  end
+  return result
+end
+
+acct = Account.new(&quot;Ada&quot;, 150.5)
+updated = acct.deposit(49.5)
+puts &quot;Updated balance: #{updated}&quot;
+puts &quot;6! = #{factorial(6)}&quot;</textarea><div class="runnable-output" hidden><div class="runnable-meta"></div><pre class="runnable-console"></pre></div></div>
+<h2 id="differences-from-official-ruby-cruby-yarv">Differences from Official Ruby (<code>CRuby</code> / YARV)<a class="anchor" href="#differences-from-official-ruby-cruby-yarv" aria-label="Link to Differences from Official Ruby (`CRuby` / YARV)">#</a></h2>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Aspect</th><th>Official CRuby</th><th>Solid <code>--ruby</code></th></tr></thead><tbody><tr><td>Runtime</td><td>CRuby VM + GC (~15+ MB)</td><td>Ahead-of-time compact Wasm (a few KiB)</td></tr><tr><td>Metaprogramming (<code>eval</code>, <code>method_missing</code>, open classes)</td><td>Dynamic runtime dispatch</td><td>Static ahead-of-time class &amp; method layout</td></tr><tr><td>Type discipline</td><td>Fully dynamic duck typing</td><td>Static type inference into canonical Solid IR</td></tr><tr><td>Native C gems</td><td>Host OS shared libraries</td><td>Portable WIT capabilities (<code>solid:crypto</code>, <code>solid:ml</code>, <code>solid:ui</code>)</td></tr><tr><td>Browser playground footprint</td><td>~15 MB Wasm VM</td><td>~900 KiB lazy-loaded <code>solid-ruby.wasm</code> compiler</td></tr></tbody></table></div>
+      </article>
+    </div>
+  </main>
+  <footer class="measure">
+    <a href="/langs/">Solid Language Compilers (11 Languages)</a>
+    <a href="/#playground">Live Metered Sandbox</a>
+    <a href="#top">Back to top ↑</a>
+  </footer>
+</body>
+</html>

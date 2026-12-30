@@ -1,0 +1,36 @@
+# Solid Hosted & Solid Runtime — LLM / Agent Discovery Index
+
+> Solid Hosted is the prepaid, zero-free-tier cloud platform for portable WASI Preview 2 (`.solid`) applications on auto-scaling AWS ECS Fargate ARM64, powered by the open-source pure-Rust Solid runtime.
+
+## Agent Skills & MCP Server
+- Solid Hosted Deployment & Management Skill (MCP): https://solid.grexie.com/skill/hosted/SKILL.md
+- Solid Hosted Streamable HTTP MCP Endpoint: https://solid.grexie.com/mcp
+- Open-Source Solid Runtime & Packaging Skill: https://solid.grexie.com/skill/SKILL.md
+
+## CLI & Language Host Plugins Installer
+- One-line Installer (`~/.solid` + PATH): `curl -fsSL https://solid.grexie.com/install.sh | sh`
+- Source Repository: https://github.com/grexie/solid
+- Prebuilt CLI Tarballs:
+  - macOS Apple Silicon (darwin-arm64): https://solid.grexie.com/downloads/solid-darwin-arm64.tar.gz
+  - Linux ARM64 (linux-arm64): https://solid.grexie.com/downloads/solid-linux-arm64.tar.gz
+- All 12 Portable `.solid-plugin` Plugins (11 languages + Grexie Pages, architecture-independent WASI Preview 2):
+  - Bundle: https://solid.grexie.com/downloads/solid-plugins.tar.gz
+  - Individual plugins: https://solid.grexie.com/plugins/{typescript,rust,go,c,cpp,swift,java,python,cs,vb,ruby,pages}.solid-plugin
+
+## Web Pages
+- Solid Hosted Home & Pricing: https://solid.grexie.com/
+- Passkey Console (No Email / No Password): https://solid.grexie.com/console/
+- Open-Source Solid Runtime, Docs & Live Metered Playground: https://solid.grexie.com/runtime/
+- Language Compilers & Specifications (11 Languages + Grexie Pages): https://solid.grexie.com/langs/
+- Grexie Pages (`solid build --pages`): https://solid.grexie.com/langs/pages
+
+## WIT Interface Contracts
+- Supervisor Control & Loader: https://solid.grexie.com/wit/supervisor.wit
+- Guarded Database (solid:db): https://solid.grexie.com/wit/db.wit
+- Metered Crypto (solid:crypto): https://solid.grexie.com/wit/crypto.wit
+- Secured ONNX ML (solid:ml): https://solid.grexie.com/wit/ml.wit
+- Portable DOM & Native UI (solid:ui): https://solid.grexie.com/wit/ui.wit
+
+## Pricing Summary (100% Paid Up Front via Stripe)
+- Base Package: $10/year per app (or $1/month per app), scaling linearly with app count + optional non-expiring Overage Credit Packs ($5 / $25 / $100 / $500 / $1,000 / $5,000).
+- Pay-As-You-Go: $0 base subscription, load prepaid credits ($10 / $25 / $50 / $100 / $500 / $1,000 / $5,000), metered strictly per 1M fuel, egress MiB, RCU/WCU, and custom domains. Hard-stop at $0 (402 Payment Required).

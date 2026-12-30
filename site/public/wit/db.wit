@@ -1,0 +1,91 @@
+package solid:db@0.1.0;
+
+interface store {
+    record key-value {
+        pk: string,
+        sk: option<string>,
+    }
+
+    record item {
+        pk: string,
+        sk: option<string>,
+        /// JSON-encoded attribute map (typed DynamoDB-style document; no raw SQL).
+        attributes-json: string,
+    }
+
+    record query-request {
+        table: string,
+        pk: string,
+        sk-prefix: option<string>,
+        limit: option<u32>,
+        consistent-read: bool,
+    }
+
+    record query-result {
+        items: list<item>,
+        scanned-bytes: u64,
+    }
+
+    record query-page-request {
+        table: string,
+        pk: string,
+        sk-prefix: option<string>,
+        after-sk: option<string>,
+        limit: option<u32>,
+        consistent-read: bool,
+    }
+
+    record query-page-result {
+        items: list<item>,
+        scanned-bytes: u64,
+        next-sk: option<string>,
+    }
+
+    variant write-op {
+        put(item),
+        delete(key-value),
+    }
+
+    record transact-item {
+        table: string,
+        op: write-op,
+    }
+
+    record db-usage {
+        rcu-consumed: f64,
+        wcu-consumed: f64,
+        storage-bytes: u64,
+    }
+
+    /// Fetch a single item by primary key (1 RCU per 4 KiB strongly consistent, 0.5 eventual).
+    get-item: func(table: string, key: key-value, consistent-read: bool) -> result<option<item>, string>;
+
+    /// Put (insert or replace) an item (1 WCU per 1 KiB written).
+    put-item: func(table: string, item: item) -> result<_, string>;
+
+    /// Delete an item by primary key (1 WCU).
+    delete-item: func(table: string, key: key-value) -> result<_, string>;
+
+    /// Patch/merge JSON attributes onto an existing item (or create if absent).
+    update-item: func(table: string, key: key-value, patch-json: string) -> result<item, string>;
+
+    /// Query items sharing a partition key with optional sort-key prefix.
+    query: func(req: query-request) -> result<query-result, string>;
+
+    /// Paginated partition query with optional sort-key prefix and exclusive `after-sk` cursor.
+    /// Returns `next-sk` whenever more items remain past the page boundary (item limit or 1 MiB page).
+    query-page: func(req: query-page-request) -> result<query-page-result, string>;
+
+    /// Full table scan (REJECTED by default when `allow_scan == false`).
+    scan: func(table: string, limit: option<u32>) -> result<query-result, string>;
+
+    /// Atomic multi-item write transaction (bounded by max_batch_items, default 25).
+    transact-write: func(ops: list<transact-item>) -> result<_, string>;
+
+    /// Return cumulative RCU/WCU consumed and current storage bytes for this worker's tenant.
+    usage: func() -> db-usage;
+}
+
+world db-host {
+    import store;
+}

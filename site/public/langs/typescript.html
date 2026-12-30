@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TypeScript (`solid build --typescript`) · Solid</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Solid Runtime">
+  <meta property="og:title" content="TypeScript (`solid build --typescript`) · Solid">
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <link rel="alternate" type="text/markdown" href="/langs/typescript.md?raw=1">
+  <link rel="stylesheet" href="/styles.css?v=20261224c">
+  <link rel="stylesheet" href="/reader.css?v=20261224d">
+  <script defer src="/lang-runner.js"></script>
+</head>
+<body class="reader">
+  <a class="skip" href="#article">Skip to content</a>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
+        <span>Solid</span>
+      </a>
+      <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="raw" href="/langs/typescript.md?raw=1" type="text/markdown">
+        <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
+        <span>View </span>Markdown
+      </a>
+    </div>
+    <div class="progress" aria-hidden="true"></div>
+  </header>
+  <main>
+    <div class="mast">
+      <div class="measure">
+        <div class="identity">
+          <strong>SOL-TS</strong>
+          <span class="status">Embedded Pure Rust · Zero LLVM</span>
+          <span class="category">npm · package.json</span>
+        </div>
+        <h1>TypeScript (<code>solid build --typescript</code>)</h1>
+        <div class="seal" aria-hidden="true">
+          <svg viewBox="0 0 260 260" fill="none">
+            <circle cx="130" cy="130" r="118" stroke="#2997ff" stroke-opacity=".24" stroke-dasharray="2 7"/>
+            <circle cx="130" cy="130" r="92" stroke="#64d2ff" stroke-opacity=".35"/>
+            <polygon points="130,38 208,83 208,177 130,222 52,177 52,83" stroke="#2997ff" stroke-width="1.6" stroke-opacity=".65" fill="rgba(0,113,227,0.10)"/>
+            <polygon points="130,68 182,98 182,162 130,192 78,162 78,98" stroke="#64d2ff" stroke-width="1.4" stroke-opacity=".8" fill="rgba(41,151,255,0.16)"/>
+            <circle cx="130" cy="130" r="14" fill="#64d2ff" fill-opacity=".85"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+    <div class="measure layout">
+      <aside>
+        <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#packaging-solid-manifest">Packaging &amp; Solid Manifest</a><a href="#type-mapping-specifications">Type Mapping &amp; Specifications</a><a href="#cli-usage">CLI Usage</a><a href="#runnable-examples">Runnable Examples</a><a href="#differences-from-official-typescript-tsc-node-js">Differences from Official TypeScript (tsc / Node.js)</a></nav></details>
+        <div class="aside-links"><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
+      </aside>
+      <article id="article">
+        <dl class="metadata"><dt>CLI Flag</dt><dd><code>--typescript</code> (alias <code>--ts</code>)</dd><dt>Packaging Standard</dt><dd>npm <code>package.json</code> (<code>exports</code>, <code>imports</code>, <code>source</code>, <code>module</code>, <code>main</code>, <code>types</code>, <code>node_modules</code>) + <code>tsconfig.json</code> (<code>paths</code>, <code>baseUrl</code>, <code>rootDir</code>, <code>extends</code>)</dd><dt>Solid Manifest Integration</dt><dd>Embedded under <code>package.json</code>&#x27;s <code>&quot;solid&quot;</code> key (JSON object or TOML string), or sibling <code>solid.toml</code></dd><dt>Strict Type Rule</dt><dd><code>any</code> is <strong>explicitly rejected</strong> (both explicit annotations and implicit unannotated parameters)</dd><dt>Numeric Representation</dt><dd><code>number</code> compiles directly to IEEE-754 <code>f64</code></dd><dt>Browser Wasm Compiler</dt><dd><code>/compilers/solid-typescript.wasm</code> (lazy-loaded on demand)</dd></dl>
+<h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
+<p>Solid&#x27;s TypeScript compiler parses an entire npm / <code>package.json</code> + <code>tsconfig.json</code> TypeScript module tree using pure Rust (<code>oxc_parser</code>), resolves imports across local files and <code>node_modules</code>, traverses and evaluates static types (interfaces, aliases, generics, utility types, discriminated unions, intersections, mapped/conditional types, classes, enums, tuples, closures), and compiles directly into a compact <code>.solid</code> WASI Preview 2 artifact — with zero Node.js, V8, or QuickJS runtime bundled.</p>
+<h2 id="packaging-solid-manifest">Packaging &amp; Solid Manifest<a class="anchor" href="#packaging-solid-manifest" aria-label="Link to Packaging &amp; Solid Manifest">#</a></h2>
+<p>Solid supports standard npm package resolution (<code>exports</code> conditions <code>[&quot;solid&quot;, &quot;types&quot;, &quot;import&quot;, &quot;module&quot;, &quot;default&quot;]</code>, <code>source</code>, <code>module</code>, <code>main</code>, <code>index.ts</code>, <code>node_modules</code>, and <code>tsconfig.json</code> path aliases). You can place your entire <code>solid.toml</code> configuration directly under the <code>&quot;solid&quot;</code> key of <code>package.json</code>:</p>
+<div class="listing"><div class="tools"><span>json</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>{
+  &quot;name&quot;: &quot;@acme/pricing-engine&quot;,
+  &quot;version&quot;: &quot;1.0.0&quot;,
+  &quot;type&quot;: &quot;module&quot;,
+  &quot;main&quot;: &quot;./src/index.ts&quot;,
+  &quot;exports&quot;: {
+    &quot;.&quot;: {
+      &quot;solid&quot;: &quot;./src/index.ts&quot;,
+      &quot;import&quot;: &quot;./src/index.ts&quot;
+    }
+  },
+  &quot;solid&quot;: {
+    &quot;app&quot;: {
+      &quot;name&quot;: &quot;pricing-engine&quot;,
+      &quot;mode&quot;: &quot;cli&quot;
+    },
+    &quot;metering&quot;: {
+      &quot;fuel_default&quot;: 5000000,
+      &quot;max_memory_bytes&quot;: 8388608
+    },
+    &quot;embed&quot;: {
+      &quot;mounts&quot;: [
+        { &quot;source&quot;: &quot;data/&quot;, &quot;target&quot;: &quot;/data&quot;, &quot;readonly&quot;: true }
+      ]
+    }
+  }
+}</code></pre></div>
+<h2 id="type-mapping-specifications">Type Mapping &amp; Specifications<a class="anchor" href="#type-mapping-specifications" aria-label="Link to Type Mapping &amp; Specifications">#</a></h2>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>TypeScript Type</th><th>Solid Canonical IR (<code>IrType</code>)</th><th>Wasm Type / Representation</th></tr></thead><tbody><tr><td><code>number</code></td><td><code>IrType::Number</code></td><td><code>f64</code> (IEEE-754 double)</td></tr><tr><td><code>bigint</code></td><td><code>IrType::BigInt</code></td><td><code>i64</code></td></tr><tr><td><code>boolean</code></td><td><code>IrType::Boolean</code></td><td><code>i32</code> (<code>0</code> or <code>1</code>)</td></tr><tr><td><code>string</code></td><td><code>IrType::String</code></td><td>UTF-8 length-prefixed heap pointer (<code>i32</code>)</td></tr><tr><td><code>T[]</code>, <code>Array&lt;T&gt;</code>, <code>ReadonlyArray&lt;T&gt;</code></td><td><code>IrType::Array(T)</code></td><td>Contiguous typed growable array (<code>i32</code>)</td></tr><tr><td><code>[T1, T2, ...]</code></td><td><code>IrType::Tuple(...)</code></td><td>Packed field record (<code>i32</code>)</td></tr><tr><td><code>interface</code> / <code>type</code> object / <code>class</code></td><td><code>IrType::Object</code> / <code>IrType::Class</code></td><td>Deterministic struct layout with class tags</td></tr><tr><td>`A \</td><td>B` (discriminated / nullable)</td><td><code>IrType::Union</code></td><td>Unboxed scalar, nullable ptr, or tagged box</td></tr><tr><td><code>any</code></td><td><strong>Compile Error</strong></td><td>Explicitly forbidden by Solid</td></tr></tbody></table></div>
+<h2 id="cli-usage">CLI Usage<a class="anchor" href="#cli-usage" aria-label="Link to CLI Usage">#</a></h2>
+<div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code># Build a compact .solid artifact (or portable .solid bundle if package.json has &quot;solid&quot;)
+solid build --typescript . -o app.solid
+
+# Watch files, incrementally recompile, retain last-good build on error, and auto-reload
+solid run --typescript .
+
+# Compile and run once without watching
+solid run --typescript . --once</code></pre></div>
+<h2 id="runnable-examples">Runnable Examples<a class="anchor" href="#runnable-examples" aria-label="Link to Runnable Examples">#</a></h2>
+<p>Edit either example below and click <strong>Run in Browser (Wasm)</strong> to lazy-load <code>solid-typescript.wasm</code> locally, or <strong>Run in Metered Sandbox</strong> to execute on Solid&#x27;s zero-trust Wasmtime backend.</p>
+<div class="runnable-card" data-lang="typescript"><div class="tools"><span>src/pricing.ts · <strong>typescript</strong></span><div class="tools-actions"><button type="button" class="btn-run-wasm">Run in Browser (Wasm)</button><button type="button" class="btn-run-sandbox">Run in Metered Sandbox</button><button type="button" class="btn-reset">Reset</button><button type="button" class="btn-copy">Copy</button></div></div><textarea class="runnable-editor" spellcheck="false" aria-label="Editable typescript example">interface LineItem {
+  sku: string;
+  unitPrice: number;
+  qty: number;
+}
+
+type Discount =
+  | { kind: &quot;percent&quot;; rate: number }
+  | { kind: &quot;flat&quot;; amount: number };
+
+function applyDiscount(subtotal: number, d: Discount): number {
+  if (d.kind === &quot;percent&quot;) {
+    return subtotal * (1 - d.rate);
+  }
+  return Math.max(0, subtotal - d.amount);
+}
+
+const items: LineItem[] = [
+  { sku: &quot;SOLID-CORE&quot;, unitPrice: 49.5, qty: 2 },
+  { sku: &quot;WASI-EDGE&quot;, unitPrice: 19.25, qty: 4 },
+];
+
+let subtotal: number = 0;
+for (let i: number = 0; i &lt; items.length; i++) {
+  subtotal += items[i].unitPrice * items[i].qty;
+}
+
+const total = applyDiscount(subtotal, { kind: &quot;percent&quot;, rate: 0.15 });
+console.log(&quot;Items:&quot;, items.length);
+console.log(&quot;Subtotal:&quot;, subtotal.toFixed(2));
+console.log(&quot;Discounted total:&quot;, total.toFixed(2));</textarea><div class="runnable-output" hidden><div class="runnable-meta"></div><pre class="runnable-console"></pre></div></div>
+<p>Try uncommenting an <code>any</code> annotation below to verify Solid&#x27;s strict zero-<code>any</code> enforcement:</p>
+<div class="runnable-card" data-lang="typescript"><div class="tools"><span>src/generics-and-strictness.ts · <strong>typescript</strong></span><div class="tools-actions"><button type="button" class="btn-run-wasm">Run in Browser (Wasm)</button><button type="button" class="btn-run-sandbox">Run in Metered Sandbox</button><button type="button" class="btn-reset">Reset</button><button type="button" class="btn-copy">Copy</button></div></div><textarea class="runnable-editor" spellcheck="false" aria-label="Editable typescript example">interface Box&lt;T&gt; {
+  label: string;
+  value: T;
+}
+
+function summarize&lt;T&gt;(boxes: Box&lt;number&gt;[]): number {
+  let acc: number = 0;
+  for (let i: number = 0; i &lt; boxes.length; i++) {
+    acc += boxes[i].value;
+  }
+  return acc;
+}
+
+const metrics: Box&lt;number&gt;[] = [
+  { label: &quot;cpu&quot;, value: 12.5 },
+  { label: &quot;mem&quot;, value: 37.5 },
+  { label: &quot;net&quot;, value: 50.0 },
+];
+
+// Try changing `number` to `any` — Solid rejects it at compile time!
+console.log(&quot;Total score:&quot;, summarize&lt;number&gt;(metrics));</textarea><div class="runnable-output" hidden><div class="runnable-meta"></div><pre class="runnable-console"></pre></div></div>
+<h2 id="differences-from-official-typescript-tsc-node-js">Differences from Official TypeScript (<code>tsc</code> / Node.js)<a class="anchor" href="#differences-from-official-typescript-tsc-node-js" aria-label="Link to Differences from Official TypeScript (`tsc` / Node.js)">#</a></h2>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Aspect</th><th>Official <code>tsc</code> + Node.js</th><th>Solid <code>--typescript</code></th></tr></thead><tbody><tr><td><code>any</code> type</td><td>Permitted (or warned)</td><td><strong>Hard compile error</strong> (explicit &amp; implicit)</td></tr><tr><td>Runtime engine</td><td>Ships V8 / Node (~90 MB)</td><td>Compiles ahead-of-time to compact Wasm (a few KiB)</td></tr><tr><td><code>eval</code> / <code>Function</code> / dynamic prototypes</td><td>Supported dynamically</td><td>Disallowed for deterministic static compilation &amp; security</td></tr><tr><td><code>number</code> arithmetic</td><td>Boxed/JIT JS double</td><td>Direct Wasm <code>f64</code> instructions</td></tr><tr><td>Modules &amp; packaging</td><td>Runtime <code>node_modules</code> resolution</td><td>Statically bundled at compile time into one <code>.solid</code> artifact</td></tr><tr><td>Ambient host access</td><td>Full OS filesystem &amp; network</td><td>Controlled by Solid <code>FsPolicy</code>, <code>NetPolicy</code>, and <code>CapabilityCeiling</code></td></tr></tbody></table></div>
+      </article>
+    </div>
+  </main>
+  <footer class="measure">
+    <a href="/langs/">Solid Language Compilers (11 Languages)</a>
+    <a href="/#playground">Live Metered Sandbox</a>
+    <a href="#top">Back to top ↑</a>
+  </footer>
+</body>
+</html>

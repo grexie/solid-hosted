@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Java (`solid build --java`) · Solid</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Solid Runtime">
+  <meta property="og:title" content="Java (`solid build --java`) · Solid">
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <link rel="alternate" type="text/markdown" href="/langs/java.md?raw=1">
+  <link rel="stylesheet" href="/styles.css?v=20261224c">
+  <link rel="stylesheet" href="/reader.css?v=20261224d">
+  <script defer src="/lang-runner.js"></script>
+</head>
+<body class="reader">
+  <a class="skip" href="#article">Skip to content</a>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
+        <span>Solid</span>
+      </a>
+      <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="raw" href="/langs/java.md?raw=1" type="text/markdown">
+        <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
+        <span>View </span>Markdown
+      </a>
+    </div>
+    <div class="progress" aria-hidden="true"></div>
+  </header>
+  <main>
+    <div class="mast">
+      <div class="measure">
+        <div class="identity">
+          <strong>SOL-JV</strong>
+          <span class="status">Embedded Pure Rust · Zero LLVM</span>
+          <span class="category">Gradle · build.gradle.kts</span>
+        </div>
+        <h1>Java (<code>solid build --java</code>)</h1>
+        <div class="seal" aria-hidden="true">
+          <svg viewBox="0 0 260 260" fill="none">
+            <circle cx="130" cy="130" r="118" stroke="#2997ff" stroke-opacity=".24" stroke-dasharray="2 7"/>
+            <circle cx="130" cy="130" r="92" stroke="#64d2ff" stroke-opacity=".35"/>
+            <polygon points="130,38 208,83 208,177 130,222 52,177 52,83" stroke="#2997ff" stroke-width="1.6" stroke-opacity=".65" fill="rgba(0,113,227,0.10)"/>
+            <polygon points="130,68 182,98 182,162 130,192 78,162 78,98" stroke="#64d2ff" stroke-width="1.4" stroke-opacity=".8" fill="rgba(41,151,255,0.16)"/>
+            <circle cx="130" cy="130" r="14" fill="#64d2ff" fill-opacity=".85"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+    <div class="measure layout">
+      <aside>
+        <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#packaging-standard-modern-gradle">Packaging Standard (Modern Gradle)</a><a href="#type-mapping">Type Mapping</a><a href="#cli-usage">CLI Usage</a><a href="#runnable-examples">Runnable Examples</a><a href="#differences-from-official-java-javac-jvm">Differences from Official Java (javac + JVM)</a></nav></details>
+        <div class="aside-links"><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
+      </aside>
+      <article id="article">
+        <dl class="metadata"><dt>CLI Flag</dt><dd><code>--java</code></dd><dt>Packaging Standard</dt><dd>Modern <strong>Gradle</strong> (<code>settings.gradle.kts</code> / <code>settings.gradle</code> multi-project <code>include(...)</code>, <code>build.gradle.kts</code> / <code>build.gradle</code>, <code>src/main/java/**/*.java</code>), with Maven <code>pom.xml</code> fallback</dd><dt>Solid Manifest Integration</dt><dd>Sibling <code>solid.toml</code> in Gradle project root</dd><dt>Compiler Backend</dt><dd>Pure-Rust Solid frontend -&gt; Canonical <code>IrProgram</code> -&gt; Compact WASI P2 (Zero JVM)</dd><dt>Browser Wasm Compiler</dt><dd><code>/compilers/solid-java.wasm</code> (lazy-loaded on demand)</dd></dl>
+<h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
+<p>Solid&#x27;s <code>--java</code> frontend embraces modern Gradle project layouts (<code>settings.gradle.kts</code>, <code>build.gradle.kts</code>, <code>src/main/java/**/*.java</code>) and compiles Java classes, methods, fields, arrays, and control flow ahead-of-time into a tiny WASI Preview 2 <code>.solid</code> artifact — with <strong>zero JVM</strong>, zero bytecode interpreter, and instant microsecond cold starts.</p>
+<h2 id="packaging-standard-modern-gradle">Packaging Standard (Modern Gradle)<a class="anchor" href="#packaging-standard-modern-gradle" aria-label="Link to Packaging Standard (Modern Gradle)">#</a></h2>
+<div class="listing"><div class="tools"><span>kotlin</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>// settings.gradle.kts
+rootProject.name = &quot;ledger-engine&quot;
+include(&quot;:core&quot;, &quot;:app&quot;)</code></pre></div>
+<div class="listing"><div class="tools"><span>kotlin</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>// build.gradle.kts
+plugins {
+    application
+}
+
+application {
+    mainClass.set(&quot;com.acme.ledger.Main&quot;)
+}</code></pre></div>
+<p>Solid automatically resolves <code>rootProject.name</code>, multi-project <code>include(&quot;:subproject&quot;)</code> source trees (<code>src/main/java</code>), and <code>application { mainClass }</code>.</p>
+<h2 id="type-mapping">Type Mapping<a class="anchor" href="#type-mapping" aria-label="Link to Type Mapping">#</a></h2>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Java Type</th><th>Solid Canonical IR (<code>IrType</code>)</th><th>Wasm Representation</th></tr></thead><tbody><tr><td><code>double</code>, <code>float</code></td><td><code>IrType::Number</code></td><td><code>f64</code></td></tr><tr><td><code>long</code></td><td><code>IrType::BigInt</code></td><td><code>i64</code></td></tr><tr><td><code>int</code>, <code>short</code>, <code>byte</code>, <code>char</code></td><td><code>IrType::Int32</code></td><td><code>i32</code></td></tr><tr><td><code>boolean</code></td><td><code>IrType::Boolean</code></td><td><code>i32</code></td></tr><tr><td><code>String</code></td><td><code>IrType::String</code></td><td>UTF-8 heap ptr (<code>i32</code>)</td></tr><tr><td><code>T[]</code>, <code>List&lt;T&gt;</code></td><td><code>IrType::Array(T)</code></td><td>Contiguous typed array (<code>i32</code>)</td></tr><tr><td><code>class</code> / <code>record</code></td><td><code>IrType::Class</code></td><td>Deterministic struct + methods</td></tr></tbody></table></div>
+<h2 id="cli-usage">CLI Usage<a class="anchor" href="#cli-usage" aria-label="Link to CLI Usage">#</a></h2>
+<div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>solid build --java . -o ledger-engine.solid
+solid run --java .</code></pre></div>
+<h2 id="runnable-examples">Runnable Examples<a class="anchor" href="#runnable-examples" aria-label="Link to Runnable Examples">#</a></h2>
+<div class="runnable-card" data-lang="java"><div class="tools"><span>src/main/java/com/acme/Main.java · <strong>java</strong></span><div class="tools-actions"><button type="button" class="btn-run-wasm">Run in Browser (Wasm)</button><button type="button" class="btn-run-sandbox">Run in Metered Sandbox</button><button type="button" class="btn-reset">Reset</button><button type="button" class="btn-copy">Copy</button></div></div><textarea class="runnable-editor" spellcheck="false" aria-label="Editable java example">public class Main {
+    static double compound(double principal, double rate, int years) {
+        double amount = principal;
+        for (int y = 0; y &lt; years; y++) {
+            amount = amount * (1.0 + rate);
+        }
+        return amount;
+    }
+
+    public static void main(String[] args) {
+        double result = compound(1000.0, 0.05, 5);
+        System.out.println(&quot;Initial principal: 1000&quot;);
+        System.out.println(&quot;After 5 years @ 5%: &quot; + result);
+    }
+}</textarea><div class="runnable-output" hidden><div class="runnable-meta"></div><pre class="runnable-console"></pre></div></div>
+<h2 id="differences-from-official-java-javac-jvm">Differences from Official Java (<code>javac</code> + JVM)<a class="anchor" href="#differences-from-official-java-javac-jvm" aria-label="Link to Differences from Official Java (`javac` + JVM)">#</a></h2>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Aspect</th><th>Official <code>javac</code> + HotSpot JVM</th><th>Solid <code>--java</code></th></tr></thead><tbody><tr><td>Runtime</td><td>Multi-hundred MB JVM + JIT warm-up</td><td>Ahead-of-time compact Wasm (a few KiB, sub-millisecond cold start)</td></tr><tr><td>Reflection &amp; dynamic classloading</td><td>Supported at runtime</td><td>Disallowed — all classes resolved statically at compile time</td></tr><tr><td>Exceptions (<code>try</code>/<code>catch</code>)</td><td>Checked/unchecked heap exceptions</td><td>Deterministic return values and Wasm traps</td></tr><tr><td>Garbage collector</td><td>Generational / ZGC heap pauses</td><td>Bounded Wasm linear memory with deterministic fuel metering</td></tr><tr><td>Packaging</td><td>Fat JARs / jlink images</td><td>Portable <code>.solid</code> bundles with deduplicated runtime stubs</td></tr></tbody></table></div>
+      </article>
+    </div>
+  </main>
+  <footer class="measure">
+    <a href="/langs/">Solid Language Compilers (11 Languages)</a>
+    <a href="/#playground">Live Metered Sandbox</a>
+    <a href="#top">Back to top ↑</a>
+  </footer>
+</body>
+</html>

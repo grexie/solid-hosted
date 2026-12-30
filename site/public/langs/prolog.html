@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Prolog (`solid build --prolog`) · Solid</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Solid Runtime">
+  <meta property="og:title" content="Prolog (`solid build --prolog`) · Solid">
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <link rel="alternate" type="text/markdown" href="/langs/prolog.md?raw=1">
+  <link rel="stylesheet" href="/styles.css?v=20261224c">
+  <link rel="stylesheet" href="/reader.css?v=20261224d">
+  <script defer src="/lang-runner.js"></script>
+</head>
+<body class="reader">
+  <a class="skip" href="#article">Skip to content</a>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
+        <span>Solid</span>
+      </a>
+      <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="raw" href="/langs/prolog.md?raw=1" type="text/markdown">
+        <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
+        <span>View </span>Markdown
+      </a>
+    </div>
+    <div class="progress" aria-hidden="true"></div>
+  </header>
+  <main>
+    <div class="mast">
+      <div class="measure">
+        <div class="identity">
+          <strong>SOL-PL</strong>
+          <span class="status">Embedded Pure Rust · Zero LLVM</span>
+          <span class="category">Prolog · *.pl</span>
+        </div>
+        <h1>Prolog (<code>solid build --prolog</code>)</h1>
+        <div class="seal" aria-hidden="true">
+          <svg viewBox="0 0 260 260" fill="none">
+            <circle cx="130" cy="130" r="118" stroke="#2997ff" stroke-opacity=".24" stroke-dasharray="2 7"/>
+            <circle cx="130" cy="130" r="92" stroke="#64d2ff" stroke-opacity=".35"/>
+            <polygon points="130,38 208,83 208,177 130,222 52,177 52,83" stroke="#2997ff" stroke-width="1.6" stroke-opacity=".65" fill="rgba(0,113,227,0.10)"/>
+            <polygon points="130,68 182,98 182,162 130,192 78,162 78,98" stroke="#64d2ff" stroke-width="1.4" stroke-opacity=".8" fill="rgba(41,151,255,0.16)"/>
+            <circle cx="130" cy="130" r="14" fill="#64d2ff" fill-opacity=".85"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+    <div class="measure layout">
+      <aside>
+        <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#cli-usage">CLI Usage</a><a href="#runnable-examples">Runnable Examples</a></nav></details>
+        <div class="aside-links"><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
+      </aside>
+      <article id="article">
+        <dl class="metadata"><dt>CLI Flag</dt><dd><code>--prolog</code> (alias <code>--pro</code>)</dd><dt>Packaging Standard</dt><dd>ISO / SWI-Prolog programs (<code>*.pl</code>, <code>*.pro</code>, <code>*.prolog</code>, optional sibling <code>solid.toml</code>)</dd><dt>Compiler Backend</dt><dd>Pure-Rust Solid frontend -&gt; Canonical <code>IrProgram</code> -&gt; Compact WASI P2 (Zero SWI-Prolog)</dd><dt>Browser Wasm Compiler</dt><dd><code>/compilers/solid-prolog.wasm</code> (lazy-loaded on demand)</dd></dl>
+<h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
+<p>Solid&#x27;s <code>--prolog</code> compiler compiles Prolog facts, unification rules (<code>grandparent(X, Z) :- parent(X, Y), parent(Y, Z).</code>), recursive arithmetic predicates (<code>is</code>), guards, conditionals <code>(Cond -&gt; Then ; Else)</code>, and <code>write</code>/<code>writeln</code>/<code>format</code> directly to compact WASI Preview 2 components and native machine-code executables.</p>
+<h2 id="cli-usage">CLI Usage<a class="anchor" href="#cli-usage" aria-label="Link to CLI Usage">#</a></h2>
+<div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>solid build --prolog demo.pl -o app.solid
+solid run --prolog demo.pl</code></pre></div>
+<h2 id="runnable-examples">Runnable Examples<a class="anchor" href="#runnable-examples" aria-label="Link to Runnable Examples">#</a></h2>
+<div class="runnable-card" data-lang="prolog"><div class="tools"><span>demo.pl · <strong>prolog</strong></span><div class="tools-actions"><button type="button" class="btn-run-wasm">Run in Browser (Wasm)</button><button type="button" class="btn-run-sandbox">Run in Metered Sandbox</button><button type="button" class="btn-reset">Reset</button><button type="button" class="btn-copy">Copy</button></div></div><textarea class="runnable-editor" spellcheck="false" aria-label="Editable prolog example">fib(0, 0).
+fib(1, 1).
+fib(N, R) :-
+    N &gt; 1,
+    N1 is N - 1,
+    N2 is N - 2,
+    fib(N1, R1),
+    fib(N2, R2),
+    R is R1 + R2.
+
+parent(alice, bob).
+parent(bob, charlie).
+grandparent(X, Z) :- parent(X, Y), parent(Y, Z).
+
+main :-
+    fib(10, F),
+    (grandparent(alice, charlie) -&gt; GP = &#x27;yes&#x27; ; GP = &#x27;no&#x27;),
+    write(&#x27;Prolog OK! fib(10)=&#x27;), write(F),
+    write(&#x27; grandparent(alice,charlie)=&#x27;), writeln(GP).
+
+:- initialization(main).</textarea><div class="runnable-output" hidden><div class="runnable-meta"></div><pre class="runnable-console"></pre></div></div>
+      </article>
+    </div>
+  </main>
+  <footer class="measure">
+    <a href="/langs/">Solid Language Compilers (11 Languages)</a>
+    <a href="/#playground">Live Metered Sandbox</a>
+    <a href="#top">Back to top ↑</a>
+  </footer>
+</body>
+</html>

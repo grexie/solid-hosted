@@ -1,0 +1,5 @@
+target/
+.git/
+*.solid
+*.csolid
+*.cwasm

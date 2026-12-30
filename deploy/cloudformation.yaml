@@ -1,0 +1,929 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  solid-hosted (MIT open source) — Auto-scaling AWS ECS Fargate ARM64 multi-tenant Solid runtime,
+  S3 .solid/.csolid repository, cost-controlled DynamoDB subscription buckets, zero-trust
+  egress proxy, and Cloudflare-only ALB ingress.
+
+Parameters:
+  VpcId:
+    Type: String
+    Description: Target VPC ID for the ALB, ECS services, and security groups.
+  SubnetIds:
+    Type: CommaDelimitedList
+    Description: Comma-separated list of at least two subnet IDs across availability zones.
+  DaemonImageUri:
+    Type: String
+    Description: Container image URI for solid-daemon (ARM64).
+  EgressImageUri:
+    Type: String
+    Description: Container image URI for solid-egress (ARM64).
+  VnetImageUri:
+    Type: String
+    Description: Container image URI for solid-vnet (ARM64).
+  AdminApiToken:
+    Type: String
+    NoEcho: true
+  EgressSharedSecret:
+    Type: String
+    NoEcho: true
+  VnetSharedSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Dedicated internal secret authenticating solid-daemon <-> solid-vnet (MUST be distinct from EgressSharedSecret).
+  PublicAppDomain:
+    Type: String
+    Default: example.dev
+    Description: Base domain used for auto-generated app hostnames.
+  AcmCertificateArn:
+    Type: String
+    Default: ''
+  AdminControlCidr:
+    Type: String
+    Default: ''
+    Description: Optional temporary /32 deployer CIDR for initial pre-DNS bootstrap; leave blank to restrict ALB strictly to Cloudflare IPv4 edge ranges.
+  CloudflareFallbackOrigin:
+    Type: String
+    Default: solid.example.com
+    Description: Control-plane hostname and Cloudflare for SaaS fallback origin.
+  StripeSecretKey:
+    Type: String
+    NoEcho: true
+    Default: UNSET
+    MinLength: 1
+    Description: Stripe API secret key (use UNSET sentinel to keep Stripe disabled without failing Secrets Manager empty-string validation).
+  StripeWebhookSecret:
+    Type: String
+    NoEcho: true
+    Default: UNSET
+    MinLength: 1
+    Description: Stripe webhook signing secret (use UNSET sentinel when Stripe webhooks are not yet configured).
+
+Conditions:
+  HasAcmCert: !Not [!Equals [!Ref AcmCertificateArn, '']]
+  HasAdminCidr: !Not [!Equals [!Ref AdminControlCidr, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. Amazon S3 Repository for Portable .solid Bundles & Precompiled .csolid
+  # ---------------------------------------------------------------------------
+  SolidArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'solid-hosted-artifacts-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireStaleCwasmCache
+            Prefix: cache/cwasm/
+            Status: Enabled
+            ExpirationInDays: 7
+          - Id: ExpireLegacyCsolidCache
+            Prefix: cache/csolid/
+            Status: Enabled
+            ExpirationInDays: 7
+
+  # Dedicated S3 bucket for tenant stack volumes (separated from immutable .solid/.cwasm artifacts — SOLID-020).
+  SolidStackVolumesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'solid-hosted-stack-volumes-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ---------------------------------------------------------------------------
+  # 1b. AWS Secrets Manager Secrets (SOLID-020: never pass secrets as plaintext ECS env vars)
+  # ---------------------------------------------------------------------------
+  SolidAdminApiTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'solid-hosted/${AWS::StackName}/admin-api-token'
+      SecretString: !Ref AdminApiToken
+
+  SolidEgressSharedSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'solid-hosted/${AWS::StackName}/egress-shared-secret'
+      SecretString: !Ref EgressSharedSecret
+
+  SolidVnetSharedSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'solid-hosted/${AWS::StackName}/vnet-shared-secret'
+      SecretString: !Ref VnetSharedSecret
+
+  SolidStripeSecretKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'solid-hosted/${AWS::StackName}/stripe-secret-key'
+      SecretString: !Ref StripeSecretKey
+
+  SolidStripeWebhookSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'solid-hosted/${AWS::StackName}/stripe-webhook-secret'
+      SecretString: !Ref StripeWebhookSecret
+
+  # ---------------------------------------------------------------------------
+  # 2. Cost-Controlled Amazon DynamoDB Subscription-Tier Buckets
+  #    Hard OnDemandThroughput ceilings prevent surprise AWS bills; paired with
+  #    per-tenant `solid-db::GuardedDb` token buckets to bound noisy neighbors.
+  # ---------------------------------------------------------------------------
+  SolidControlTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: solid-hosted-control
+      BillingMode: PAY_PER_REQUEST
+      OnDemandThroughput:
+        MaxReadRequestUnits: 2000
+        MaxWriteRequestUnits: 500
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+
+  SolidBucketStarterTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: solid-bucket-starter
+      BillingMode: PAY_PER_REQUEST
+      OnDemandThroughput:
+        MaxReadRequestUnits: 2000
+        MaxWriteRequestUnits: 500
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+
+  SolidBucketBuilderTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: solid-bucket-builder
+      BillingMode: PAY_PER_REQUEST
+      OnDemandThroughput:
+        MaxReadRequestUnits: 200
+        MaxWriteRequestUnits: 100
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+
+  SolidBucketProTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: solid-bucket-pro
+      BillingMode: PAY_PER_REQUEST
+      OnDemandThroughput:
+        MaxReadRequestUnits: 1000
+        MaxWriteRequestUnits: 500
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+
+  # ---------------------------------------------------------------------------
+  # 3. Least-Privilege IAM Roles & CloudWatch Log Groups
+  # ---------------------------------------------------------------------------
+  SolidEcsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: solid-hosted-ecs-exec-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: SolidHostedReadRuntimeSecrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref SolidAdminApiTokenSecret
+                  - !Ref SolidEgressSharedSecret
+                  - !Ref SolidVnetSharedSecret
+                  - !Ref SolidStripeSecretKeySecret
+                  - !Ref SolidStripeWebhookSecret
+
+  SolidDaemonTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: solid-hosted-daemon-task-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SolidHostedS3AndDynamoAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt SolidArtifactsBucket.Arn
+                  - !Sub '${SolidArtifactsBucket.Arn}/*'
+                  - !GetAtt SolidStackVolumesBucket.Arn
+                  - !Sub '${SolidStackVolumesBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:TransactWriteItems
+                Resource:
+                  - !GetAtt SolidControlTable.Arn
+                  - !GetAtt SolidBucketStarterTable.Arn
+                  - !GetAtt SolidBucketBuilderTable.Arn
+                  - !GetAtt SolidBucketProTable.Arn
+
+  # Least-privilege IAM role for solid-vnet: strictly read-only on SolidControlTable (no S3, no tenant buckets, no writes — SOLID-020).
+  SolidVnetTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: solid-hosted-vnet-task-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SolidVnetControlReadOnly
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  - !GetAtt SolidControlTable.Arn
+
+  SolidEgressTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: solid-hosted-egress-task-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+
+  DaemonLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/solid-hosted-daemon
+      RetentionInDays: 14
+
+  SolidVnetLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/solid-hosted-vnet
+      RetentionInDays: 14
+
+  EgressLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/solid-hosted-egress
+      RetentionInDays: 14
+
+  # ---------------------------------------------------------------------------
+  # 4. Zero-Trust Security Groups
+  # ---------------------------------------------------------------------------
+  SolidAlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: solid-hosted-alb-sg
+      GroupDescription: Allow HTTPS/HTTP ingress from Cloudflare edge ranges to solid-hosted ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        # Port 443 restricted strictly to official Cloudflare IPv4 edge ranges (SOLID-011 / SOLID-020);
+        # optional AdminControlCidr enables temporary deployer bootstrap access when needed.
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 173.245.48.0/20 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 103.21.244.0/22 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 103.22.200.0/22 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 103.31.4.0/22 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 141.101.64.0/18 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 108.162.192.0/18 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 190.93.240.0/20 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 188.114.96.0/20 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 197.234.240.0/22 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 198.41.128.0/17 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 162.158.0.0/15 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 104.16.0.0/13 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 104.24.0.0/14 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 172.64.0.0/13 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 131.0.72.0/22 }
+        # Port 80 restricted strictly to official Cloudflare IPv4 edge ranges
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 173.245.48.0/20 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 103.21.244.0/22 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 103.22.200.0/22 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 103.31.4.0/22 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 141.101.64.0/18 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 108.162.192.0/18 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 190.93.240.0/20 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 188.114.96.0/20 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 197.234.240.0/22 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 198.41.128.0/17 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 162.158.0.0/15 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 104.16.0.0/13 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 104.24.0.0/14 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 172.64.0.0/13 }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 131.0.72.0/22 }
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: 172.31.0.0/16
+
+  SolidAlbAdminIngress80:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasAdminCidr
+    Properties:
+      GroupId: !Ref SolidAlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      CidrIp: !Ref AdminControlCidr
+
+  SolidAlbAdminIngress443:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasAdminCidr
+    Properties:
+      GroupId: !Ref SolidAlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      CidrIp: !Ref AdminControlCidr
+
+  SolidDaemonSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: solid-hosted-daemon-sg
+      GroupDescription: ECS Fargate solid-daemon tasks (ALB 8080 ingress only; no raw guest sockets)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref SolidAlbSecurityGroup
+      SecurityGroupEgress:
+        # AWS APIs (S3, DynamoDB, ECR, CloudWatch) + VPC DNS
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 172.31.0.0/16
+
+  SolidEgressSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: solid-hosted-egress-sg
+      GroupDescription: Dedicated external egress proxy (Service Connect strictly from solid-daemon SG)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 1024
+          ToPort: 65535
+          SourceSecurityGroupId: !Ref SolidDaemonSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 172.31.0.0/16
+
+  SolidDaemonToEgressRule:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref SolidDaemonSecurityGroup
+      IpProtocol: tcp
+      FromPort: 1024
+      ToPort: 65535
+      DestinationSecurityGroupId: !Ref SolidEgressSecurityGroup
+
+  SolidVnetSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: solid-hosted-vnet-sg
+      GroupDescription: Central stack virtual network router (Service Connect strictly between solid-daemon and solid-vnet)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 1024
+          ToPort: 65535
+          SourceSecurityGroupId: !Ref SolidDaemonSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 172.31.0.0/16
+
+  SolidDaemonToVnetRule:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref SolidDaemonSecurityGroup
+      IpProtocol: tcp
+      FromPort: 1024
+      ToPort: 65535
+      DestinationSecurityGroupId: !Ref SolidVnetSecurityGroup
+
+  SolidVnetToDaemonEgressRule:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref SolidVnetSecurityGroup
+      IpProtocol: tcp
+      FromPort: 1024
+      ToPort: 65535
+      DestinationSecurityGroupId: !Ref SolidDaemonSecurityGroup
+
+  SolidDaemonFromVnetIngressRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SolidDaemonSecurityGroup
+      IpProtocol: tcp
+      FromPort: 1024
+      ToPort: 65535
+      SourceSecurityGroupId: !Ref SolidVnetSecurityGroup
+
+  SolidDaemonMeshIngressRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref SolidDaemonSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !Ref SolidDaemonSecurityGroup
+
+  SolidDaemonMeshEgressRule:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref SolidDaemonSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      DestinationSecurityGroupId: !Ref SolidDaemonSecurityGroup
+
+  # ---------------------------------------------------------------------------
+  # 5. Application Load Balancer (Cloudflare SNI -> Auto-Scaling ECS Fargate)
+  # ---------------------------------------------------------------------------
+  SolidAlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: solid-hosted-alb
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      Subnets: !Ref SubnetIds
+      SecurityGroups:
+        - !Ref SolidAlbSecurityGroup
+
+  SolidDaemonTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: solid-hosted-daemon-tg
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 8080
+      TargetType: ip
+      HealthCheckPath: /readyz
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher:
+        HttpCode: '200'
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+        # Disabled to eliminate unsigned/non-HttpOnly AWSALB / AWSALBCORS cookies (DOCS-014);
+        # WebSocket routing uses DynamoDB-backed cross-replica mesh instead of ALB stickiness.
+        - Key: stickiness.enabled
+          Value: 'false'
+
+  SolidAlbHttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref SolidAlb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        # Port 80 ingress is restricted strictly to Cloudflare IPv4 edge ranges; forward
+        # directly to solid-daemon so Cloudflare Flexible SSL never enters a 301 loop.
+        - Type: forward
+          TargetGroupArn: !Ref SolidDaemonTargetGroup
+
+  SolidAlbHttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasAcmCert
+    Properties:
+      LoadBalancerArn: !Ref SolidAlb
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref AcmCertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref SolidDaemonTargetGroup
+
+  # ---------------------------------------------------------------------------
+  # 6. Auto-Scaling AWS ECS Fargate ARM64 Cluster & Services
+  # ---------------------------------------------------------------------------
+  ServiceConnectNamespace:
+    Type: AWS::ServiceDiscovery::HttpNamespace
+    Properties:
+      Name: solid-hosted.mesh
+
+  SolidCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: solid-hosted
+      CapacityProviders:
+        - FARGATE
+        - FARGATE_SPOT
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Base: 1
+          Weight: 1
+        - CapacityProvider: FARGATE_SPOT
+          Weight: 4
+      ServiceConnectDefaults:
+        Namespace: !GetAtt ServiceConnectNamespace.Arn
+
+  SolidEgressTaskDef:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: solid-hosted-egress
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: '256'
+      Memory: '512'
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !Sub 'arn:aws:iam::${AWS::AccountId}:role/solid-hosted-ecs-exec-role'
+      TaskRoleArn: !Sub 'arn:aws:iam::${AWS::AccountId}:role/solid-hosted-egress-task-role'
+      ContainerDefinitions:
+        - Name: solid-egress
+          Image: !Ref EgressImageUri
+          Essential: true
+          PortMappings:
+            - Name: egress-http
+              ContainerPort: 8444
+              Protocol: tcp
+              AppProtocol: http
+          Environment:
+            - Name: EGRESS_ONLY
+              Value: 'true'
+            - Name: EGRESS_BIND
+              Value: '0.0.0.0:8444'
+            - Name: RUST_LOG
+              Value: info
+          Secrets:
+            - Name: EGRESS_SHARED_SECRET
+              ValueFrom: !Ref SolidEgressSharedSecret
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref EgressLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: egress
+
+  SolidEgressService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: solid-egress
+      Cluster: !Ref SolidCluster
+      TaskDefinition: !Ref SolidEgressTaskDef
+      DesiredCount: 2
+      CapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Base: 2
+          Weight: 1
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: !Ref SubnetIds
+          SecurityGroups:
+            - !Ref SolidEgressSecurityGroup
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceConnectNamespace.Arn
+        Services:
+          - PortName: egress-http
+            DiscoveryName: egress
+            ClientAliases:
+              - Port: 8444
+                DnsName: egress.solid-hosted.mesh
+
+  SolidDaemonTaskDef:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: solid-hosted-daemon
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: '512'
+      Memory: '1024'
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !Sub 'arn:aws:iam::${AWS::AccountId}:role/solid-hosted-ecs-exec-role'
+      TaskRoleArn: !Sub 'arn:aws:iam::${AWS::AccountId}:role/solid-hosted-daemon-task-role'
+      ContainerDefinitions:
+        - Name: solid-daemon
+          Image: !Ref DaemonImageUri
+          Essential: true
+          StopTimeout: 90
+          PortMappings:
+            - Name: daemon-http
+              ContainerPort: 8080
+              Protocol: tcp
+              AppProtocol: http
+          Environment:
+            - Name: PORT
+              Value: '8080'
+            - Name: RUST_LOG
+              Value: info
+            - Name: SOLID_S3_BUCKET
+              Value: !Ref SolidArtifactsBucket
+            - Name: SOLID_CONTROL_TABLE
+              Value: !Ref SolidControlTable
+            - Name: BASTION_EGRESS_URL
+              Value: http://egress.solid-hosted.mesh:8444
+            - Name: VNET_ROUTER_URL
+              Value: http://vnet.solid-hosted.mesh:8445
+            - Name: SOLID_PUBLIC_APP_DOMAIN
+              Value: !Ref PublicAppDomain
+            - Name: SOLID_STACK_VOLUMES_BUCKET
+              Value: !Ref SolidStackVolumesBucket
+            - Name: CLOUDFLARE_FALLBACK_ORIGIN
+              Value: !Ref CloudflareFallbackOrigin
+            - Name: SOLID_PUBLIC_URL
+              Value: !Sub 'https://${CloudflareFallbackOrigin}'
+            - Name: WEBAUTHN_RP_ID
+              Value: !Ref CloudflareFallbackOrigin
+            - Name: POOLING_MAX_INSTANCES
+              Value: '32'
+          Secrets:
+            - Name: ADMIN_API_TOKEN
+              ValueFrom: !Ref SolidAdminApiTokenSecret
+            - Name: EGRESS_SHARED_SECRET
+              ValueFrom: !Ref SolidEgressSharedSecret
+            - Name: VNET_SHARED_SECRET
+              ValueFrom: !Ref SolidVnetSharedSecret
+            - Name: STRIPE_SECRET_KEY
+              ValueFrom: !Ref SolidStripeSecretKeySecret
+            - Name: STRIPE_WEBHOOK_SECRET
+              ValueFrom: !Ref SolidStripeWebhookSecret
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref DaemonLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: daemon
+
+  SolidDaemonService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - SolidAlbHttpListener
+      - SolidEgressService
+    Properties:
+      ServiceName: solid-daemon
+      Cluster: !Ref SolidCluster
+      TaskDefinition: !Ref SolidDaemonTaskDef
+      DesiredCount: 2
+      HealthCheckGracePeriodSeconds: 30
+      CapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Base: 2
+          Weight: 1
+        - CapacityProvider: FARGATE_SPOT
+          Weight: 4
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: !Ref SubnetIds
+          SecurityGroups:
+            - !Ref SolidDaemonSecurityGroup
+      LoadBalancers:
+        - ContainerName: solid-daemon
+          ContainerPort: 8080
+          TargetGroupArn: !Ref SolidDaemonTargetGroup
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceConnectNamespace.Arn
+        Services:
+          - PortName: daemon-http
+            DiscoveryName: daemon
+            ClientAliases:
+              - Port: 8080
+                DnsName: daemon.solid-hosted.mesh
+
+  SolidVnetTaskDef:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: solid-hosted-vnet
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: '256'
+      Memory: '512'
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !Sub 'arn:aws:iam::${AWS::AccountId}:role/solid-hosted-ecs-exec-role'
+      TaskRoleArn: !GetAtt SolidVnetTaskRole.Arn
+      ContainerDefinitions:
+        - Name: solid-vnet
+          Image: !Ref VnetImageUri
+          Essential: true
+          PortMappings:
+            - Name: vnet-http
+              ContainerPort: 8445
+              Protocol: tcp
+              AppProtocol: http
+          Environment:
+            - Name: VNET_BIND
+              Value: '0.0.0.0:8445'
+            - Name: UPSTREAM_DAEMON_URL
+              Value: http://daemon.solid-hosted.mesh:8080
+            - Name: SOLID_CONTROL_TABLE
+              Value: !Ref SolidControlTable
+            - Name: RUST_LOG
+              Value: info
+          Secrets:
+            - Name: VNET_SHARED_SECRET
+              ValueFrom: !Ref SolidVnetSharedSecret
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref SolidVnetLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: vnet
+
+  SolidVnetService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - SolidDaemonService
+    Properties:
+      ServiceName: solid-vnet
+      Cluster: !Ref SolidCluster
+      TaskDefinition: !Ref SolidVnetTaskDef
+      DesiredCount: 2
+      CapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Base: 2
+          Weight: 1
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: !Ref SubnetIds
+          SecurityGroups:
+            - !Ref SolidVnetSecurityGroup
+      ServiceConnectConfiguration:
+        Enabled: true
+        Namespace: !GetAtt ServiceConnectNamespace.Arn
+        Services:
+          - PortName: vnet-http
+            DiscoveryName: vnet
+            ClientAliases:
+              - Port: 8445
+                DnsName: vnet.solid-hosted.mesh
+
+  # ---------------------------------------------------------------------------
+  # 7. ECS Application Auto Scaling (1 -> 10 Fargate/Spot ARM64 tasks)
+  # ---------------------------------------------------------------------------
+  SolidDaemonScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    DependsOn: SolidDaemonService
+    Properties:
+      MaxCapacity: 10
+      MinCapacity: 2
+      ResourceId: !Sub 'service/${SolidCluster}/solid-daemon'
+      RoleARN: !Sub 'arn:aws:iam::${AWS::AccountId}:role/aws-service-role/ecs.application-autoscaling.amazonaws.com/AWSServiceRoleForApplicationAutoScaling_ECSService'
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  SolidDaemonCpuScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: solid-daemon-cpu-60
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref SolidDaemonScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        TargetValue: 60.0
+        ScaleInCooldown: 120
+        ScaleOutCooldown: 30
+
+  SolidDaemonReqScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: solid-daemon-alb-req-500
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref SolidDaemonScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget
+          ResourceLabel: !Sub '${SolidAlb.LoadBalancerFullName}/${SolidDaemonTargetGroup.TargetGroupFullName}'
+        TargetValue: 500.0
+        ScaleInCooldown: 120
+        ScaleOutCooldown: 30
+
+Outputs:
+  AlbDnsName:
+    Value: !GetAtt SolidAlb.DNSName
+  ArtifactsBucket:
+    Value: !Ref SolidArtifactsBucket
+  ClusterName:
+    Value: !Ref SolidCluster
+  DaemonServiceName:
+    Value: solid-daemon
+  EgressServiceName:
+    Value: solid-egress

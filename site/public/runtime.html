@@ -1,0 +1,716 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Solid — Composable WASI Preview 2 Runtime &amp; Self-Packaging Toolchain</title>
+  <meta name="description" content="Pure-Rust WASI Preview 2 runtime, 13 language compiler plugins, deterministic fuel &amp; epoch metering, pluggable VirtualFs &amp; NetworkTunnel, Desktop/Mobile/DOM UI, and single-binary cross-platform packaging." />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Solid Runtime" />
+  <meta property="og:url" content="https://solid.grexie.com/runtime/" />
+  <meta property="og:title" content="Solid — Composable WASI Preview 2 Runtime &amp; Self-Packaging Toolchain" />
+  <meta property="og:description" content="Pure-Rust WASI Preview 2 runtime, 13 language compiler plugins (including TypeScript, Rust, Go, C/C++, Java, Python, Ruby, Fortran &amp; Haskell), and cross-platform single-binary packaging." />
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Solid — Composable WASI Preview 2 Runtime" />
+  <meta name="twitter:description" content="13 language compiler plugins, deterministic metering, pluggable VirtualFs &amp; NetworkTunnel, and cross-platform single-binary packaging." />
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
+  <link rel="stylesheet" href="/styles.css?v=20261224c" />
+</head>
+<body>
+  <!-- Sticky Frosted-Glass Navigation -->
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24" />
+        <span>Solid Hosted</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="/">Hosted</a>
+        <a href="/#pricing">Pricing</a>
+        <a href="/#skills">Skills &amp; MCP</a>
+        <a href="/runtime/" style="color:var(--ink);font-weight:600">Solid Runtime</a>
+        <a href="/langs/">Languages</a>
+        <a href="#playground">Playground</a>
+        <a href="#docs">Docs</a>
+        <a class="nav-cta" href="/console/">Sign in with Passkey</a>
+      </nav>
+    </div>
+  </header>
+
+  <!-- Hero -->
+  <section id="top" class="hero">
+    <div class="container">
+      <div class="hero-badge">
+        <span class="hero-dot"></span>
+        <span>Pure Rust · Wasmtime 50 · WASI Preview 2 · Zero C Shims</span>
+      </div>
+      <h1>One component.<br /><span class="hero-gradient">Everywhere, safely.</span></h1>
+      <p class="hero-sub">
+        Solid is a composable WASI Preview 2 runtime and unified toolchain. Run full-capability CLIs, host metered multi-tenant workers, or ship signed self-booting apps for Desktop, Mobile, and the DOM.
+      </p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="#playground">Launch Metered Sandbox</a>
+        <a class="btn btn-secondary" href="/langs/">14 Language Compilers</a>
+        <a class="btn btn-secondary" href="#docs">Read Documentation</a>
+      </div>
+
+      <div class="hero-terminal" aria-label="Unified Solid CLI">
+        <div class="win-chrome">
+          <div class="traffic"><span></span><span></span><span></span></div>
+          <span>solid — unified 14-language plugin compiler, watch runner &amp; packager</span>
+          <span>wasip2</span>
+        </div>
+        <pre><span class="tok-dim"># 1. Compile TypeScript, Rust, Go, Java, Python, Ruby, Fortran, Haskell, APL, C/C++, Swift, C#, VB</span>
+<span class="tok-cmd">solid build</span> <span class="tok-arg">--typescript . -o app.solid</span>
+
+<span class="tok-dim"># 2. Incremental watch-and-reload (retains last successful build on error)</span>
+<span class="tok-cmd">solid run</span> <span class="tok-arg">--typescript .</span>
+
+<span class="tok-dim"># 3. Package manifest + child .solid workers (auto-dedupes language runtime stubs!)</span>
+<span class="tok-cmd">solid pkg</span> <span class="tok-arg">solid.toml -o dist/my-app --sign-key "$SOLID_KEY"</span>
+<span class="tok-ok">✓ Packaged dist/my-app — deduped language stubs, zero temp-dir extraction, Ed25519 verified</span></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- Three Deployment Targets -->
+  <section id="targets" class="section">
+    <div class="container">
+      <div class="section-head centered">
+        <div class="eyebrow">Three Targets. One Codebase.</div>
+        <h2>Designed for local speed, cloud isolation, and single-binary shipping.</h2>
+        <p>Start with Node-equivalent host capabilities on your laptop, then lock down workers for multi-tenant hosting or package into a signed executable without touching guest code.</p>
+      </div>
+      <div class="grid-3">
+        <article class="card">
+          <div class="card-icon" style="background:rgba(0,113,227,0.1);color:#0071e3;" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2.5" y="4" width="19" height="16" rx="3"/>
+              <polyline points="7 9.5 10.5 12.5 7 15.5"/>
+              <line x1="12.5" y1="15.5" x2="17" y2="15.5"/>
+            </svg>
+          </div>
+          <h3>Full-Capability Local CLI</h3>
+          <p>Run <code>.solid</code> artifacts directly with <code>solid run</code>. The root supervisor inherits host filesystem access and explicit Wasmtime TCP, UDP, DNS, and HTTP opt-ins out of the box.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon" style="background:rgba(94,92,230,0.1);color:#5e5ce6;" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="12 2.5 21 7.2 12 12 3 7.2 12 2.5"/>
+              <polyline points="3 12 12 16.8 21 12"/>
+              <polyline points="3 16.8 12 21.5 21 16.8"/>
+            </svg>
+          </div>
+          <h3>Multi-Tenant Hosting</h3>
+          <p>Spawn shared-nothing <code>wasip2</code> workers on Tokio tasks with deterministic fuel budgets, non-blocking epoch timeouts, memory limits, isolated <code>MountTable</code>s, and <code>NetworkTunnel</code> egress.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon" style="background:rgba(48,209,88,0.12);color:#1f8a3c;" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2.5 20.5 7.2v9.6L12 21.5 3.5 16.8V7.2L12 2.5Z"/>
+              <polyline points="3.5 7.2 12 12 20.5 7.2"/>
+              <line x1="12" y1="12" x2="12" y2="21.5"/>
+            </svg>
+          </div>
+          <h3>Packaged &amp; Portable UI</h3>
+          <p><code>solid pkg</code> appends your manifest, modules, and assets to a prebuilt stub with an Ed25519 footer across <code>linux/arm64</code>, <code>linux/amd64</code>, <code>darwin</code>, <code>windows</code>, and <code>wasm</code>. One declarative <code>solid:ui</code> tree adapts across CLI, Desktop, Mobile, and the DOM.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- Embedded 13-Language Compiler Plugins & Bindings -->
+  <section id="languages" class="section section-subtle">
+    <div class="container">
+      <div class="section-head centered">
+        <div class="eyebrow">One Compiler Infrastructure · 14 Language Host Plugins · Zero LLVM</div>
+        <h2>Write in your language. Compile to one canonical Solid IR.</h2>
+        <p>Each language compiler ships as a standalone <code>.solid-plugin</code> WASI Preview 2 language host (cached on demand as <code>.csolid</code> in <code>tmp</code>), lowers modern packaging standards into Solid's shared <code>IrType</code>/<code>IrProgram</code>, deduplicates runtime stubs in <code>solid pkg</code>, and runs directly in the browser via lazy-loaded Wasm.</p>
+      </div>
+      <div class="grid-3" style="margin-bottom: 28px;">
+        <a class="card" href="/langs/typescript" style="text-decoration:none;color:inherit;">
+          <div class="card-icon" style="background:#3178C6;padding:0;" aria-hidden="true">
+            <svg width="44" height="44" viewBox="0 0 44 44" fill="none">
+              <rect width="44" height="44" rx="13" fill="#3178C6"/>
+              <path d="M12.5 22.8h10.8v2.9h-3.8v11.3h-3.2V25.7h-3.8v-2.9Zm13.2 10.6c.8.6 2 1 3.3 1 1.4 0 2.3-.5 2.3-1.4 0-.8-.6-1.3-2.2-1.8l-1.2-.4c-2.3-.8-3.6-2-3.6-4.1 0-2.5 2-4.2 5.1-4.2 1.8 0 3.2.4 4.2 1.1l-1.1 2.4c-.8-.5-1.9-.9-3.1-.9-1.2 0-2 .5-2 1.3 0 .8.6 1.2 2.1 1.7l1.2.4c2.6.8 3.9 2.1 3.9 4.2 0 2.7-2.1 4.4-5.5 4.4-2 0-3.7-.5-4.7-1.4l1.2-2.3Z" fill="#fff"/>
+            </svg>
+          </div>
+          <h3>TypeScript <code>--typescript</code></h3>
+          <p>npm <code>package.json</code> (with <code>"solid"</code> manifest key) &amp; <code>tsconfig.json</code>. Strict zero-<code>any</code>, <code>number</code> → <code>f64</code>, deep static type traversal.</p>
+        </a>
+        <a class="card" href="/langs/rust" style="text-decoration:none;color:inherit;">
+          <div class="card-icon" style="background:#18181b;padding:0;" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
+              <circle cx="16" cy="16" r="10.5" stroke="#F74C00" stroke-width="2.6" stroke-dasharray="3.2 2.3"/>
+              <circle cx="16" cy="16" r="7.5" stroke="#fff" stroke-width="1.8"/>
+              <path d="M12.5 20.5V11.5h4.2c1.8 0 3 .9 3 2.5 0 1.2-.7 2-1.8 2.3l2.2 4.2h-2.5l-1.9-3.8h-1v3.8h-2.2Zm2.2-5.6h1.7c.7 0 1.2-.4 1.2-1s-.5-1-1.2-1h-1.7v2Z" fill="#fff"/>
+            </svg>
+          </div>
+          <h3>Rust <code>--rust</code></h3>
+          <p>Cargo <code>Cargo.toml</code> &amp; <code>[package.metadata.solid]</code>. Fast zero-LLVM Solid-focused Rust lowering directly to compact WASI P2.</p>
+        </a>
+        <a class="card" href="/langs/go" style="text-decoration:none;color:inherit;">
+          <div class="card-icon" style="background:#00ADD8;padding:0;" aria-hidden="true">
+            <svg width="30" height="30" viewBox="0 0 32 32" fill="none">
+              <rect x="3" y="12.5" width="5" height="1.8" rx="0.9" fill="#fff" opacity="0.85"/>
+              <rect x="2" y="15.8" width="6.2" height="1.8" rx="0.9" fill="#fff" opacity="0.85"/>
+              <rect x="3.5" y="19.1" width="4.5" height="1.8" rx="0.9" fill="#fff" opacity="0.85"/>
+              <path d="M16.2 15.6h4.2v1.8c-.4 2.1-2.1 3.7-4.7 3.7-3 0-5.1-2.2-5.1-5.1s2.2-5.1 5.2-5.1c1.9 0 3.4.8 4.2 2.1l-2 1.2c-.5-.7-1.2-1.1-2.2-1.1-1.6 0-2.7 1.2-2.7 2.9 0 1.7 1.1 2.9 2.7 2.9 1.2 0 2-.6 2.2-1.4h-2.2v-1.9Zm9.2-4.7c2.9 0 5 2.1 5 5.1s-2.1 5.1-5 5.1-5-2.1-5-5.1 2.1-5.1 5-5.1Zm0 2.2c-1.5 0-2.5 1.2-2.5 2.9s1 2.9 2.5 2.9 2.5-1.2 2.5-2.9-1-2.9-2.5-2.9Z" fill="#fff"/>
+            </svg>
+          </div>
+          <h3>Go <code>--go</code></h3>
+          <p>Go Modules (<code>go.mod</code>, <code>replace</code>) compiled into KiB-sized components with zero GC runtime bloat.</p>
+        </a>
+        <a class="card" href="/langs/c" style="text-decoration:none;color:inherit;">
+          <div class="card-icon" style="background:rgba(0,89,156,0.1);padding:0;" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
+              <polygon points="16,2 28,9 28,23 16,30 4,23 4,9" fill="#00599C"/>
+              <polygon points="16,2 28,9 28,23 16,16" fill="#004482"/>
+              <path d="M16 9.5a6.5 6.5 0 1 0 5.6 9.75l-2.8-1.62A3.25 3.25 0 1 1 18.8 14.37l2.8-1.62A6.5 6.5 0 0 0 16 9.5Z" fill="#fff"/>
+              <path d="M22.2 15.1h1.1v-1.1h.9v1.1h1.1v.9h-1.1v1.1h-.9V16h-1.1v-.9Zm3.6 0h1.1v-1.1h.9v1.1h1.1v.9h-1.1v1.1h-.9V16h-1.1v-.9Z" fill="#fff"/>
+            </svg>
+          </div>
+          <h3>C &amp; C++ <code>--c</code> / <code>--cpp</code></h3>
+          <p><code>CMakeLists.txt</code>, <code>meson.build</code>, <code>vcpkg.json</code>. Safe deterministic structs, classes, and vectors without LLVM.</p>
+        </a>
+        <a class="card" href="/langs/java" style="text-decoration:none;color:inherit;">
+          <div class="card-icon" style="background:rgba(234,45,46,0.09);padding:0;" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 32 32" fill="none">
+              <path d="M15.2 5.2c1.6 1.8-.9 3.4-.9 5.2 0 1.2.9 2.1 1.7 2.8-1.7-1.1-3.1-2.1-3.1-3.8 0-1.9 2-2.7 2.3-4.2Zm4.1 1.6c.9 1.3-.9 2.5-.9 3.8 0 .9.7 1.6 1.2 2.2-1.4-.8-2.4-1.6-2.4-2.9 0-1.4 1.5-2.1 2.1-3.1Z" fill="#EA2D2E"/>
+              <path d="M8.5 15.5h12.2v4.6a5.4 5.4 0 0 1-5.4 5.4h-1.4a5.4 5.4 0 0 1-5.4-5.4v-4.6Z" fill="#5382A1"/>
+              <path d="M20.7 16.8h2a2.5 2.5 0 0 1 0 5h-2" stroke="#5382A1" stroke-width="2" stroke-linecap="round"/>
+              <path d="M7.5 27.6c4.2 1.2 10.6 1.2 14.8 0" stroke="#EA2D2E" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <h3>Java <code>--java</code></h3>
+          <p>Modern Gradle (<code>settings.gradle.kts</code>, <code>build.gradle.kts</code>) ahead-of-time Wasm with zero JVM startup overhead.</p>
+        </a>
+        <a class="card" href="/langs/python" style="text-decoration:none;color:inherit;">
+          <div class="card-icon" style="background:rgba(55,118,171,0.1);padding:0;" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
+              <path d="M15.8 4.5c-4.5 0-4.2 2-4.2 2v2.1h4.3v.7H9.9s-3.4-.4-3.4 4.3c0 4.6 3 4.4 3 4.4h1.8v-2.1s-.1-3 2.9-3h4.9s2.7 0 2.7-2.7V7.3s.4-2.8-6-2.8Zm-2.4 1.6a.9.9 0 1 1 0 1.8.9.9 0 0 1 0-1.8Z" fill="#3776AB"/>
+              <path d="M16.2 27.5c4.5 0 4.2-2 4.2-2v-2.1h-4.3v-.7h6s3.4.4 3.4-4.3c0-4.6-3-4.4-3-4.4h-1.8v2.1s.1 3-2.9 3h-4.9s-2.7 0-2.7 2.7v2.9s-.4 2.8 6 2.8Zm2.4-1.6a.9.9 0 1 1 0-1.8.9.9 0 0 1 0 1.8Z" fill="#FFD43B"/>
+            </svg>
+          </div>
+          <h3>Python <code>--python</code></h3>
+          <p>PEP 621 <code>pyproject.toml</code> &amp; <code>[tool.solid]</code>. Strictly typed (zero <code>Any</code>) ahead-of-time Wasm without CPython.</p>
+        </a>
+        <a class="card" href="/langs/fortran" style="text-decoration:none;color:inherit;">
+          <div class="card-icon" style="background:#734F96;padding:0;" aria-hidden="true">
+            <svg width="44" height="44" viewBox="0 0 44 44" fill="none">
+              <rect width="44" height="44" rx="13" fill="#734F96"/>
+              <path d="M14 11h16v5.2h-2.8c-.4-1.8-1.4-2.6-3.6-2.6h-3.8v7.1h3.2c1.5 0 2.2-.6 2.6-2.1h2.3v6.8h-2.3c-.4-1.5-1.1-2.1-2.6-2.1h-3.2v6.6c0 1.1.6 1.5 2.4 1.6V33H14v-1.5c1.6-.1 2.2-.5 2.2-1.6V14.1c0-1.1-.6-1.5-2.2-1.6V11Z" fill="#fff"/>
+            </svg>
+          </div>
+          <h3>Fortran <code>--fortran</code></h3>
+          <p>Modern Fortran 90+ (<code>fpm.toml</code>) with modules, derived types, arrays, recursion, and math intrinsics compiled to compact Wasm.</p>
+        </a>
+        <a class="card" href="/langs/haskell" style="text-decoration:none;color:inherit;">
+          <div class="card-icon" style="background:#5E5086;padding:0;" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
+              <polygon points="3,25 9.5,16 3,7 7.4,7 13.9,16 7.4,25" fill="#B6A8E5"/>
+              <polygon points="9.2,25 15.7,16 9.2,7 13.6,7 26.6,25 22.2,25 17.9,19.1 13.6,25" fill="#fff"/>
+              <polygon points="21.4,14.8 29,14.8 29,12.2 19.6,12.2" fill="#B6A8E5"/>
+              <polygon points="24.2,18.8 29,18.8 29,16.2 22.4,16.2" fill="#B6A8E5"/>
+            </svg>
+          </div>
+          <h3>Haskell <code>--haskell</code></h3>
+          <p>Cabal &amp; Stack (<code>*.cabal</code>, <code>package.yaml</code>) with pattern matching, guards, records, and <code>do</code> blocks without GHC.</p>
+        </a>
+        <a class="card" href="/langs/ruby" style="text-decoration:none;color:inherit;">
+          <div class="card-icon" style="background:rgba(204,52,45,0.1);padding:0;" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 32 32" fill="none">
+              <polygon points="9,6 23,6 28,13 16,27 4,13" fill="#CC342D"/>
+              <polygon points="9,6 23,6 20,13 12,13" fill="#E65A50"/>
+              <polygon points="12,13 20,13 16,27" fill="#A81E1A"/>
+            </svg>
+          </div>
+          <h3>Ruby <code>--ruby</code></h3>
+          <p>Bundler <code>Gemfile</code> &amp; <code>*.gemspec</code>. Idiomatic classes, <code>def/end</code> methods, string interpolation, and arrays without CRuby.</p>
+        </a>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:10px;margin-bottom:28px;">
+        <a class="btn btn-secondary" href="/langs/swift">Swift <code>--swift</code></a>
+        <a class="btn btn-secondary" href="/langs/cpp">C++ <code>--cpp</code></a>
+        <a class="btn btn-secondary" href="/langs/cs">C# <code>--cs</code></a>
+        <a class="btn btn-secondary" href="/langs/vb">Visual Basic <code>--vb</code></a>
+        <a class="btn btn-secondary" href="/langs/apl">APL <code>--apl</code></a>
+        <a class="btn btn-secondary" href="/langs/cobol">COBOL <code>--cobol</code></a>
+        <a class="btn btn-secondary" href="/langs/kotlin">Kotlin <code>--kotlin</code></a>
+        <a class="btn btn-secondary" href="/langs/zig">Zig <code>--zig</code></a>
+        <a class="btn btn-secondary" href="/langs/erlang">Erlang <code>--erlang</code></a>
+        <a class="btn btn-secondary" href="/langs/lua">Lua <code>--lua</code></a>
+        <a class="btn btn-secondary" href="/langs/pascal">Pascal <code>--pascal</code></a>
+        <a class="btn btn-secondary" href="/langs/ada">Ada <code>--ada</code></a>
+        <a class="btn btn-secondary" href="/langs/prolog">Prolog <code>--prolog</code></a>
+        <a class="btn btn-secondary" href="/langs/pages">Grexie Pages <code>--pages</code></a>
+      </div>
+      <div style="text-align:center;">
+        <a class="btn btn-primary" href="/langs/">Explore All 22 Language Specs &amp; Live Browser Compilers →</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- Architecture Bento (Dark Band) -->
+  <section id="architecture" class="section section-dark">
+    <div class="container">
+      <div class="section-head">
+        <div class="eyebrow">Composable Architecture</div>
+        <h2>Engineered for embedders.<br />Hardened by default.</h2>
+        <p>Depend directly on <code>solid-core</code> in Rust to swap filesystems, network tunnels, metering policies, crypto, ML inference, and UI backends without forking the runtime.</p>
+      </div>
+
+      <div class="bento">
+        <div class="bento-card span-8">
+          <div>
+            <div class="bento-tag">solid-core · Deterministic Metering</div>
+            <h3>Zero overhead when unmetered. Exact accounting when metered.</h3>
+            <p>Configure basic-block instruction fuel, a single background epoch ticker for wall-clock interruption, and per-instance Wasmtime <code>ResourceLimiter</code> memory bounds. Host calls deduct fuel directly from the caller's <code>Store</code>.</p>
+          </div>
+          <div class="pill-list">
+            <span class="pill">consume_fuel(true)</span>
+            <span class="pill">epoch_interruption</span>
+            <span class="pill">MemoryLimiter</span>
+            <span class="pill">ExecutionReport</span>
+            <span class="pill">spawn_interval</span>
+          </div>
+        </div>
+
+        <div class="bento-card span-4">
+          <div>
+            <div class="bento-tag">Security Model</div>
+            <h3>Privilege Attenuation</h3>
+            <p>Child workers can only receive capabilities equal to or narrower than their parent <code>CapabilityCeiling</code>. Escalation attempts fail immediately before instantiation.</p>
+          </div>
+          <div class="pill-list">
+            <span class="pill">CapabilityCeiling</span>
+            <span class="pill">Shared-Nothing</span>
+          </div>
+        </div>
+
+        <div class="bento-card span-6">
+          <div>
+            <div class="bento-tag">VirtualFs + MountTable</div>
+            <h3>Decoupled from the host OS filesystem.</h3>
+            <p>Mount <code>MemFs</code>, read-only <code>EmbeddedFs</code>, <code>DenyFs</code>, or custom S3/object-store adapters onto virtual path prefixes. Standard guest <code>std::fs</code> calls route transparently.</p>
+          </div>
+          <div class="pill-list">
+            <span class="pill">FsPolicy::InheritHost</span>
+            <span class="pill">FsPolicy::MountTable</span>
+            <span class="pill">FsPolicy::Deny</span>
+          </div>
+        </div>
+
+        <div class="bento-card span-6">
+          <div>
+            <div class="bento-tag">NetworkTunnel</div>
+            <h3>Zero-trust egress routing &amp; byte metering.</h3>
+            <p>Route all guest <code>wasi:http</code> and TCP egress through custom proxy tunnels, enforce domain/IP allow-lists, or deny networking entirely to eliminate SSRF.</p>
+          </div>
+          <div class="pill-list">
+            <span class="pill">NetPolicy::InheritRaw</span>
+            <span class="pill">NetPolicy::AllowList</span>
+            <span class="pill">NetPolicy::Tunnel</span>
+            <span class="pill">NetPolicy::Deny</span>
+          </div>
+        </div>
+
+        <div class="bento-card span-4">
+          <div>
+            <div class="bento-tag">solid-crypto · feature: crypto</div>
+            <h3>Host Cryptography</h3>
+            <p>SHA-256/512, Keccak-256, BLAKE3, Ed25519, secp256k1 verification &amp; recovery, plus host-managed key handles where private keys never enter Wasm memory.</p>
+          </div>
+          <div class="pill-list">
+            <span class="pill">solid:crypto/primitives</span>
+            <span class="pill">Fuel Metered</span>
+          </div>
+        </div>
+
+        <div class="bento-card span-4">
+          <div>
+            <div class="bento-tag">solid-onnx · feature: onnx</div>
+            <h3>Secured ONNX Inference</h3>
+            <p>Supervisor-registered, SHA-256-verified models enforced by <code>MlPolicy::AllowModels</code>, bounded concurrency pool, tensor byte caps, and compute timeouts.</p>
+          </div>
+          <div class="pill-list">
+            <span class="pill">solid:ml/inference</span>
+            <span class="pill">SHA-256 Registry</span>
+          </div>
+        </div>
+
+        <div class="bento-card span-4">
+          <div>
+            <div class="bento-tag">solid-ui · Desktop · Mobile · DOM</div>
+            <h3>Portable Declarative UI</h3>
+            <p>Build one declarative tree and render natively via AppKit, Win32, GTK4, iOS, Android, or portable HTML5/CSS with live <code>DomPatch</code> streams via <code>DomBackend</code>.</p>
+          </div>
+          <div class="pill-list">
+            <span class="pill">solid:ui/widgets</span>
+            <span class="pill">DomBackend</span>
+            <span class="pill">Main-Thread Broker</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Live Metered Sandbox Runtime Playground -->
+  <section id="playground" class="section section-dark" style="padding-top: 24px;">
+    <div class="container">
+      <div class="section-head">
+        <div class="eyebrow">Live Metered Runtime · Running on Solid</div>
+        <h2>Execute every example live in a zero-trust sandbox.</h2>
+        <p>This website itself is a single self-booting executable packaged with <code>solid pkg</code>. Every run below executes an embedded <code>.solid</code> module inside a fresh ephemeral sandbox with real fuel, epoch, memory, and policy enforcement.</p>
+      </div>
+
+      <div class="workbench">
+        <div class="win-chrome">
+          <div class="traffic"><span></span><span></span><span></span></div>
+          <span>Solid Metered Sandbox Workbench · /api/playground/run</span>
+          <span id="wb-limits-label">Max 2,000,000 fuel · 250ms · 8 MiB</span>
+        </div>
+
+        <div class="wb-tabs" id="wb-tabs" role="tablist">
+          <button class="wb-tab active" data-example="cli">CLI</button>
+          <button class="wb-tab" data-example="agent">Agent</button>
+          <button class="wb-tab" data-example="client">HTTP Client</button>
+          <button class="wb-tab" data-example="server">HTTP Server</button>
+          <button class="wb-tab" data-example="proxy">Filtering Proxy</button>
+          <button class="wb-tab" data-example="tunnel">Network Tunnel</button>
+          <button class="wb-tab" data-example="blockchain">Blockchain Crypto</button>
+          <button class="wb-tab" data-example="ml">Secured ML</button>
+          <button class="wb-tab" data-example="ui">Portable DOM UI</button>
+          <button class="wb-tab" data-example="fuel-limit">OutOfFuel Demo</button>
+          <button class="wb-tab" data-example="timeout">Epoch Timeout Demo</button>
+        </div>
+
+        <div class="wb-body">
+          <div class="wb-controls">
+            <p class="wb-desc" id="wb-desc"></p>
+
+            <div class="field" id="field-input1">
+              <label for="wb-input1"><strong id="wb-input1-label">Input Argument</strong></label>
+              <input id="wb-input1" type="text" maxlength="200" />
+            </div>
+
+            <div class="field" id="field-input2" style="display:none;">
+              <label for="wb-input2"><strong id="wb-input2-label">Progress (%)</strong></label>
+              <input id="wb-input2" type="text" maxlength="8" value="78" />
+            </div>
+
+            <div class="field">
+              <label for="wb-fuel">Fuel Budget <span id="wb-fuel-val">1,000,000</span></label>
+              <input id="wb-fuel" type="range" min="10000" max="2000000" step="10000" value="1000000" />
+            </div>
+
+            <div class="field">
+              <label for="wb-timeout">Epoch Deadline <span id="wb-timeout-val">150 ms</span></label>
+              <input id="wb-timeout" type="range" min="20" max="250" step="10" value="150" />
+            </div>
+
+            <button class="btn btn-primary" id="wb-run-btn" style="width:100%;">Run in Metered Sandbox</button>
+
+            <div class="security-box">
+              <strong>Zero-Trust Sandbox Guarantees</strong>
+              Pre-bundled allow-listed <code>.solid</code> modules only · Ephemeral <code>MemFs</code> (zero host FS) · <code>NetPolicy::Deny</code> / in-memory mock tunnel (zero host sockets, zero SSRF) · 8 MiB RAM cap · Per-IP rate limited.
+            </div>
+          </div>
+
+          <div class="wb-output">
+            <div class="metrics-row">
+              <div class="metric">
+                <div class="metric-k">Outcome</div>
+                <div class="metric-v" id="m-outcome">Ready</div>
+              </div>
+              <div class="metric">
+                <div class="metric-k">Fuel Consumed</div>
+                <div class="metric-v" id="m-fuel">—</div>
+              </div>
+              <div class="metric">
+                <div class="metric-k">Elapsed</div>
+                <div class="metric-v" id="m-elapsed">—</div>
+              </div>
+              <div class="metric">
+                <div class="metric-k">Net Egress</div>
+                <div class="metric-v" id="m-egress">—</div>
+              </div>
+            </div>
+
+            <div class="fuel-bar-track" aria-label="Fuel usage bar">
+              <div class="fuel-bar-fill" id="fuel-bar-fill"></div>
+            </div>
+
+            <pre class="console-box" id="wb-console">Select any example above and click "Run in Metered Sandbox" to execute a real WASI Preview 2 component on Solid.</pre>
+
+            <div class="dom-preview-wrap" id="dom-preview-wrap" style="display:none;">
+              <div class="dom-preview-bar">
+                <span>Live <code>solid:ui</code> Portable DOM Output (isolated <code>&lt;iframe sandbox=""&gt;</code>)</span>
+                <span>TargetPlatform::Dom</span>
+              </div>
+              <iframe class="dom-preview-frame" id="dom-preview-frame" sandbox="" title="Solid Portable DOM UI Preview"></iframe>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Complete Technical Documentation -->
+  <section id="docs" class="section">
+    <div class="container">
+      <div class="section-head">
+        <div class="eyebrow">Documentation</div>
+        <h2>Everything you need to build with Solid.</h2>
+        <p>From compiling your first <code>.wat</code> or Rust <code>wasm32-wasip2</code> component to embedding <code>solid-core</code> and shipping signed single-file executables.</p>
+      </div>
+
+      <div class="docs-layout">
+        <aside class="docs-nav" aria-label="Documentation Sections">
+          <button class="doc-nav-btn active" data-doc="quickstart">Quickstart &amp; CLI</button>
+          <button class="doc-nav-btn" data-doc="manifest">solid.toml &amp; Packaging</button>
+          <button class="doc-nav-btn" data-doc="embedding">Embedding solid-core</button>
+          <button class="doc-nav-btn" data-doc="isolation">VFS &amp; NetworkTunnel</button>
+          <button class="doc-nav-btn" data-doc="interfaces">Crypto, ML &amp; Portable UI</button>
+          <button class="doc-nav-btn" data-doc="wit">WIT Specifications</button>
+          <button class="doc-nav-btn" data-doc="examples">Repository Examples</button>
+        </aside>
+
+        <div>
+          <!-- Quickstart -->
+          <div class="doc-panel active" id="doc-quickstart">
+            <h3>Quickstart &amp; Unified CLI</h3>
+            <p><code>solid-pkg</code> and <code>solid-cli</code> are unified into a single <code>solid</code> binary. Run <code>.solid</code> artifacts directly during development without needing a packaging step, or bundle them into standalone executables for distribution.</p>
+
+            <h4>Quick Install (CLI + All 11 Language Host Plugins into <code>~/.solid</code>)</h4>
+            <div class="code-wrap">
+              <button class="copy-btn" data-copy>Copy</button>
+              <pre>curl -fsSL https://solid.grexie.com/install.sh | sh</pre>
+            </div>
+            <p>Downloads the prebuilt <code>solid</code> binary (macOS ARM64 &amp; Linux ARM64, with automatic source fallback) and all 11 portable <code>.solid-plugin</code> language hosts into <code>~/.solid</code>, symlinking <code>~/.local/bin/solid</code> onto your <code>PATH</code>.</p>
+
+            <h4>Install &amp; Build from Source</h4>
+            <div class="code-wrap">
+              <button class="copy-btn" data-copy>Copy</button>
+              <pre>git clone https://github.com/grexie/solid.git
+cd solid
+rustup target add wasm32-wasip2
+cargo build --release -p solid-cli
+./scripts/build-lang-plugins.sh ~/.solid</pre>
+            </div>
+
+            <h4>Core Commands</h4>
+            <table class="table-clean">
+              <thead>
+                <tr><th>Command</th><th>Purpose</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>solid build input.wat -o app.solid</code></td><td>Parse <code>.wat</code> or <code>.wasm</code> into a validated <code>wasip2</code> component wrapped in a <code>.solid</code> envelope, or pass <code>solid.toml</code> to bundle one or more VFS mounts + child modules into a portable runtime-less <code>.solid</code> bundle.</td></tr>
+                <tr><td><code>solid run app.solid [args...]</code></td><td>Load and execute any single <code>.solid</code> component, multi-VFS <code>.solid</code> bundle, <code>.wasm</code>, <code>.wat</code>, or <code>solid.toml</code> in one go. Auto-detects <code>wasi:cli/run</code> vs <code>wasi:http/incoming-handler</code>.</td></tr>
+                <tr><td><code>solid pkg solid.toml -o dist/app</code></td><td>Bundle manifest, child <code>.solid</code> modules, and embedded VFS mounts into a single self-booting executable (or add <code>--bundle</code> / <code>-o app.solid</code> for a runtime-less portable bundle).</td></tr>
+                <tr><td><code>solid inspect dist/app</code></td><td>Inspect metadata, SHA-256 integrity, embedded modules, mounts, and signature state.</td></tr>
+                <tr><td><code>solid keygen</code></td><td>Generate an Ed25519 signing keypair for <code>[signing].public_key</code>.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Manifest & Packaging -->
+          <div class="doc-panel" id="doc-manifest">
+            <h3><code>solid.toml</code> &amp; Zero-Extraction Packaging</h3>
+            <p><code>solid pkg</code> implements the stub + trailer pattern. At startup, if a valid <code>SOLIDPKG</code> footer is detected on <code>std::env::current_exe()</code>, Solid verifies SHA-256 and Ed25519 integrity, mounts embedded files into read-only <code>EmbeddedFs</code> directly in memory, and boots the supervisor entry point.</p>
+            <div class="code-wrap">
+              <button class="copy-btn" data-copy>Copy</button>
+              <pre>[app]
+name = "my-app"
+entry = "supervisor.solid"
+mode = "auto" # "cli" | "gui" | "dom" | "auto"
+http_bind = "0.0.0.0:8080"
+
+[metering]
+fuel_default = 10_000_000
+epoch_interval_ms = 10
+max_memory_bytes = 16_777_216
+
+[embed]
+modules = [
+  "workers/auth.solid",
+  "workers/ml_filter.solid",
+]
+mounts = [
+  { source = "assets/", target = "/public", readonly = true },
+  { source = "config.json", target = "/etc/app.json", readonly = true },
+]
+
+[signing]
+public_key = "ed25519:..."</pre>
+            </div>
+          </div>
+
+          <!-- Embedding solid-core -->
+          <div class="doc-panel" id="doc-embedding">
+            <h3>Embedding <code>solid-core</code> in Rust</h3>
+            <p>Downstream hosts depend directly on <code>solid-core</code> to manage shared-nothing workers, enforce privilege attenuation, schedule recurring interval jobs, and collect exact <code>ExecutionReport</code> telemetry.</p>
+            <div class="code-wrap">
+              <button class="copy-btn" data-copy>Copy</button>
+              <pre>use solid_core::{
+    CapabilityCeiling, FsPolicy, MemFs, MeteringConfig, MountEntry,
+    NetPolicy, SolidEngine, Supervisor, WorkerSpec,
+};
+use std::{sync::Arc, time::Duration};
+
+let engine = SolidEngine::new(
+    MeteringConfig::default()
+        .with_fuel(5_000_000)
+        .with_epoch_interval(Duration::from_millis(10))
+        .with_max_memory_bytes(16 * 1024 * 1024),
+)?;
+
+let root = Supervisor::new_root(engine);
+let sandboxed = root.child_supervisor(CapabilityCeiling::sandboxed())?;
+
+let tenant_fs = Arc::new(MemFs::new());
+tenant_fs.insert_file("hello.txt", b"isolated");
+
+let handle = sandboxed.spawn(
+    WorkerSpec::from_bytes(component_bytes)
+        .with_fs_policy(FsPolicy::MountTable(vec![
+            MountEntry::new("/data", tenant_fs, false),
+        ]))
+        .with_net_policy(NetPolicy::Deny)
+        .with_fuel(1_000_000)
+        .with_timeout(Duration::from_millis(250)),
+)?;
+
+let report = handle.wait().await;
+println!("{:?} — fuel={:?}", report.outcome, report.fuel_consumed);</pre>
+            </div>
+          </div>
+
+          <!-- VFS & NetworkTunnel -->
+          <div class="doc-panel" id="doc-isolation">
+            <h3>Pluggable VFS &amp; <code>NetworkTunnel</code></h3>
+            <p>Solid decouples guests completely from host OS filesystems and raw sockets. Standard <code>std::fs</code> and <code>wasi:http/outgoing-handler</code> guest calls route through your Rust traits automatically.</p>
+            <h4>Custom <code>VirtualFs</code></h4>
+            <p>Implement <code>open</code>, <code>read</code>, <code>write</code>, <code>stat</code>, <code>readdir</code>, <code>create_dir</code>, <code>remove</code>, and <code>close</code> (async) to back virtual mount prefixes with S3, SQLite, encrypted vaults, or object stores. Built-in backends include <code>MemFs</code>, <code>EmbeddedFs</code>, and <code>DenyFs</code>.</p>
+            <h4>Custom <code>NetworkTunnel</code></h4>
+            <div class="code-wrap">
+              <button class="copy-btn" data-copy>Copy</button>
+              <pre>#[async_trait::async_trait]
+impl solid_core::NetworkTunnel for MyMeshTunnel {
+    async fn send_http(
+        &amp;self,
+        req: solid_core::TunnelHttpRequest,
+    ) -&gt; anyhow::Result&lt;solid_core::TunnelHttpResponse&gt; {
+        // Enforce tenant policies, sign mTLS headers, forward to proxy
+        Ok(solid_core::TunnelHttpResponse {
+            status: 200,
+            headers: vec![("x-via".into(), "solid-mesh".into())],
+            body: bytes::Bytes::from_static(b"ok"),
+        })
+    }
+}</pre>
+            </div>
+          </div>
+
+          <!-- Optional Domain Interfaces -->
+          <div class="doc-panel" id="doc-interfaces">
+            <h3>Crypto, Secured ML &amp; Portable UI</h3>
+            <h4><code>solid-crypto</code> (<code>solid:crypto/primitives@0.1.0</code>)</h4>
+            <p>Host-accelerated SHA-256, SHA-512, Keccak-256, BLAKE3, Ed25519 verification, secp256k1 ECDSA verification &amp; public-key recovery, plus managed <code>KeyStore</code> signing where private keys never enter Wasm memory. Every call deducts configurable fuel from the caller's <code>Store</code>.</p>
+            <h4><code>solid-onnx</code> (<code>solid:ml/inference@0.1.0</code>)</h4>
+            <p>Enforces <code>MlPolicy::Deny</code> (default) or <code>MlPolicy::AllowModels(Vec&lt;ModelId&gt;)</code> against a supervisor-owned, SHA-256-verified <code>ModelRegistry</code> with bounded concurrency, tensor byte caps, execution timeouts, and per-<code>compute()</code> fuel charges. Enable <code>--features onnx</code> for ONNX Runtime (<code>ort</code>).</p>
+            <h4><code>solid-ui</code> (<code>solid:ui/widgets@0.1.0</code>) — CLI, Desktop, Mobile &amp; DOM</h4>
+            <p>Guests check <code>is-available()</code> and <code>platform()</code> (<code>cli</code>, <code>desktop</code>, <code>mobile</code>, <code>dom</code>), declare widget trees (<code>vstack</code>, <code>hstack</code>, <code>label</code>, <code>button</code>, <code>text-input</code>, <code>list-view</code>, <code>image</code>, <code>progress</code>), and poll typed events across a bounded main-thread broker so metered or trapped workers never freeze native UIs. <code>DomBackend</code> renders semantic HTML5 + live JSON <code>DomPatch</code> streams for browsers and WebViews.</p>
+          </div>
+
+          <!-- WIT Specifications -->
+          <div class="doc-panel" id="doc-wit">
+            <h3>WIT Interface Specifications</h3>
+            <p>Browse and download the exact WIT contracts embedded in this Solid bundle:</p>
+            <div class="wb-tabs" id="wit-tabs" style="padding: 0 0 14px; background: transparent; border: none;">
+              <button class="wb-tab active" data-wit="/wit/supervisor.wit" style="color: var(--ink); border-color: var(--hairline);">supervisor.wit</button>
+              <button class="wb-tab" data-wit="/wit/crypto.wit" style="color: var(--ink); border-color: var(--hairline);">crypto.wit</button>
+              <button class="wb-tab" data-wit="/wit/ml.wit" style="color: var(--ink); border-color: var(--hairline);">ml.wit</button>
+              <button class="wb-tab" data-wit="/wit/ui.wit" style="color: var(--ink); border-color: var(--hairline);">ui.wit</button>
+            </div>
+            <div class="code-wrap">
+              <button class="copy-btn" data-copy>Copy</button>
+              <pre id="wit-viewer">Loading WIT specification...</pre>
+            </div>
+          </div>
+
+          <!-- Examples -->
+          <div class="doc-panel" id="doc-examples">
+            <h3>Repository Examples</h3>
+            <p>Every example in <code>examples/</code> is a standalone <code>wasip2</code> project with a <code>solid.toml</code> ready for <code>solid build</code>, <code>solid run</code>, and <code>solid pkg</code>:</p>
+            <table class="table-clean">
+              <thead><tr><th>Example</th><th>Demonstrates</th><th>Package Command</th></tr></thead>
+              <tbody>
+                <tr><td><code>examples/cli</code></td><td>Portable CLI with read-only embedded banner asset</td><td><code>solid pkg examples/cli/solid.toml -o dist/cli</code></td></tr>
+                <tr><td><code>examples/agent</code></td><td>Supervisor + metered child workers + embedded prompts</td><td><code>solid pkg examples/agent/solid.toml -o dist/agent</code></td></tr>
+                <tr><td><code>examples/client</code></td><td><code>wasi:http/outgoing-handler</code> under <code>NetPolicy</code></td><td><code>solid pkg examples/client/solid.toml -o dist/client</code></td></tr>
+                <tr><td><code>examples/server</code></td><td><code>wasi:http/incoming-handler</code> JSON API server</td><td><code>solid pkg examples/server/solid.toml -o dist/server</code></td></tr>
+                <tr><td><code>examples/proxy</code></td><td>Path-filtering reverse proxy with embedded policy rules</td><td><code>solid pkg examples/proxy/solid.toml -o dist/proxy</code></td></tr>
+                <tr><td><code>examples/tunnel</code></td><td>Zero-trust egress worker routed via <code>NetworkTunnel</code></td><td><code>solid pkg examples/tunnel/solid.toml -o dist/tunnel</code></td></tr>
+                <tr><td><code>examples/blockchain</code></td><td><code>solid:crypto</code> hashing, Ed25519 verify &amp; managed sign</td><td><code>solid pkg examples/blockchain/solid.toml -o dist/blockchain</code></td></tr>
+                <tr><td><code>examples/ml</code></td><td><code>solid:ml</code> SHA-256 model policy + tensor inference</td><td><code>solid pkg examples/ml/solid.toml -o dist/ml</code></td></tr>
+                <tr><td><code>examples/ui</code></td><td><code>solid:ui</code> Desktop, Mobile, CLI fallback &amp; Portable DOM</td><td><code>solid pkg examples/ui/solid.toml -o dist/ui</code></td></tr>
+                <tr><td><code>examples/website</code></td><td>This website, docs, Agent Skill &amp; live metered sandbox</td><td><code>solid pkg examples/website/solid.toml -o dist/website</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Agent Skill Section -->
+  <section id="agent-skill" class="section section-subtle">
+    <div class="container">
+      <div class="skill-card">
+        <div class="skill-header">
+          <div>
+            <div class="eyebrow">Built for AI Coding Agents</div>
+            <h2 style="margin:0 0 8px; font-size: clamp(28px, 3.8vw, 40px); letter-spacing: -0.03em;">Install the Solid Agent Skill.</h2>
+            <p style="margin:0; color:#a1a1a6; max-width: 600px; font-size: 16px;">Give Antigravity, Claude Code, Codex, or Cursor complete reference knowledge of Solid's Rust APIs, WIT interfaces, <code>solid.toml</code> schema, security rules, and CLI workflow.</p>
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:10px;">
+            <a class="btn btn-primary" href="/skill/SKILL.md" download="SKILL.md">Download SKILL.md</a>
+            <a class="btn btn-secondary" href="/llms.txt">Open llms.txt</a>
+            <button class="btn btn-secondary" id="copy-skill-btn">Copy Full Skill</button>
+          </div>
+        </div>
+
+        <div class="code-wrap" style="margin-top:0;">
+          <button class="copy-btn" data-copy>Copy</button>
+          <pre id="skill-install-cmd">mkdir -p .agents/skills/solid &amp;&amp; curl -fsSL https://solid.grexie.com/skill/SKILL.md -o .agents/skills/solid/SKILL.md</pre>
+        </div>
+
+        <pre class="skill-preview" id="skill-preview">Loading /skill/SKILL.md...</pre>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div><strong>Solid</strong> · Composable WASI Preview 2 Runtime · Pure Rust · MIT / Apache-2.0</div>
+      <div class="footer-links">
+        <a href="/skill/SKILL.md">Agent Skill</a>
+        <a href="/llms.txt">llms.txt</a>
+        <a href="/wit/supervisor.wit">supervisor.wit</a>
+        <a href="/wit/crypto.wit">crypto.wit</a>
+        <a href="/wit/ml.wit">ml.wit</a>
+        <a href="/wit/ui.wit">ui.wit</a>
+        <a href="/healthz">healthz</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

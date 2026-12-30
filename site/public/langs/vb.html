@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Visual Basic (`solid build --vb`) · Solid</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Solid Runtime">
+  <meta property="og:title" content="Visual Basic (`solid build --vb`) · Solid">
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <link rel="alternate" type="text/markdown" href="/langs/vb.md?raw=1">
+  <link rel="stylesheet" href="/styles.css?v=20261224c">
+  <link rel="stylesheet" href="/reader.css?v=20261224d">
+  <script defer src="/lang-runner.js"></script>
+</head>
+<body class="reader">
+  <a class="skip" href="#article">Skip to content</a>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
+        <span>Solid</span>
+      </a>
+      <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="raw" href="/langs/vb.md?raw=1" type="text/markdown">
+        <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
+        <span>View </span>Markdown
+      </a>
+    </div>
+    <div class="progress" aria-hidden="true"></div>
+  </header>
+  <main>
+    <div class="mast">
+      <div class="measure">
+        <div class="identity">
+          <strong>SOL-VB</strong>
+          <span class="status">Embedded Pure Rust · Zero LLVM</span>
+          <span class="category">.NET SDK · *.vbproj</span>
+        </div>
+        <h1>Visual Basic (<code>solid build --vb</code>)</h1>
+        <div class="seal" aria-hidden="true">
+          <svg viewBox="0 0 260 260" fill="none">
+            <circle cx="130" cy="130" r="118" stroke="#2997ff" stroke-opacity=".24" stroke-dasharray="2 7"/>
+            <circle cx="130" cy="130" r="92" stroke="#64d2ff" stroke-opacity=".35"/>
+            <polygon points="130,38 208,83 208,177 130,222 52,177 52,83" stroke="#2997ff" stroke-width="1.6" stroke-opacity=".65" fill="rgba(0,113,227,0.10)"/>
+            <polygon points="130,68 182,98 182,162 130,192 78,162 78,98" stroke="#64d2ff" stroke-width="1.4" stroke-opacity=".8" fill="rgba(41,151,255,0.16)"/>
+            <circle cx="130" cy="130" r="14" fill="#64d2ff" fill-opacity=".85"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+    <div class="measure layout">
+      <aside>
+        <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#packaging-standard-vbproj">Packaging Standard (*.vbproj)</a><a href="#type-mapping">Type Mapping</a><a href="#cli-usage">CLI Usage</a><a href="#runnable-examples">Runnable Examples</a><a href="#differences-from-official-visual-basic-vbc-net-clr">Differences from Official Visual Basic (vbc + .NET CLR)</a></nav></details>
+        <div class="aside-links"><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
+      </aside>
+      <article id="article">
+        <dl class="metadata"><dt>CLI Flag</dt><dd><code>--vb</code> (alias <code>--visual-basic</code>)</dd><dt>Packaging Standard</dt><dd>Modern SDK-style <code>*.vbproj</code> (<code>&lt;AssemblyName&gt;</code>, <code>&lt;RootNamespace&gt;</code>, <code>&lt;ProjectReference&gt;</code>, implicit <code>**/*.vb</code> glob)</dd><dt>Solid Manifest Integration</dt><dd>Sibling <code>solid.toml</code> in project root</dd><dt>Compiler Backend</dt><dd>Pure-Rust Solid frontend -&gt; Canonical <code>IrProgram</code> -&gt; Compact WASI P2 (Zero .NET CLR)</dd><dt>Browser Wasm Compiler</dt><dd><code>/compilers/solid-vb.wasm</code> (lazy-loaded on demand)</dd></dl>
+<h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
+<p>Solid&#x27;s <code>--vb</code> frontend compiles Visual Basic <code>.NET</code> (<code>Module</code>, <code>Class</code>, <code>Sub</code>, <code>Function</code>, <code>Dim ... As ...</code>, <code>If ... Then ... End If</code>, <code>For ... Next</code>, <code>While ... End While</code>, <code>Console.WriteLine</code>) directly into Solid&#x27;s canonical IR and WASI Preview 2 component binary.</p>
+<h2 id="packaging-standard-vbproj">Packaging Standard (<code>*.vbproj</code>)<a class="anchor" href="#packaging-standard-vbproj" aria-label="Link to Packaging Standard (`*.vbproj`)">#</a></h2>
+<div class="listing"><div class="tools"><span>xml</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>&lt;Project Sdk=&quot;Microsoft.NET.Sdk&quot;&gt;
+  &lt;PropertyGroup&gt;
+    &lt;OutputType&gt;Exe&lt;/OutputType&gt;
+    &lt;TargetFramework&gt;net9.0&lt;/TargetFramework&gt;
+    &lt;AssemblyName&gt;payroll-calc&lt;/AssemblyName&gt;
+  &lt;/PropertyGroup&gt;
+&lt;/Project&gt;</code></pre></div>
+<h2 id="type-mapping">Type Mapping<a class="anchor" href="#type-mapping" aria-label="Link to Type Mapping">#</a></h2>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Visual Basic Type</th><th>Solid Canonical IR (<code>IrType</code>)</th><th>Wasm Representation</th></tr></thead><tbody><tr><td><code>Double</code>, <code>Single</code>, <code>Decimal</code></td><td><code>IrType::Number</code></td><td><code>f64</code></td></tr><tr><td><code>Long</code></td><td><code>IrType::BigInt</code></td><td><code>i64</code></td></tr><tr><td><code>Integer</code>, <code>Short</code>, <code>Byte</code></td><td><code>IrType::Int32</code></td><td><code>i32</code></td></tr><tr><td><code>Boolean</code></td><td><code>IrType::Boolean</code></td><td><code>i32</code></td></tr><tr><td><code>String</code></td><td><code>IrType::String</code></td><td>UTF-8 heap ptr (<code>i32</code>)</td></tr><tr><td><code>Class</code> / <code>Structure</code></td><td><code>IrType::Class</code></td><td>Deterministic struct + methods</td></tr></tbody></table></div>
+<h2 id="cli-usage">CLI Usage<a class="anchor" href="#cli-usage" aria-label="Link to CLI Usage">#</a></h2>
+<div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>solid build --vb . -o payroll-calc.solid
+solid run --vb .</code></pre></div>
+<h2 id="runnable-examples">Runnable Examples<a class="anchor" href="#runnable-examples" aria-label="Link to Runnable Examples">#</a></h2>
+<div class="runnable-card" data-lang="vb"><div class="tools"><span>Program.vb · <strong>vb</strong></span><div class="tools-actions"><button type="button" class="btn-run-wasm">Run in Browser (Wasm)</button><button type="button" class="btn-run-sandbox">Run in Metered Sandbox</button><button type="button" class="btn-reset">Reset</button><button type="button" class="btn-copy">Copy</button></div></div><textarea class="runnable-editor" spellcheck="false" aria-label="Editable vb example">Module Program
+    Function ComputeBonus(salary As Double, rate As Double) As Double
+        Return salary * rate
+    End Function
+
+    Sub Main()
+        Dim baseSalary As Double = 85000.0
+        Dim bonus As Double = ComputeBonus(baseSalary, 0.12)
+        Dim total As Double = baseSalary + bonus
+        Console.WriteLine(&quot;Base Salary: &quot; &amp; baseSalary)
+        Console.WriteLine(&quot;Bonus (12%): &quot; &amp; bonus)
+        Console.WriteLine(&quot;Total Comp: &quot; &amp; total)
+    End Sub
+End Module</textarea><div class="runnable-output" hidden><div class="runnable-meta"></div><pre class="runnable-console"></pre></div></div>
+<h2 id="differences-from-official-visual-basic-vbc-net-clr">Differences from Official Visual Basic (<code>vbc</code> + .NET CLR)<a class="anchor" href="#differences-from-official-visual-basic-vbc-net-clr" aria-label="Link to Differences from Official Visual Basic (`vbc` + .NET CLR)">#</a></h2>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Aspect</th><th>Official <code>vbc</code> + .NET CLR</th><th>Solid <code>--vb</code></th></tr></thead><tbody><tr><td><code>Option Strict</code></td><td>Optional (allows late-bound <code>Object</code>)</td><td>Always strictly typed (no late binding)</td></tr><tr><td>Runtime</td><td>.NET CLR runtime required</td><td>Compact standalone WASI P2 <code>.solid</code> binary</td></tr><tr><td>Case sensitivity</td><td>Case-insensitive identifiers/keywords</td><td>Case-insensitive keywords &amp; structured syntax</td></tr><tr><td>COM / Windows Forms</td><td>Windows-only</td><td>Portable across Linux, macOS, Windows, and Web via <code>solid:ui</code></td></tr></tbody></table></div>
+      </article>
+    </div>
+  </main>
+  <footer class="measure">
+    <a href="/langs/">Solid Language Compilers (11 Languages)</a>
+    <a href="/#playground">Live Metered Sandbox</a>
+    <a href="#top">Back to top ↑</a>
+  </footer>
+</body>
+</html>

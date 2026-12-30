@@ -1,0 +1,88 @@
+package solid:absinthe@0.1.0;
+
+/// Portable, locally executed image generation interface for **Absinthe** —
+/// fruity-flavoured open-weight Rectified-Flow Latent DiT models running
+/// natively (`solid-absinthe` DLL + `solid:gpu/compute`) or in browsers (`Wasm` + WebGPU).
+interface generation {
+    /// Four canonical Absinthe flavour tiers (analogous to Pinot's 4 bottles).
+    enum flavour {
+        /// 150M (~85 MB Q4) — ultra-fast icons, sprites, live browser canvas.
+        yuzu,
+        /// 500M (~280 MB Q4) — UI assets, illustrations, Grexie Pages copilot.
+        peach,
+        /// 1.5B (~850 MB Q4) — everyday creative generation & prompt adherence.
+        plum,
+        /// 4B (~2.5 GB Q4) — flagship photorealism & studio lighting on native GPU.
+        blackberry,
+    }
+
+    /// Optional stylistic specialization suffix (`-photo`, `-vector`, `-pixel`).
+    enum specialty {
+        photo,
+        vector,
+        pixel,
+    }
+
+    /// Weight quantization format stored inside `ABSN01` infusion bottles.
+    enum quantization {
+        q4,
+        float16,
+        float32,
+    }
+
+    /// Metadata for an Absinthe infusion bottle in The Distillery.
+    record infusion-info {
+        id: string,
+        flavour: flavour,
+        vintage: string,
+        specialty: option<specialty>,
+        params-millions: u32,
+        approx-q4-mb: u32,
+        quantization: quantization,
+        default-width: u32,
+        default-height: u32,
+        default-steps: u32,
+        sha256: string,
+    }
+
+    /// Rectified-Flow ODE sampling configuration.
+    record generation-config {
+        width: u32,
+        height: u32,
+        steps: u32,
+        guidance-scale: f32,
+        seed: option<u64>,
+        negative-prompt: option<string>,
+        transparent: bool,
+    }
+
+    /// Generated image encoded as lossless PNG bytes (zero Python / external decoders).
+    record generated-image {
+        width: u32,
+        height: u32,
+        png-bytes: list<u8>,
+        steps-run: u32,
+        seed-used: u64,
+        elapsed-ms: u64,
+    }
+
+    /// Lists the 4 canonical fruity Absinthe flavours in The Distillery.
+    list-distillery: func() -> list<infusion-info>;
+
+    /// Loads and SHA-256-verifies an `.absinthe` (`ABSN01`) bottle from The Distillery or path.
+    load-infusion: func(id-or-path: string) -> result<u32, string>;
+
+    /// Releases a loaded Absinthe infusion handle.
+    unload-infusion: func(handle: u32) -> result<_, string>;
+
+    /// Generates an image from a natural-language prompt via single-pass text conditioning
+    /// + Rectified-Flow DiT ODE sampling + Latent VAE decoding (charges Solid host fuel).
+    generate: func(handle: u32, prompt: string, config: generation-config) -> result<generated-image, string>;
+
+    /// Quantizes an F32 `.absinthe` bottle into a compact 4-bit `Q4_0` DiT bottle (keeping VAE F32).
+    quantize-infusion: func(input-path: string, output-path: string) -> result<string, string>;
+}
+
+world absinthe-host {
+    import generation;
+}

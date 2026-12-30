@@ -1,0 +1,74 @@
+package solid:ui@0.1.0;
+
+interface widgets {
+    enum target-platform {
+        cli,
+        desktop,
+        mobile,
+        dom,
+    }
+
+    enum widget-kind {
+        vstack,
+        hstack,
+        label,
+        button,
+        text-input,
+        list-view,
+        image,
+        progress,
+    }
+
+    record prop {
+        key: string,
+        value: string,
+    }
+
+    record widget-node {
+        id: string,
+        kind: widget-kind,
+        props: list<prop>,
+        children: list<string>,
+    }
+
+    enum event-kind {
+        click,
+        change,
+        close,
+    }
+
+    record ui-event {
+        window-id: u64,
+        widget-id: string,
+        kind: event-kind,
+        value: option<string>,
+    }
+
+    /// Returns true if a UI backend is active (false in CLI / headless mode).
+    is-available: func() -> bool;
+
+    /// Returns the active UI target platform (cli, desktop, mobile, or dom).
+    platform: func() -> target-platform;
+
+    /// Create a window / surface and return its handle.
+    create-window: func(title: string, width: u32, height: u32) -> result<u64, string>;
+
+    /// Close an open window / surface.
+    close-window: func(window-id: u64) -> result<_, string>;
+
+    /// Set or replace the declarative widget tree for a window (flat node list + root id).
+    set-tree: func(window-id: u64, root-id: string, nodes: list<widget-node>) -> result<_, string>;
+
+    /// Update properties on an existing widget node.
+    update-props: func(window-id: u64, widget-id: string, props: list<prop>) -> result<_, string>;
+
+    /// Poll the next typed UI event without blocking (returns none if queue is empty).
+    poll-event: func(window-id: u64) -> result<option<ui-event>, string>;
+
+    /// Render the current window tree as portable HTML/DOM markup (supported by DOM and hybrid backends).
+    render-dom: func(window-id: u64) -> result<string, string>;
+}
+
+world ui-host {
+    import widgets;
+}

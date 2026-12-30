@@ -1,0 +1,96 @@
+package solid:pinot@0.1.0;
+
+interface inference {
+    /// The four canonical Pinot model weight tiers.
+    enum bottle-size {
+        moscato,
+        riesling,
+        merlot,
+        malbec,
+    }
+
+    /// Weight quantization format inside a Pinot bottle.
+    enum quantization {
+        q4,
+        float16,
+        float32,
+    }
+
+    /// Metadata describing a Pinot bottle in The Cellar.
+    record bottle-info {
+        id: string,
+        size: bottle-size,
+        vintage: string,
+        specialty: option<string>,
+        params-millions: u32,
+        approx-q4-mb: u32,
+        quantization: quantization,
+        vocab-size: u32,
+        context-length: u32,
+        sha256: string,
+    }
+
+    /// Capability-controlled tool declaration permitted for a Pinot session.
+    record tool-spec {
+        name: string,
+        description: string,
+        parameters-schema-json: string,
+    }
+
+    /// Autoregressive decoding and sampling parameters.
+    record generation-config {
+        max-tokens: u32,
+        temperature: f32,
+        top-p: f32,
+        top-k: u32,
+        seed: option<u64>,
+        stop-sequences: list<string>,
+    }
+
+    /// Structured tool invocation parsed and validated against the session's tool allow-list.
+    record tool-call {
+        id: string,
+        name: string,
+        arguments-json: string,
+    }
+
+    /// Result returned by a generation turn.
+    record generation-output {
+        text: string,
+        tokens-generated: u32,
+        prompt-tokens: u32,
+        finish-reason: string,
+        tool-calls: list<tool-call>,
+    }
+
+    /// List the 4 canonical Pinot bottles in The Cellar catalog and any locally cached bottles.
+    list-cellar: func() -> list<bottle-info>;
+
+    /// Load a SHA-256-verified Pinot bottle by ID (from host NativeAssetRegistry or local Cellar).
+    load-bottle: func(bottle-id: string) -> result<u64, string>;
+
+    /// Release a loaded bottle handle.
+    unload-bottle: func(model-id: u64) -> result<_, string>;
+
+    /// Tokenize UTF-8 text with the loaded bottle's BPE tokenizer.
+    tokenize: func(model-id: u64, text: string) -> result<list<u32>, string>;
+
+    /// Decode Pinot token IDs back into UTF-8 text.
+    detokenize: func(model-id: u64, tokens: list<u32>) -> result<string, string>;
+
+    /// Create an isolated stateful inference session with its own KV cache and tool allow-list.
+    create-session: func(model-id: u64, system-prompt: option<string>, tools: list<tool-spec>) -> result<u64, string>;
+
+    /// Generate a completion turn (fuel-metered per prompt and generated token).
+    generate: func(session-id: u64, prompt: string, config: generation-config) -> result<generation-output, string>;
+
+    /// Append a tool execution result into the session context for multi-turn tool calling.
+    append-tool-result: func(session-id: u64, call-id: string, result-json: string) -> result<_, string>;
+
+    /// Close a session and reclaim its KV cache immediately.
+    close-session: func(session-id: u64) -> result<_, string>;
+}
+
+world pinot-host {
+    import inference;
+}

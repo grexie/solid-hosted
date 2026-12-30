@@ -1,0 +1,34 @@
+package solid:ml@0.1.0;
+
+interface inference {
+    enum tensor-dtype {
+        float32,
+        int64,
+        uint8,
+    }
+
+    record tensor {
+        shape: list<u32>,
+        dtype: tensor-dtype,
+        data: list<u8>,
+    }
+
+    /// Load a supervisor-registered, SHA-256-verified model by ID and return an execution context handle.
+    load-model: func(model-id: string) -> result<u64, string>;
+
+    /// Bind a named or positional input tensor on the execution context.
+    set-input: func(ctx-id: u64, name: string, input: tensor) -> result<_, string>;
+
+    /// Run inference on the bound inputs (metered and bounded by timeout/thread pool).
+    compute: func(ctx-id: u64) -> result<_, string>;
+
+    /// Read a named output tensor produced by compute().
+    get-output: func(ctx-id: u64, name: string) -> result<tensor, string>;
+
+    /// Release an execution context handle.
+    unload-model: func(ctx-id: u64) -> result<_, string>;
+}
+
+world ml-host {
+    import inference;
+}

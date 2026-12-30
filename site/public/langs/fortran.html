@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fortran (`solid build --fortran`) · Solid</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Solid Runtime">
+  <meta property="og:title" content="Fortran (`solid build --fortran`) · Solid">
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <link rel="alternate" type="text/markdown" href="/langs/fortran.md?raw=1">
+  <link rel="stylesheet" href="/styles.css?v=20261224c">
+  <link rel="stylesheet" href="/reader.css?v=20261224d">
+  <script defer src="/lang-runner.js"></script>
+</head>
+<body class="reader">
+  <a class="skip" href="#article">Skip to content</a>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
+        <span>Solid</span>
+      </a>
+      <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="raw" href="/langs/fortran.md?raw=1" type="text/markdown">
+        <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
+        <span>View </span>Markdown
+      </a>
+    </div>
+    <div class="progress" aria-hidden="true"></div>
+  </header>
+  <main>
+    <div class="mast">
+      <div class="measure">
+        <div class="identity">
+          <strong>SOL-F90</strong>
+          <span class="status">Embedded Pure Rust · Zero LLVM</span>
+          <span class="category">fpm · fpm.toml</span>
+        </div>
+        <h1>Fortran (<code>solid build --fortran</code>)</h1>
+        <div class="seal" aria-hidden="true">
+          <svg viewBox="0 0 260 260" fill="none">
+            <circle cx="130" cy="130" r="118" stroke="#2997ff" stroke-opacity=".24" stroke-dasharray="2 7"/>
+            <circle cx="130" cy="130" r="92" stroke="#64d2ff" stroke-opacity=".35"/>
+            <polygon points="130,38 208,83 208,177 130,222 52,177 52,83" stroke="#2997ff" stroke-width="1.6" stroke-opacity=".65" fill="rgba(0,113,227,0.10)"/>
+            <polygon points="130,68 182,98 182,162 130,192 78,162 78,98" stroke="#64d2ff" stroke-width="1.4" stroke-opacity=".8" fill="rgba(41,151,255,0.16)"/>
+            <circle cx="130" cy="130" r="14" fill="#64d2ff" fill-opacity=".85"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+    <div class="measure layout">
+      <aside>
+        <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#packaging-standard-fpm-toml">Packaging Standard (fpm.toml)</a><a href="#type-mapping">Type Mapping</a><a href="#cli-usage">CLI Usage</a><a href="#runnable-examples">Runnable Examples</a></nav></details>
+        <div class="aside-links"><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
+      </aside>
+      <article id="article">
+        <dl class="metadata"><dt>CLI Flag</dt><dd><code>--fortran</code> (alias <code>--f90</code>)</dd><dt>Packaging Standard</dt><dd>Fortran Package Manager (<code>fpm.toml</code>, recursive <code>**/*.f90</code>, <code>*.f95</code>, <code>*.f03</code>, <code>*.f08</code>, <code>*.f</code>, <code>*.for</code>)</dd><dt>Solid Manifest Integration</dt><dd>Sibling <code>solid.toml</code> in project root</dd><dt>Compiler Backend</dt><dd>Pure-Rust Solid frontend -&gt; Canonical <code>IrProgram</code> -&gt; Compact WASI P2 (Zero gfortran / LLVM)</dd><dt>Browser Wasm Compiler</dt><dd><code>/compilers/solid-fortran.wasm</code> (lazy-loaded on demand)</dd></dl>
+<h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
+<p>Solid&#x27;s <code>--fortran</code> compiler brings modern free-form Fortran 90/95/2003/2008 (<code>program</code>, <code>module</code>, <code>contains</code>, <code>function</code> / <code>result(...)</code>, <code>subroutine</code>, <code>type :: ...</code>, <code>do</code> loops, <code>select case</code>, 1-based arrays, math intrinsics, and <code>print *</code>) directly to Solid&#x27;s canonical IR and compact WASI Preview 2 component pipeline.</p>
+<h2 id="packaging-standard-fpm-toml">Packaging Standard (<code>fpm.toml</code>)<a class="anchor" href="#packaging-standard-fpm-toml" aria-label="Link to Packaging Standard (`fpm.toml`)">#</a></h2>
+<div class="listing"><div class="tools"><span>toml</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>name = &quot;solid-numerics&quot;
+version = &quot;0.1.0&quot;</code></pre></div>
+<p>Solid reads <code>name</code> from <code>fpm.toml</code> (plus optional sibling <code>solid.toml</code>) and compiles all Fortran source files in the project directory.</p>
+<h2 id="type-mapping">Type Mapping<a class="anchor" href="#type-mapping" aria-label="Link to Type Mapping">#</a></h2>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Fortran Type</th><th>Solid Canonical IR (<code>IrType</code>)</th><th>Wasm Representation</th></tr></thead><tbody><tr><td><code>integer</code>, <code>integer(4)</code>, <code>integer(8)</code></td><td><code>IrType::BigInt</code></td><td><code>i64</code></td></tr><tr><td><code>real</code>, <code>real(8)</code>, <code>double precision</code></td><td><code>IrType::Number</code></td><td><code>f64</code></td></tr><tr><td><code>logical</code> (<code>.true.</code>, <code>.false.</code>)</td><td><code>IrType::Boolean</code></td><td><code>i32</code></td></tr><tr><td><code>character(len=*)</code></td><td><code>IrType::String</code></td><td>UTF-8 heap ptr (<code>i32</code>)</td></tr><tr><td><code>dimension(N)</code> / <code>[a, b, c]</code></td><td><code>IrType::Array(T)</code></td><td>Contiguous typed array (<code>i32</code>, 1-based indexing)</td></tr><tr><td><code>type :: Name ... end type</code></td><td><code>IrType::Class</code></td><td>Deterministic struct with <code>%</code> field access</td></tr></tbody></table></div>
+<h2 id="cli-usage">CLI Usage<a class="anchor" href="#cli-usage" aria-label="Link to CLI Usage">#</a></h2>
+<div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>solid build --fortran . -o numerics.solid
+solid run --fortran .</code></pre></div>
+<h2 id="runnable-examples">Runnable Examples<a class="anchor" href="#runnable-examples" aria-label="Link to Runnable Examples">#</a></h2>
+<div class="runnable-card" data-lang="fortran"><div class="tools"><span>app/main.f90 · <strong>fortran</strong></span><div class="tools-actions"><button type="button" class="btn-run-wasm">Run in Browser (Wasm)</button><button type="button" class="btn-run-sandbox">Run in Metered Sandbox</button><button type="button" class="btn-reset">Reset</button><button type="button" class="btn-copy">Copy</button></div></div><textarea class="runnable-editor" spellcheck="false" aria-label="Editable fortran example">module geom
+  implicit none
+  type :: Point
+    real(8) :: x
+    real(8) :: y
+  end type Point
+contains
+  real(8) function norm(p) result(r)
+    type(Point), intent(in) :: p
+    r = sqrt(p%x ** 2 + p%y ** 2)
+  end function norm
+end module geom
+
+program demo
+  use geom
+  implicit none
+  integer :: i, total = 0
+  type(Point) :: pt
+
+  do i = 1, 10
+    total = total + i
+  end do
+
+  pt = Point(3.0d0, 4.0d0)
+  print *, &quot;sum(1..10) =&quot;, total
+  print *, &quot;norm(3,4)  =&quot;, norm(pt)
+  print *, &quot;fib(10)    =&quot;, fib(10)
+contains
+  recursive integer function fib(n) result(res)
+    integer, intent(in) :: n
+    if (n &lt;= 1) then
+      res = n
+    else
+      res = fib(n - 1) + fib(n - 2)
+    end if
+  end function fib
+end program demo</textarea><div class="runnable-output" hidden><div class="runnable-meta"></div><pre class="runnable-console"></pre></div></div>
+      </article>
+    </div>
+  </main>
+  <footer class="measure">
+    <a href="/langs/">Solid Language Compilers (11 Languages)</a>
+    <a href="/#playground">Live Metered Sandbox</a>
+    <a href="#top">Back to top ↑</a>
+  </footer>
+</body>
+</html>

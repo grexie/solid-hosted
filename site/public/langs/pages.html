@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Grexie Pages (`solid build --pages`) · Solid</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Solid Runtime">
+  <meta property="og:title" content="Grexie Pages (`solid build --pages`) · Solid">
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <link rel="alternate" type="text/markdown" href="/langs/pages.md?raw=1">
+  <link rel="stylesheet" href="/styles.css?v=20261224c">
+  <link rel="stylesheet" href="/reader.css?v=20261224d">
+  <script defer src="/lang-runner.js"></script>
+</head>
+<body class="reader">
+  <a class="skip" href="#article">Skip to content</a>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
+        <span>Solid</span>
+      </a>
+      <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="raw" href="/langs/pages.md?raw=1" type="text/markdown">
+        <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
+        <span>View </span>Markdown
+      </a>
+    </div>
+    <div class="progress" aria-hidden="true"></div>
+  </header>
+  <main>
+    <div class="mast">
+      <div class="measure">
+        <div class="identity">
+          <strong>SOL-PG</strong>
+          <span class="status">Embedded Pure Rust · Zero LLVM</span>
+          <span class="category">Grexie Pages · pages.grexie.com</span>
+        </div>
+        <h1>Grexie Pages (<code>solid build --pages</code>)</h1>
+        <div class="seal" aria-hidden="true">
+          <svg viewBox="0 0 260 260" fill="none">
+            <circle cx="130" cy="130" r="118" stroke="#2997ff" stroke-opacity=".24" stroke-dasharray="2 7"/>
+            <circle cx="130" cy="130" r="92" stroke="#64d2ff" stroke-opacity=".35"/>
+            <polygon points="130,38 208,83 208,177 130,222 52,177 52,83" stroke="#2997ff" stroke-width="1.6" stroke-opacity=".65" fill="rgba(0,113,227,0.10)"/>
+            <polygon points="130,68 182,98 182,162 130,192 78,162 78,98" stroke="#64d2ff" stroke-width="1.4" stroke-opacity=".8" fill="rgba(41,151,255,0.16)"/>
+            <circle cx="130" cy="130" r="14" fill="#64d2ff" fill-opacity=".85"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+    <div class="measure layout">
+      <aside>
+        <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#directory-structure-routing">Directory Structure &amp; Routing</a><a href="#layout-fragments-header-md-sidebar-md-footer-md">Layout Fragments (header.md, sidebar.md, footer.md)</a><a href="#special-markdown-expansions">Special Markdown Expansions</a><a href="#frontmatter-metadata-access-control-taxonomy">Frontmatter: Metadata, Access Control &amp; Taxonomy</a><a href="#categories-tags-authors-categories-yml-tags-yml-authors-yml">Categories, Tags &amp; Authors (/.categories.yml, /.tags.yml, /.authors.yml)</a><a href="#logged-in-admin-bar-live-editor">Logged-In Admin Bar &amp; Live Editor</a><a href="#cli-usage">CLI Usage</a></nav></details>
+        <div class="aside-links"><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
+      </aside>
+      <article id="article">
+        <dl class="metadata"><dt>Official Site</dt><dd><a href="https://pages.grexie.com">https://pages.grexie.com</a></dd><dt>CLI Flag</dt><dd><code>--pages</code></dd><dt>Plugin Host</dt><dd><code>pages.solid-plugin</code> (portable WASI Preview 2 plugin discovered via header-only enumeration at startup, cached on demand as <code>.csolid</code> in <code>tmp</code>, executed via Wasmtime)</dd><dt>Source Format</dt><dd>GitHub Flavored Markdown (<code>*.md</code>), cascading stylesheets (<code>index.css</code>, <code>header.css</code>, <code>sidebar.css</code>, <code>footer.css</code>), layout fragments (<code>header.md</code>, <code>sidebar.md</code>, <code>footer.md</code>), taxonomy/author YAML (<code>/.categories.yml</code>, <code>/.tags.yml</code>, <code>/.authors.yml</code>), and supporting static files</dd><dt>Runtime Output</dt><dd>Portable <code>.solid</code> HTTP server bundle (<code>wasi:http/incoming-handler</code> + embedded read-only <code>/public</code> VFS + optional writable/S3 <code>/content</code> &amp; <code>/s3</code> overlay streaming arbitrary assets while blocking dotfiles)</dd><dt>Live Reload &amp; Editing</dt><dd><code>solid run --pages .</code> watches all files, hot-reloads incrementally, and mounts your local directory read-write at <code>/content</code> for live WordPress-style admin bar edits</dd></dl>
+<h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
+<p><strong>Grexie Pages</strong> (<a href="https://pages.grexie.com">pages.grexie.com</a>) turns any directory of GitHub Flavored Markdown files, cascading CSS stylesheets, taxonomy trees, author profiles, and static assets into a single portable, zero-extraction <code>.solid</code> web application.</p>
+<p>The resulting <code>.solid</code> bundle contains a compact WASI Preview 2 HTTP runtime (<code>wasi:http/incoming-handler</code>) alongside an embedded read-only VFS (<code>/public</code>) holding all rendered pages, raw Markdown (<code>?raw=1</code>), stylesheets, and supporting assets. You can serve it locally with <code>solid run site.solid</code>, develop with hot reload using <code>solid run --pages .</code>, or deploy it straight to <strong>Solid Hosted</strong> (optionally mounting a writable S3 bucket via <code>solid-storage</code> at <code>/content</code> for live in-browser editing).</p>
+<h2 id="directory-structure-routing">Directory Structure &amp; Routing<a class="anchor" href="#directory-structure-routing" aria-label="Link to Directory Structure &amp; Routing">#</a></h2>
+<div class="listing"><div class="tools"><span>text</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>my-site/
+├── .categories.yml           → hierarchical category tree
+├── .tags.yml                 → displayed tags list
+├── .authors.yml              → authors (display name, avatar, bio, social profiles)
+├── index.md                  → /
+├── index.css                 → site CSS (styles / and all pages below)
+├── header.md                 → site-wide &lt;header&gt;
+├── header.css                → scoped CSS for &lt;header&gt;
+├── sidebar.md                → site-wide &lt;aside&gt; sidebar
+├── sidebar.css               → scoped CSS for &lt;aside&gt; sidebar
+├── footer.md                 → site-wide &lt;footer&gt;
+├── footer.css                → scoped CSS for &lt;footer&gt;
+├── folder.md                 → /folder/
+├── folder2/
+│   ├── index.md              → /folder2/
+│   ├── index.css             → appended after /index.css for /folder2/ and below
+│   └── guide.md              → /folder2/guide/
+├── mypage/
+│   ├── index.md              → /mypage/
+│   ├── footer.md             → replaces /footer.md for /mypage/ and below
+│   └── sub.md                → /mypage/sub/ (inherits /mypage/footer.md)
+├── engineering/
+│   └── wasm.md               → custom header for /engineering/wasm/ category page
+├── tags/
+│   └── solid.md              → custom header for /tags/solid tag page
+└── partials/
+    └── disclaimer.md         → included via [import ../../partials/disclaimer.md]</code></pre></div>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Source File</th><th>Rendered Route / Behavior</th></tr></thead><tbody><tr><td><code>/index.md</code></td><td>Home page served at <code>/</code></td></tr><tr><td><code>/index.css</code></td><td>Site-wide CSS styling <code>/</code> and all descendant pages</td></tr><tr><td><code>/folder.md</code></td><td>Rendered as <code>/folder/</code> (<code>/folder</code> redirects <code>308</code> to <code>/folder/</code>)</td></tr><tr><td><code>/folder2/index.md</code></td><td>Rendered as <code>/folder2/</code> (<code>/folder2</code> redirects <code>308</code> to <code>/folder2/</code>)</td></tr><tr><td><code>/folder2/index.css</code></td><td>Dynamically appended after <code>/index.css</code> and linked on <code>/folder2/</code> and all pages below</td></tr><tr><td><code>/?raw=1</code>, <code>/folder/?raw=1</code></td><td>Serves original raw Markdown as <code>text/markdown; charset=utf-8</code> (with <code>draft</code>/<code>groups</code> enforced)</td></tr><tr><td>Any other asset (<code>logo.png</code>, <code>app.js</code>, etc.)</td><td>Packaged in the <code>/public</code> VFS and served at its relative path</td></tr></tbody></table></div>
+<h2 id="layout-fragments-header-md-sidebar-md-footer-md">Layout Fragments (<code>header.md</code>, <code>sidebar.md</code>, <code>footer.md</code>)<a class="anchor" href="#layout-fragments-header-md-sidebar-md-footer-md" aria-label="Link to Layout Fragments (`header.md`, `sidebar.md`, `footer.md`)">#</a></h2>
+<p>Special layout files customize the site chrome without creating standalone pages:</p>
+<ul><li><code>/header.md</code> renders as <code>&lt;header class=&quot;pages-header&quot;&gt;</code> on <code>/</code> and all pages below.</li><li><code>/sidebar.md</code> renders as <code>&lt;aside class=&quot;pages-sidebar&quot;&gt;</code> alongside <code>&lt;main class=&quot;markdown-body&quot;&gt;</code>.</li><li><code>/footer.md</code> renders as <code>&lt;footer class=&quot;pages-footer&quot;&gt;</code> on <code>/</code> and all pages below.</li><li><strong>Subdirectory replacement:</strong> Placing <code>/mypage/footer.md</code> replaces <code>/footer.md</code> for <code>/mypage/</code> and every page beneath <code>/mypage/</code>. The exact same replacement rule applies to <code>header.md</code> and <code>sidebar.md</code>.</li></ul>
+<h3 id="scoped-chrome-stylesheets">Scoped Chrome Stylesheets<a class="anchor" href="#scoped-chrome-stylesheets" aria-label="Link to Scoped Chrome Stylesheets">#</a></h3>
+<ul><li><code>/header.css</code> applies exclusively to <code>&lt;header class=&quot;pages-header&quot;&gt;</code> (wrapped in <code>@scope (.pages-header)</code> and cascaded down subdirectories).</li><li><code>/sidebar.css</code> applies exclusively to <code>&lt;aside class=&quot;pages-sidebar&quot;&gt;</code> (wrapped in <code>@scope (.pages-sidebar)</code> and cascaded down subdirectories).</li><li><code>/footer.css</code> applies exclusively to <code>&lt;footer class=&quot;pages-footer&quot;&gt;</code> (wrapped in <code>@scope (.pages-footer)</code> and cascaded down subdirectories).</li></ul>
+<h2 id="special-markdown-expansions">Special Markdown Expansions<a class="anchor" href="#special-markdown-expansions" aria-label="Link to Special Markdown Expansions">#</a></h2>
+<p>Grexie Pages supports full <strong>GitHub Flavored Markdown</strong> (tables, task lists, strikethrough, footnotes, auto-anchored headings, and <code>&gt; [!NOTE]</code> / <code>&gt; [!TIP]</code> / <code>&gt; [!IMPORTANT]</code> / <code>&gt; [!WARNING]</code> / <code>&gt; [!CAUTION]</code> alerts) plus three special Grexie Pages expansions:</p>
+<h3 id="social-media-embeds-https">Social Media Embeds (<code>![](https://...)</code>)<a class="anchor" href="#social-media-embeds-https" aria-label="Link to Social Media Embeds (`![](https://...)`)">#</a></h3>
+<p>Markdown image syntax pointing to YouTube, TikTok, or Instagram automatically expands into responsive embeds (with matching CSP headers emitted by the Pages runtime):</p>
+<div class="listing"><div class="tools"><span>markdown</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>&lt;!-- YouTube video or YouTube Shorts --&gt;
+![](https://www.youtube.com/watch?v=dQw4w9WgXcQ)
+![](https://youtu.be/dQw4w9WgXcQ)
+![](https://www.youtube.com/shorts/dQw4w9WgXcQ)
+
+&lt;!-- TikTok video --&gt;
+![](https://www.tiktok.com/@solid/video/7123456789012345678)
+
+&lt;!-- Instagram Story, Reel, or Post --&gt;
+![](https://www.instagram.com/stories/grexie/1234567890123456789/)
+![](https://www.instagram.com/reel/CxExampleCode/)</code></pre></div>
+<h3 id="site-login-button-login">Site Login Button (<code>[login]</code>)<a class="anchor" href="#site-login-button-login" aria-label="Link to Site Login Button (`[login]`)">#</a></h3>
+<p>Write <code>[login]</code> anywhere in Markdown — commonly inside <code>/header.md</code>, <code>/sidebar.md</code>, or a landing page — to expand into a styled site login button (<code>&lt;a class=&quot;pages-login-btn&quot; href=&quot;/login&quot; data-pages-login=&quot;true&quot;&gt;Log in&lt;/a&gt;</code>):</p>
+<div class="listing"><div class="tools"><span>markdown</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>**My Docs** · [Home](/) · [Guide](/folder/) · [login]</code></pre></div>
+<h3 id="relative-content-imports-import-file-md">Relative Content Imports (<code>[import ../../file.md]</code>)<a class="anchor" href="#relative-content-imports-import-file-md" aria-label="Link to Relative Content Imports (`[import ../../file.md]`)">#</a></h3>
+<p>Include any Markdown or text file from the site tree at the current position using <code>[import &lt;relative-or-root-path&gt;]</code>:</p>
+<div class="listing"><div class="tools"><span>markdown</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>## Release Notes
+
+[import ../../partials/disclaimer.md]</code></pre></div>
+<ul><li>Paths resolve relative to the importing Markdown file&#x27;s directory (or from site root when prefixed with <code>/</code>), strictly jailed to the site root.</li><li>YAML frontmatter on imported <code>.md</code> files is automatically stripped so only body content is inserted.</li><li>Recursive imports and cycle detection are built in; fenced code blocks and inline code spans are never expanded.</li></ul>
+<h2 id="frontmatter-metadata-access-control-taxonomy">Frontmatter: Metadata, Access Control &amp; Taxonomy<a class="anchor" href="#frontmatter-metadata-access-control-taxonomy" aria-label="Link to Frontmatter: Metadata, Access Control &amp; Taxonomy">#</a></h2>
+<p>Any <code>.md</code> file may start with YAML frontmatter (<code>---</code> ... <code>---</code>):</p>
+<div class="listing"><div class="tools"><span>markdown</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>---
+title: Introducing Solid WASI
+date: 2026-12-23
+author: tim-grexie
+draft: false
+groups: [engineering, admin]
+categories: [engineering/wasm/solid]
+tags: [solid, rust]
+---
+
+Welcome to the guide.</code></pre></div>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Key</th><th>Behavior</th></tr></thead><tbody><tr><td><code>title:</code></td><td>Sets both <code>&lt;title&gt;</code> and the page&#x27;s leading <code>&lt;h1 class=&quot;pages-title&quot;&gt;</code></td></tr><tr><td><code>date:</code></td><td>Sets the ISO 8601 publication date (<code>&lt;time datetime=&quot;...&quot;&gt;</code>, <code>&lt;meta property=&quot;article:published_time&quot;&gt;</code>, and newest-first sorting on category/tag/author indexes)</td></tr><tr><td><code>author:</code></td><td>Associates the page with an author slug from <code>/.authors.yml</code>, rendering their avatar, display name, social links, and <code>&lt;meta name=&quot;author&quot;&gt;</code></td></tr><tr><td><code>draft: true</code></td><td>Hides the page from public (unauthenticated) view (<code>404 Not Found</code>); visible to logged-in users with a <code>DRAFT</code> pill in the admin bar</td></tr><tr><td><code>groups:</code></td><td>List of allowed groups required to view or edit the page (<code>403 Forbidden</code> if unauthenticated or missing a matching group)</td></tr><tr><td><code>categories:</code></td><td>List of category slugs (matching <code>/.categories.yml</code>)</td></tr><tr><td><code>tags:</code></td><td>List of tag slugs (filtered/labeled by <code>/.tags.yml</code> when present)</td></tr></tbody></table></div>
+<h2 id="categories-tags-authors-categories-yml-tags-yml-authors-yml">Categories, Tags &amp; Authors (<code>/.categories.yml</code>, <code>/.tags.yml</code>, <code>/.authors.yml</code>)<a class="anchor" href="#categories-tags-authors-categories-yml-tags-yml-authors-yml" aria-label="Link to Categories, Tags &amp; Authors (`/.categories.yml`, `/.tags.yml`, `/.authors.yml`)">#</a></h2>
+<h3 id="category-tree-categories-yml">Category Tree (<code>/.categories.yml</code>)<a class="anchor" href="#category-tree-categories-yml" aria-label="Link to Category Tree (`/.categories.yml`)">#</a></h3>
+<p>Define hierarchical categories in <code>/.categories.yml</code>; each node is automatically served as an index page at <code>/&lt;tree/slug/of/category&gt;</code>:</p>
+<div class="listing"><div class="tools"><span>yaml</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>engineering:
+  title: Engineering
+  wasm:
+    title: WebAssembly
+    solid: Solid Runtime</code></pre></div>
+<h3 id="displayed-tags-tags-yml">Displayed Tags (<code>/.tags.yml</code>)<a class="anchor" href="#displayed-tags-tags-yml" aria-label="Link to Displayed Tags (`/.tags.yml`)">#</a></h3>
+<p>Define displayed tags and labels in <code>/.tags.yml</code>; tag index pages are served at <code>/tags/</code> and <code>/tags/&lt;tag/slug&gt;</code>:</p>
+<div class="listing"><div class="tools"><span>yaml</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>solid: Solid
+rust: Rust
+wasip2: WASI Preview 2</code></pre></div>
+<h3 id="authors-authors-yml">Authors (<code>/.authors.yml</code>)<a class="anchor" href="#authors-authors-yml" aria-label="Link to Authors (`/.authors.yml`)">#</a></h3>
+<p>Define authors by slug in <code>/.authors.yml</code>, including display name, avatar, bio, website, and social profiles (served at <code>/authors/</code> and <code>/authors/&lt;author-slug&gt;</code>):</p>
+<div class="listing"><div class="tools"><span>yaml</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>tim-grexie:
+  name: Tim Grexie
+  avatar: /images/tim.png
+  bio: Creator of Solid and Grexie Pages.
+  url: https://grexie.com
+  social:
+    github: https://github.com/grexie
+    x: https://x.com/grexie
+    youtube: https://youtube.com/@grexie</code></pre></div>
+<h3 id="custom-category-tag-author-page-headers">Custom Category, Tag &amp; Author Page Headers<a class="anchor" href="#custom-category-tag-author-page-headers" aria-label="Link to Custom Category, Tag &amp; Author Page Headers">#</a></h3>
+<p>Add a custom Markdown header/intro to any category, tag, or author index page by placing a Markdown file at its route path:</p>
+<ul><li>Category header: <code>/&lt;tree/slug/of/category&gt;.md</code> (e.g. <code>/engineering/wasm.md</code>)</li><li>Tag header: <code>/tags/&lt;tag/slug&gt;.md</code> (e.g. <code>/tags/solid.md</code>)</li><li>Author header: <code>/authors/&lt;author-slug&gt;.md</code> (e.g. <code>/authors/tim-grexie.md</code>)</li></ul>
+<p>The Markdown content is rendered directly above the Subcategories / Pages listing (supporting <code>[import ...]</code>, social embeds, <code>title:</code>, <code>draft:</code>, and <code>groups:</code>), and can be edited live from the logged-in admin bar.</p>
+<h2 id="logged-in-admin-bar-live-editor">Logged-In Admin Bar &amp; Live Editor<a class="anchor" href="#logged-in-admin-bar-live-editor" aria-label="Link to Logged-In Admin Bar &amp; Live Editor">#</a></h2>
+<p>When a user is authenticated (via <code>/login</code> session cookie or <code>x-pages-user</code> / <code>x-pages-groups</code> reverse-proxy headers), the Grexie Pages runtime injects a <strong>WordPress-style top admin bar</strong>:</p>
+<ul><li>Displays current route, <code>DRAFT</code> / <code>Groups:</code> status pills, storage mode (<code>Writable VFS</code> vs <code>Read-Only VFS</code>), and a quick <strong>Edit Page</strong> button.</li><li>The built-in editor provides structured controls for <strong>Title</strong>, <strong>Date (ISO)</strong>, <strong>Author</strong>, <strong>Categories</strong>, <strong>Tags</strong>, <strong>Allowed Groups</strong>, <strong>Draft</strong>, and the raw <strong>Markdown</strong> source.</li><li>Saving (<code>POST /_pages/api/save</code>) writes edits directly to <code>/content</code> whenever a writable filesystem, VFS, or S3 bucket (<code>solid-storage</code>) is mounted — taking effect immediately without rebuilding the <code>.solid</code> bundle.</li></ul>
+<h2 id="cli-usage">CLI Usage<a class="anchor" href="#cli-usage" aria-label="Link to CLI Usage">#</a></h2>
+<div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code># Build a self-contained portable .solid HTTP bundle (runtime + VFS)
+solid build --pages ./my-site -o my-site.solid
+
+# Serve the built .solid bundle directly
+solid run my-site.solid --bind 127.0.0.1:8080
+
+# Live development: watch files, hot-reload, and persist admin edits to local disk
+solid run --pages ./my-site --bind 127.0.0.1:8080
+
+# Inspect the embedded VFS files and runtime inside the bundle
+solid inspect my-site.solid</code></pre></div>
+<p>Learn more at <a href="https://pages.grexie.com">https://pages.grexie.com</a>.</p>
+      </article>
+    </div>
+  </main>
+  <footer class="measure">
+    <a href="/langs/">Solid Language Compilers (11 Languages)</a>
+    <a href="/#playground">Live Metered Sandbox</a>
+    <a href="#top">Back to top ↑</a>
+  </footer>
+</body>
+</html>

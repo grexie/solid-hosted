@@ -1,0 +1,46 @@
+[app]
+name = "solid-website"
+entry = "supervisor.solid"
+mode = "cli"
+http_bind = "0.0.0.0:8080"
+
+[metering]
+fuel_default = 500_000_000
+epoch_interval_ms = 10
+max_memory_bytes = 33_554_432
+
+[embed]
+modules = [
+  "workers/cli.solid",
+  "workers/agent.solid",
+  "workers/client.solid",
+  "workers/server.solid",
+  "workers/proxy.solid",
+  "workers/tunnel.solid",
+  "workers/blockchain.solid",
+  "workers/ml.solid",
+  "workers/ui.solid",
+  "workers/loop.solid",
+]
+mounts = [
+  { source = "public/", target = "/public", readonly = true },
+]
+
+[playground]
+enabled = true
+allowed_modules = [
+  "workers/cli.solid",
+  "workers/agent.solid",
+  "workers/client.solid",
+  "workers/server.solid",
+  "workers/proxy.solid",
+  "workers/tunnel.solid",
+  "workers/blockchain.solid",
+  "workers/ml.solid",
+  "workers/ui.solid",
+  "workers/loop.solid",
+]
+max_fuel = 2_000_000
+max_timeout_ms = 250
+max_memory_bytes = 8_388_608
+max_concurrent = 4

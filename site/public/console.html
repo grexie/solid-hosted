@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Passkey Console — Solid Hosted</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Solid Hosted" />
+  <meta property="og:url" content="https://solid.grexie.com/console/" />
+  <meta property="og:title" content="Passkey Console — Solid Hosted" />
+  <meta property="og:description" content="Passkey-only organisation console for deploying portable .solid apps, managing BYO S3 storage, env secrets, RBAC, MCP tokens, and Stripe billing." />
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
+  <link rel="stylesheet" href="/styles.css?v=20261224" />
+  <link rel="stylesheet" href="/hosted.css?v=20261224" />
+</head>
+<body>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24" />
+        <span>Solid Hosted</span>
+      </a>
+      <nav class="nav-links">
+        <a href="/">Home</a>
+        <a href="/#pricing">Pricing</a>
+        <a href="/skill/hosted/SKILL.md">MCP Skill</a>
+        <a href="/runtime/">Solid Runtime</a>
+        <button id="btn-logout" class="btn btn-ghost btn-sm hidden" type="button">Sign out</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="console-shell">
+    <!-- Unauthenticated Passkey-Only Auth Gate (Zero Email, Zero Password) -->
+    <section id="auth-view">
+      <div style="text-align:center;max-width:680px;margin:0 auto 28px">
+        <div class="pill-eyebrow">WebAuthn Passkeys Only · Zero Email · Zero Password</div>
+        <h1 style="font-size:40px;letter-spacing:-0.035em;margin:14px 0 10px">Solid Hosted Console</h1>
+        <p style="color:var(--ink-secondary);margin:0">
+          Sign in with Touch ID, Face ID, or a hardware security key. Usernames are scoped to your organisation and never need to be globally unique.
+        </p>
+      </div>
+
+      <!-- Pending Passkey App Deletion Notice on Auth Gate -->
+      <div id="delete-auth-banner" class="panel hidden" style="max-width:520px;margin:0 auto 24px;border:1.5px solid #c91d1d">
+        <span class="bento-tag" style="color:#c91d1d">Passkey Approval Required</span>
+        <h2 style="margin-top:6px">Confirm App Deletion</h2>
+        <p style="color:var(--ink-secondary);font-size:14px;margin:0">
+          Sign in with your WebAuthn Passkey below to review and approve this app deletion request.
+        </p>
+      </div>
+
+      <!-- Invite / Reset Link Banner (auto-shown when ?invite=inv_... is present) -->
+      <div id="invite-panel" class="panel hidden" style="max-width:520px;margin:0 auto 28px;border:1.5px solid var(--accent)">
+        <span class="bento-tag">Secure One-Time Passkey Invite</span>
+        <h2 id="invite-title" style="margin-top:6px">Join Organisation</h2>
+        <p id="invite-desc" style="color:var(--ink-secondary);font-size:14px;margin:0 0 18px"></p>
+        <div class="field">
+          <label for="invite-label">Passkey Device Label (optional)</label>
+          <input id="invite-label" type="text" placeholder="e.g. MacBook Touch ID" />
+        </div>
+        <button id="btn-accept-invite" class="btn btn-primary" style="width:100%" type="button">
+          Register Passkey &amp; Activate Account
+        </button>
+      </div>
+
+      <div class="auth-grid" id="standard-auth-grid">
+        <div class="panel">
+          <span class="bento-tag">Existing User</span>
+          <h2>Sign in with Passkey</h2>
+          <p style="color:var(--ink-secondary);font-size:14px;margin:0 0 20px">
+            Discoverable resident key — no username, email, or password required.
+          </p>
+          <button id="btn-passkey-login" class="btn btn-dark" style="width:100%" type="button">
+            Sign in with Passkey
+          </button>
+        </div>
+
+        <div class="panel">
+          <span class="bento-tag">New Organisation</span>
+          <h2>Create Organisation + Passkey</h2>
+          <p style="color:var(--ink-secondary);font-size:14px;margin:0 0 16px">
+            You become the Organisation <strong>Owner</strong> and can invite teammates with their own usernames &amp; Passkeys.
+          </p>
+          <div class="field">
+            <label for="reg-org-name">Organisation Name</label>
+            <input id="reg-org-name" type="text" placeholder="e.g. Grexie Labs" />
+          </div>
+          <div class="field">
+            <label for="reg-username">Your Username (scoped to this org)</label>
+            <input id="reg-username" type="text" placeholder="e.g. tim" />
+          </div>
+          <button id="btn-passkey-register" class="btn btn-primary" style="width:100%" type="button">
+            Create Org &amp; Register Passkey
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Authenticated Organisation Console -->
+    <section id="app-view" class="hidden">
+      <div style="display:flex;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:16px">
+        <div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <h1 id="org-title" style="margin:0;font-size:32px;letter-spacing:-0.03em">Organisation</h1>
+            <span id="user-role-badge" class="badge badge-owner">owner</span>
+          </div>
+          <p id="user-subtitle" style="margin:4px 0 0;color:var(--ink-secondary);font-size:14px"></p>
+        </div>
+        <div style="display:flex;gap:12px;flex-wrap:wrap">
+          <div class="metric-chip" style="padding:12px 16px">
+            <strong id="stat-slots">0 / 0</strong>
+            <span>Paid Base App Slots</span>
+          </div>
+          <div class="metric-chip" style="padding:12px 16px">
+            <strong id="stat-credits">$0.00</strong>
+            <span>Prepaid Credits</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Passkey-Gated App Deletion Confirmation Panel (Dashboard + MCP ?approve_delete=del_...) -->
+      <div id="delete-approval-panel" class="panel hidden" style="margin:20px 0 0;border:1.5px solid #c91d1d">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+          <div>
+            <span class="bento-tag" style="color:#c91d1d">Passkey Confirmation Required</span>
+            <h3 id="delete-approval-title" style="margin:6px 0 6px">Delete App?</h3>
+            <p id="delete-approval-desc" style="color:var(--ink-secondary);font-size:13.5px;margin:0 0 14px"></p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button id="btn-confirm-delete-passkey" class="btn btn-danger btn-sm" type="button">
+              Confirm &amp; Delete with Passkey
+            </button>
+            <button id="btn-cancel-delete-passkey" class="btn btn-ghost btn-sm" type="button">
+              Cancel
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="console-tabs" role="tablist">
+        <button class="tab-btn active" data-tab="apps" type="button">Apps &amp; Deploy</button>
+        <button class="tab-btn" data-tab="storage" type="button">solid-storage (S3/R2)</button>
+        <button class="tab-btn" data-tab="env" type="button">Env Vars &amp; Secrets</button>
+        <button class="tab-btn" data-tab="team" type="button">Team &amp; RBAC</button>
+        <button class="tab-btn" data-tab="mcp" type="button">MCP Server</button>
+        <button class="tab-btn" data-tab="billing" type="button">Stripe Billing</button>
+      </div>
+
+      <!-- TAB: Apps & Deploy -->
+      <div class="tab-pane" id="tab-apps">
+        <div class="auth-grid" style="max-width:none;margin:0 0 22px">
+          <div class="panel">
+            <h3>Provision New App</h3>
+            <p style="font-size:13.5px;color:var(--ink-secondary);margin:0 0 14px">
+              Requires a paid Base App slot or prepaid PAYG balance (zero free tier).
+            </p>
+            <div class="field">
+              <label for="new-app-name">Subdomain Slug (&lt;slug&gt;.grexie.dev · blank for 3-word auto alias)</label>
+              <input id="new-app-name" type="text" placeholder="auto (e.g. fast-wired-panda)" />
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;margin-bottom:14px">
+              <input id="new-app-egress" type="checkbox" /> Enable strictly metered external egress tunnel
+            </label>
+            <button id="btn-create-app" class="btn btn-primary btn-sm" type="button">Create App</button>
+          </div>
+
+          <div class="panel">
+            <h3>Deploy <code>.solid</code> Artifact or Bundle</h3>
+            <p style="font-size:13.5px;color:var(--ink-secondary);margin:0 0 14px">
+              Uploads to S3 and precompiles ARM64 <code>.csolid</code> immediately for sub-ms cold starts.
+            </p>
+            <div class="field">
+              <label for="deploy-app-select">Target App</label>
+              <select id="deploy-app-select"></select>
+            </div>
+            <div class="field">
+              <label for="deploy-file">Select <code>.solid</code> file</label>
+              <input id="deploy-file" type="file" accept=".solid,.wasm" />
+            </div>
+            <button id="btn-deploy-app" class="btn btn-dark btn-sm" type="button">Deploy to ECS Fargate</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>Your Apps</h3>
+          <table class="table-list">
+            <thead>
+              <tr><th>App ID</th><th>Domains</th><th>Release SHA-256</th><th>Storage</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="apps-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- TAB: solid-storage (BYO S3/R2) -->
+      <div class="tab-pane hidden" id="tab-storage">
+        <div class="panel" style="max-width:680px">
+          <span class="bento-tag">solid-storage · Writable VFS</span>
+          <h3>Mount Bring-Your-Own S3 / R2 / MinIO Bucket</h3>
+          <p style="font-size:13.5px;color:var(--ink-secondary);margin:0 0 16px">
+            Mounts directly into your app container's <code>wasip2</code> filesystem. Private VPC &amp; IMDS endpoints are blocked automatically.
+          </p>
+          <div class="field"><label for="s3-app-select">Target App</label><select id="s3-app-select"></select></div>
+          <div class="field"><label for="s3-mount-path">Mount Path</label><input id="s3-mount-path" value="/data" /></div>
+          <div class="field"><label for="s3-bucket">Bucket Name</label><input id="s3-bucket" placeholder="my-app-bucket" /></div>
+          <div class="field"><label for="s3-prefix">Key Prefix (optional)</label><input id="s3-prefix" placeholder="prod/" /></div>
+          <div class="field"><label for="s3-endpoint">Custom Endpoint URL (blank for AWS S3, or Cloudflare R2 / MinIO URL)</label><input id="s3-endpoint" placeholder="https://<account>.r2.cloudflarestorage.com" /></div>
+          <div class="field"><label for="s3-region">Region</label><input id="s3-region" value="auto" /></div>
+          <div class="field"><label for="s3-ak">Access Key ID</label><input id="s3-ak" /></div>
+          <div class="field"><label for="s3-sk">Secret Access Key (write-only)</label><input id="s3-sk" type="password" /></div>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;margin-bottom:14px">
+            <input id="s3-path-style" type="checkbox" /> Force path-style addressing (MinIO / custom S3 gateways)
+          </label>
+          <button id="btn-mount-s3" class="btn btn-primary btn-sm" type="button">Mount Writable VFS</button>
+        </div>
+      </div>
+
+      <!-- TAB: Org & App Env Vars (Public + Write-Only Secrets) -->
+      <div class="tab-pane hidden" id="tab-env">
+        <div class="auth-grid" style="max-width:none;margin:0">
+          <div class="panel">
+            <span class="bento-tag">Inherited By All Org Apps</span>
+            <h3>Organisation Env Vars</h3>
+            <div class="field"><label for="org-env-key">Key</label><input id="org-env-key" placeholder="API_BASE_URL" /></div>
+            <div class="field"><label for="org-env-val">Value</label><input id="org-env-val" placeholder="Value" /></div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;margin-bottom:12px">
+              <input id="org-env-secret" type="checkbox" /> <strong>Secret</strong> (write-only — can never be read again once saved)
+            </label>
+            <button id="btn-set-org-env" class="btn btn-primary btn-sm" type="button">Save Org Env Var</button>
+            <table class="table-list" style="margin-top:16px">
+              <thead><tr><th>Key</th><th>Visibility</th><th>Value</th><th></th></tr></thead>
+              <tbody id="org-env-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="panel">
+            <span class="bento-tag">Overrides Org Env Vars</span>
+            <h3>App Env Vars</h3>
+            <div class="field"><label for="env-app-select">App</label><select id="env-app-select"></select></div>
+            <div class="field"><label for="app-env-key">Key</label><input id="app-env-key" placeholder="STRIPE_KEY" /></div>
+            <div class="field"><label for="app-env-val">Value</label><input id="app-env-val" placeholder="Value" /></div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;margin-bottom:12px">
+              <input id="app-env-secret" type="checkbox" /> <strong>Secret</strong> (write-only — never readable later)
+            </label>
+            <button id="btn-set-app-env" class="btn btn-dark btn-sm" type="button">Save App Env Var</button>
+            <table class="table-list" style="margin-top:16px">
+              <thead><tr><th>Key</th><th>Visibility</th><th>Value</th><th></th></tr></thead>
+              <tbody id="app-env-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB: Multi-User Team & RBAC -->
+      <div class="tab-pane hidden" id="tab-team">
+        <div class="panel" style="margin-bottom:20px">
+          <h3>Invite User with Unique Passkey Link</h3>
+          <p style="font-size:13.5px;color:var(--ink-secondary);margin:0 0 14px">
+            Owners &amp; Managers can invite users by username (scoped to this org) and generate a one-time Passkey signup URL.
+          </p>
+          <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:12px;align-items:end">
+            <div class="field" style="margin:0"><label for="inv-username">Username</label><input id="inv-username" placeholder="alice" /></div>
+            <div class="field" style="margin:0">
+              <label for="inv-role">Access Level</label>
+              <select id="inv-role">
+                <option value="developer">Developer (deploy, app env, storage, domains)</option>
+                <option value="viewer">Viewer (read-only apps &amp; debug)</option>
+                <option value="manager">Manager (org env, invite/reset/disable devs)</option>
+                <option value="owner">Owner (full org &amp; billing control)</option>
+              </select>
+            </div>
+            <button id="btn-invite-user" class="btn btn-primary btn-sm" type="button">Create Invite Link</button>
+          </div>
+          <div id="invite-link-out" class="hidden" style="margin-top:14px">
+            <label style="font-size:12px;font-weight:600;color:var(--ink-secondary)">One-Time Passkey Signup Link (share securely):</label>
+            <pre class="code-box light-code" id="invite-link-text" style="margin-top:6px"></pre>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>Organisation Users</h3>
+          <table class="table-list">
+            <thead><tr><th>Username</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody id="team-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- TAB: Personal Passkey -> MCP Server Connection -->
+      <div class="tab-pane hidden" id="tab-mcp">
+        <div class="panel" style="max-width:760px">
+          <span class="bento-tag">Per-User Passkey MCP Access</span>
+          <h3>Connect Your AI Agent to <code>https://solid.grexie.com/mcp</code></h3>
+          <p style="font-size:14px;color:var(--ink-secondary);margin:0 0 16px">
+            Each user mints their own personal bearer token scoped to their exact <strong>OrgRole</strong>. If an Owner or Manager disables or resets your account, your MCP tokens stop working immediately.
+          </p>
+          <div style="display:flex;gap:10px;margin-bottom:16px">
+            <input id="mcp-token-name" type="text" placeholder="Token name (e.g. Antigravity MacBook)" style="flex:1;padding:10px 13px;border-radius:11px;border:1px solid rgba(0,0,0,0.14)" />
+            <button id="btn-mint-mcp" class="btn btn-primary btn-sm" type="button">Mint MCP Token</button>
+          </div>
+          <div id="mcp-new-token-box" class="hidden" style="margin-bottom:18px">
+            <pre class="code-box" id="mcp-new-token-config"></pre>
+          </div>
+          <table class="table-list">
+            <thead><tr><th>Name</th><th>Scopes</th><th>Action</th></tr></thead>
+            <tbody id="mcp-tokens-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- TAB: Stripe Billing -->
+      <div class="tab-pane hidden" id="tab-billing">
+        <div class="pricing-grid">
+          <article class="price-card featured">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+              <div>
+                <span class="bento-tag">Base Package · Scales With Apps</span>
+                <h3 style="margin:6px 0 0;font-size:24px;letter-spacing:-0.025em">Add Base App Slots</h3>
+              </div>
+              <div class="seg-toggle" role="tablist" aria-label="Billing interval">
+                <button type="button" class="active" data-bill-interval="year">Annual ($10/app)</button>
+                <button type="button" data-bill-interval="month">Monthly ($1/app · 5+ min)</button>
+              </div>
+            </div>
+
+            <div class="price-figure">
+              <span id="bill-base-total">$10</span>
+              <small id="bill-base-unit">/ year · 1 app</small>
+            </div>
+
+            <div class="slider-box">
+              <div class="slider-row">
+                <span>Number of app slots</span>
+                <div class="stepper" aria-label="Number of app slots">
+                  <button type="button" id="bill-app-dec" aria-label="Decrease app slots">−</button>
+                  <input id="bill-app-count" type="number" min="1" max="500" value="1" />
+                  <button type="button" id="bill-app-inc" aria-label="Increase app slots">+</button>
+                </div>
+              </div>
+              <input type="range" id="bill-app-slider" min="1" max="50" value="1" />
+              <div class="slider-scale" id="bill-app-scale">
+                <span>1 app</span><span>10 apps</span><span>25 apps</span><span>50 apps</span>
+              </div>
+            </div>
+
+            <ul class="check-list compact">
+              <li><strong>50M fuel/mo</strong>, <strong>10 MB</strong> <code>solid:db</code>, &amp; <strong>1 GiB egress/mo</strong> per app</li>
+              <li><strong>1 Cloudflare custom domain</strong> + <code>*.grexie.dev</code> three-word auto aliases</li>
+              <li><strong>BYO S3 <code>solid-storage</code></strong> writable VFS &amp; Lambda WebSockets</li>
+            </ul>
+
+            <div style="margin-top:auto">
+              <button id="btn-checkout-base" class="btn btn-primary" style="width:100%" type="button">
+                Checkout $10 / year via Stripe
+              </button>
+            </div>
+          </article>
+
+          <article class="price-card">
+            <div>
+              <span class="bento-tag" style="color:#1f8a3c">Overage &amp; Pay-As-You-Go</span>
+              <h3 style="margin:6px 0 0;font-size:24px;letter-spacing:-0.025em">Purchase Prepaid Credits</h3>
+            </div>
+
+            <div class="price-figure">
+              <span id="bill-credit-total">$25</span>
+              <small>one-time · never expires</small>
+            </div>
+
+            <div class="slider-box">
+              <div class="slider-row">
+                <span>Select credit pack (USD)</span>
+                <strong id="bill-credit-pack-name" style="color:var(--accent)">Builder Pack</strong>
+              </div>
+              <div class="credit-pack-grid" id="bill-credit-grid">
+                <button type="button" class="credit-pack-btn" data-credit-usd="5" data-pack-name="Overage Pack"><strong>$5</strong><span>Overage</span></button>
+                <button type="button" class="credit-pack-btn" data-credit-usd="10" data-pack-name="Starter Pack"><strong>$10</strong><span>Starter</span></button>
+                <button type="button" class="credit-pack-btn selected" data-credit-usd="25" data-pack-name="Builder Pack"><strong>$25</strong><span>Builder</span></button>
+                <button type="button" class="credit-pack-btn" data-credit-usd="50" data-pack-name="Scale Pack"><strong>$50</strong><span>Scale</span></button>
+                <button type="button" class="credit-pack-btn" data-credit-usd="100" data-pack-name="Pro Pack"><strong>$100</strong><span>Pro</span></button>
+                <button type="button" class="credit-pack-btn" data-credit-usd="500" data-pack-name="Growth Pack"><strong>$500</strong><span>Growth</span></button>
+                <button type="button" class="credit-pack-btn" data-credit-usd="1000" data-pack-name="Business Pack"><strong>$1,000</strong><span>Business</span></button>
+                <button type="button" class="credit-pack-btn" data-credit-usd="5000" data-pack-name="Enterprise Pack"><strong>$5,000</strong><span>Enterprise</span></button>
+              </div>
+            </div>
+
+            <ul class="check-list compact">
+              <li>Covers <strong>Base Package overages</strong> &amp; unlimited <strong>Pay-As-You-Go</strong> apps</li>
+              <li><strong>$0.0002</strong>/1M fuel · <strong>$0.015</strong>/MiB egress · <strong>$0.05</strong>/1k RCU</li>
+              <li><strong>Hard stop at $0</strong> (<code>402</code>) — zero surprise cloud bills</li>
+            </ul>
+
+            <div style="margin-top:auto">
+              <button id="btn-checkout-credits" class="btn btn-dark" style="width:100%" type="button">
+                Buy $25 Credits via Stripe
+              </button>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/console.js?v=20261229a"></script>
+</body>
+</html>

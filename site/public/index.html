@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Solid Hosted — Prepaid Cloud for Portable WASI Preview 2 (.solid) Apps</title>
+  <meta name="description" content="Deploy portable .solid apps to auto-scaling AWS ECS Fargate ARM64 with precompiled .csolid cold starts, BYO S3 solid-storage, Lambda-model WebSockets, Passkey-only org RBAC, Stripe prepaid billing, and native MCP agent deployment." />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Solid Hosted" />
+  <meta property="og:url" content="https://solid.grexie.com/" />
+  <meta property="og:title" content="Solid Hosted — Prepaid Cloud for Portable WASI Preview 2 (.solid) Apps" />
+  <meta property="og:description" content="Deploy portable .solid apps to auto-scaling AWS ECS Fargate ARM64 with sub-ms .csolid cold starts, BYO S3 solid-storage, Lambda-model WebSockets, Passkey RBAC, and native MCP." />
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Solid Hosted — Prepaid Cloud for Portable .solid Apps" />
+  <meta name="twitter:description" content="Sub-ms .csolid cold starts, BYO S3 VFS, Lambda-model WebSockets, Passkey-only org RBAC, and native MCP agent deployment." />
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
+  <link rel="stylesheet" href="/styles.css?v=20261224" />
+  <link rel="stylesheet" href="/hosted.css?v=20261224" />
+</head>
+<body>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24" />
+        <span>Solid Hosted</span>
+      </a>
+      <nav class="nav-links">
+        <a href="/#capabilities">Platform</a>
+        <a href="/#skills">Skills &amp; MCP</a>
+        <a href="/#pricing">Pricing</a>
+        <a href="/runtime/">Solid Runtime</a>
+        <a href="/langs/">Languages</a>
+        <a href="/runtime/#playground">Playground</a>
+        <a class="nav-cta" href="/console/">Sign in with Passkey</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero: Solid Hosted is the Star -->
+    <section class="hosted-hero">
+      <div class="pill-eyebrow">
+        <span class="pill-dot"></span>
+        <span>Live on AWS ECS Fargate ARM64 · Zero Free Tier · 100% Paid Up Front</span>
+      </div>
+      <h1>Cloud hosting built for portable <code>.solid</code> apps.</h1>
+      <p class="lead">
+        Deploy once to S3, run everywhere on auto-scaling Graviton Fargate with precompiled <code>.csolid</code> caching,
+        BYO S3 <code>solid-storage</code>, Lambda-model WebSockets, Passkey-only team auth, and a native MCP server for AI agents.
+      </p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="/console/">Launch with Passkey</a>
+        <a class="btn btn-dark" href="#skills">Connect AI Agent (MCP &amp; Skills)</a>
+        <a class="btn btn-ghost" href="#pricing">Pricing from $10/yr</a>
+      </div>
+
+      <div class="hero-metrics">
+        <div class="metric-chip">
+          <strong>&lt; 1 ms</strong>
+          <span>Zero-JIT <code>.csolid</code> cold starts on pooled Wasmtime slots</span>
+        </div>
+        <div class="metric-chip">
+          <strong>$10 / yr</strong>
+          <span>Base Package per app · or $0 base Pay-As-You-Go prepaid credits</span>
+        </div>
+        <div class="metric-chip">
+          <strong>Passkey</strong>
+          <span>Zero email &amp; zero password · Org RBAC &amp; per-user MCP tokens</span>
+        </div>
+        <div class="metric-chip">
+          <strong>Hard Cap</strong>
+          <span>Strict fuel, RCU/WCU, and egress metering · zero surprise bills</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Prominent Skills & MCP Section right near the top -->
+    <section id="skills" class="dark-band">
+      <div class="section-wrap">
+        <div class="section-head">
+          <div class="pill-eyebrow" style="background:rgba(41,151,255,0.16);color:#6eb8ff">Agent-Native Deployment</div>
+          <h2>Solid Skills &amp; MCP Server.</h2>
+          <p>
+            Give Antigravity, Claude, Codex, or Cursor direct access to build, sandbox, and deploy
+            <code>.solid</code> applications using your Passkey-authenticated MCP endpoint.
+          </p>
+        </div>
+
+        <div class="skill-grid">
+          <article class="skill-card">
+            <span class="bento-tag" style="color:#6eb8ff">Cloud Deployment &amp; Management MCP Skill</span>
+            <h3><code>solid-hosted</code> MCP Skill</h3>
+            <p>
+              Connect any user's Passkey-minted token to <code>https://solid.grexie.com/mcp</code> to provision paid apps,
+              upload <code>.solid</code> bundles, set public &amp; write-only secret env vars, mount BYO S3/R2 buckets,
+              manage org users, and inspect live <code>solid-debug</code> metrics.
+            </p>
+            <pre class="code-box" id="mcp-snippet">{
+  "mcpServers": {
+    "solid-hosted": {
+      "url": "https://solid.grexie.com/mcp",
+      "headers": {
+        "Authorization": "Bearer sh_live_YOUR_PASSKEY_TOKEN"
+      }
+    }
+  }
+}</pre>
+            <div class="card-actions">
+              <a class="btn btn-primary btn-sm" href="/skill/hosted/SKILL.md">Read Hosted Skill (SKILL.md)</a>
+              <button class="btn btn-ghost btn-sm" type="button" data-copy-target="mcp-snippet">Copy MCP Config</button>
+              <a class="btn btn-ghost btn-sm" href="/console/#mcp">Mint Passkey Token</a>
+            </div>
+          </article>
+
+          <article class="skill-card">
+            <span class="bento-tag" style="color:#30d158">Open-Source Toolchain Skill</span>
+            <h3><code>solid</code> Runtime Skill</h3>
+            <p>
+              Complete agent reference for the open-source pure-Rust WASI Preview 2 runtime:
+              <code>solid build</code>, <code>solid pkg</code>, multi-VFS bundles, WIT contracts, fuel/epoch metering,
+              <code>solid:db</code>, <code>solid:crypto</code>, <code>solid:ml</code>, and portable <code>solid:ui</code>.
+            </p>
+            <pre class="code-box" id="runtime-skill-snippet"># Fetch both Solid agent skills + LLM discovery index
+curl -fsS https://solid.grexie.com/skill/hosted/SKILL.md
+curl -fsS https://solid.grexie.com/skill/SKILL.md
+curl -fsS https://solid.grexie.com/llms.txt</pre>
+            <div class="card-actions">
+              <a class="btn btn-primary btn-sm" href="/skill/SKILL.md">Read Runtime Skill (SKILL.md)</a>
+              <button class="btn btn-ghost btn-sm" type="button" data-copy-target="runtime-skill-snippet">Copy Commands</button>
+              <a class="btn btn-ghost btn-sm" href="/llms.txt">llms.txt</a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Core Solid Hosted Platform Bento Grid -->
+    <section id="capabilities" class="section-wrap">
+      <div class="section-head">
+        <div class="pill-eyebrow">Engineered for High Density &amp; Isolation</div>
+        <h2>Everything production apps need. Zero server babysitting.</h2>
+        <p>Every tenant runs inside a shared-nothing, metered WASI Preview 2 sandbox with hard financial and security guardrails.</p>
+      </div>
+
+      <div class="bento-3">
+        <article class="bento-card span-2">
+          <span class="bento-tag">solid-storage · Writable VFS</span>
+          <h3>Bring Your Own S3-Compatible Bucket.</h3>
+          <p>
+            Mount AWS S3, Cloudflare R2, MinIO, Backblaze B2, Tigris, or DigitalOcean Spaces directly at
+            <code>/data</code> or <code>/uploads</code> inside your app container as a standard writable
+            <code>wasip2</code> filesystem. Write-through durability across stateless ECS Fargate replicas with
+            strict SSRF protection blocking VPC, RFC1918, and IMDS endpoints.
+          </p>
+        </article>
+
+        <article class="bento-card">
+          <span class="bento-tag">Lambda-Model WebSockets</span>
+          <h3>Zero Idle Wasm Sockets.</h3>
+          <p>
+            <code>solid-daemon</code> holds idle RFC 6455 connections and answers <code>Ping/Pong</code> on the host.
+            Your <code>.solid</code> Wasm wakes ephemerally only on <code>$connect</code>, <code>$message</code>, and
+            <code>$disconnect</code> — freeing memory immediately.
+          </p>
+        </article>
+
+        <article class="bento-card">
+          <span class="bento-tag">Passkey-Only Multi-User Orgs</span>
+          <h3>Zero Passwords. Granular RBAC.</h3>
+          <p>
+            Create an organisation with your own username (non-unique across orgs). Invite teammates via unique
+            one-time Passkey links with <strong>Owner</strong>, <strong>Manager</strong>, <strong>Developer</strong>, or
+            <strong>Viewer</strong> access — plus instant Passkey reset and enable/disable controls.
+          </p>
+        </article>
+
+        <article class="bento-card">
+          <span class="bento-tag">Org &amp; App Env Vars</span>
+          <h3>Public Config + Write-Only Secrets.</h3>
+          <p>
+            Define organisation-level environment variables inherited by every app and override per app. Mark any key
+            <strong>Public</strong> (readable &amp; editable) or <strong>Secret</strong> (write-only; never returned by
+            any API or MCP tool once set).
+          </p>
+        </article>
+
+        <article class="bento-card">
+          <span class="bento-tag">Cloudflare for SaaS + Wildcards</span>
+          <h3>Custom Domains at Scale.</h3>
+          <p>
+            Instant <code>*.grexie.dev</code> HTTPS with automatic three-word aliases (e.g.
+            <code>fast-wired-panda.grexie.dev</code>) via AWS ACM wildcard TLS, plus custom tenant domains via
+            Cloudflare for SaaS (Delegated DCV <code>_acme-challenge</code> CNAME, HTTP, or TXT validation).
+          </p>
+        </article>
+
+        <article class="bento-card">
+          <span class="bento-tag">solid:db · Guarded DynamoDB</span>
+          <h3>Cost-Controlled NoSQL Buckets.</h3>
+          <p>
+            Typed DynamoDB-style <code>get</code>, <code>put</code>, <code>query</code>, and <code>transact-write</code>
+            with per-tenant RCU/WCU token buckets paired with hard AWS <code>OnDemandThroughput</code> ceilings.
+          </p>
+        </article>
+
+        <article class="bento-card span-2">
+          <span class="bento-tag">Zero-Trust Egress &amp; Remote solid-debug</span>
+          <h3>Auditable Egress. Live Agent Debugging.</h3>
+          <p>
+            Tenant workers can never originate traffic inside the VPC, ECS metadata, or container network — permitted
+            egress tunnels strictly through an isolated external proxy with metered prepaid limits. Inspect live fuel,
+            latency, worker traces, and Prometheus metrics per app via <code>solid-debug</code> or MCP.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Interactive Stripe Pricing Section -->
+    <section id="pricing" class="section-wrap" style="padding-top:24px">
+      <div class="section-head">
+        <div class="pill-eyebrow">Prepaid &amp; Transparent · Powered by Stripe</div>
+        <h2>Simple pricing that never surprises you.</h2>
+        <p>No free tier, no idle VM bills, no runaway cloud invoices. Scale linearly by app count or run pure Pay-As-You-Go prepaid credits.</p>
+      </div>
+
+      <div class="pricing-grid">
+        <!-- Base Package (scales with app count + purchasable overage credits) -->
+        <article class="price-card featured">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+            <div>
+              <span class="bento-tag">Recommended · Scales With Apps</span>
+              <h3 style="margin:6px 0 0;font-size:26px">Base Package</h3>
+            </div>
+            <div class="seg-toggle" role="tablist" aria-label="Billing interval">
+              <button type="button" id="interval-year" class="active" data-interval="year">Annual ($10/app)</button>
+              <button type="button" id="interval-month" data-interval="month">Monthly ($1/app · 5+ min)</button>
+            </div>
+          </div>
+
+          <div class="price-figure">
+            <span id="base-price-total">$10</span>
+            <small id="base-price-unit">/ year · 1 app</small>
+          </div>
+
+          <div class="slider-box">
+            <div class="slider-row">
+              <span>Number of apps</span>
+              <span id="app-count-label">1 app</span>
+            </div>
+            <input type="range" id="app-count-slider" min="1" max="50" value="1" />
+            <div class="slider-scale" id="app-count-scale">
+              <span>1 app</span><span>10 apps</span><span>25 apps</span><span>50 apps</span>
+            </div>
+          </div>
+
+          <ul class="check-list">
+            <li><strong>50M fuel / mo</strong> per app on pooled ECS Fargate ARM64</li>
+            <li><strong>50 MB</strong> cost-controlled <code>solid:db</code> DynamoDB bucket per app</li>
+            <li><strong>1 GiB / mo</strong> metered zero-trust external egress per app</li>
+            <li><strong>BYO S3 <code>solid-storage</code></strong> writable VFS &amp; Lambda WebSockets</li>
+            <li><strong>1 Cloudflare for SaaS custom domain</strong> + <code>*.grexie.dev</code> three-word auto aliases</li>
+            <li><strong>Unlimited Passkey org users</strong> (RBAC) + personal MCP server tokens</li>
+            <li><strong>Purchasable Overage Credits</strong> ($5 to $5,000 packs, never expire)</li>
+          </ul>
+
+          <div style="margin-top:auto;display:flex;flex-direction:column;gap:10px">
+            <a id="base-checkout-cta" class="btn btn-primary" href="/console/?checkout=base_apps&amp;app_count=1&amp;interval=year">
+              Start Base Package with Stripe
+            </a>
+            <div class="overage-links">
+              Need burst headroom? Add non-expiring overage packs anytime:
+              <a href="/console/?checkout=credits&amp;amount_usd=5">$5</a> ·
+              <a href="/console/?checkout=credits&amp;amount_usd=25">$25</a> ·
+              <a href="/console/?checkout=credits&amp;amount_usd=100">$100</a> ·
+              <a href="/console/?checkout=credits&amp;amount_usd=500">$500</a> ·
+              <a href="/console/?checkout=credits&amp;amount_usd=1000">$1,000</a> ·
+              <a href="/console/?checkout=credits&amp;amount_usd=5000">$5,000</a>
+            </div>
+          </div>
+        </article>
+
+        <!-- Pay-As-You-Go (Prepaid Credits Only) -->
+        <article class="price-card">
+          <div>
+            <span class="bento-tag" style="color:#1f8a3c">Zero Recurring Commitment</span>
+            <h3 style="margin:6px 0 0;font-size:26px">Pay-As-You-Go Credits</h3>
+          </div>
+
+          <div class="price-figure">
+            <span>$0</span>
+            <small>/ month base · prepaid credits only</small>
+          </div>
+
+          <div class="slider-box">
+            <div class="slider-row">
+              <span>Choose prepaid credit pack (never expires)</span>
+              <strong id="payg-selected-label">$25</strong>
+            </div>
+            <div class="credit-pills" id="payg-pills">
+              <button type="button" class="credit-pill" data-usd="10">$10</button>
+              <button type="button" class="credit-pill selected" data-usd="25">$25</button>
+              <button type="button" class="credit-pill" data-usd="50">$50</button>
+              <button type="button" class="credit-pill" data-usd="100">$100</button>
+              <button type="button" class="credit-pill" data-usd="500">$500</button>
+              <button type="button" class="credit-pill" data-usd="1000">$1,000</button>
+              <button type="button" class="credit-pill" data-usd="5000">$5,000</button>
+            </div>
+          </div>
+
+          <ul class="check-list">
+            <li>Deploy <strong>unlimited apps</strong> with zero recurring subscription</li>
+            <li>Compute: <strong>$0.0002</strong> per 1M Wasm fuel instructions</li>
+            <li>External egress: <strong>$0.015</strong> per MiB through zero-trust proxy</li>
+            <li><code>solid:db</code>: <strong>$0.05 / 1k RCU</strong> · <strong>$0.25 / 1k WCU</strong></li>
+            <li>Cloudflare custom domains: <strong>$0.15 / mo</strong> per hostname</li>
+            <li>Includes BYO S3 <code>solid-storage</code>, Lambda WebSockets, Org RBAC &amp; MCP</li>
+            <li><strong>Hard stop at $0</strong> (<code>402 Payment Required</code>) — zero overcharges</li>
+          </ul>
+
+          <div style="margin-top:auto">
+            <a id="payg-checkout-cta" class="btn btn-dark" style="width:100%" href="/console/?checkout=credits&amp;amount_usd=25">
+              Load $25 Prepaid Credits via Stripe
+            </a>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Secondary Preview Card: Open-Source Solid Runtime -->
+    <section class="section-wrap" style="padding-top:16px">
+      <div class="runtime-banner">
+        <div>
+          <span class="bento-tag" style="color:#6eb8ff">Open-Source Foundation · github.com/grexie/solid</span>
+          <h3>Powered by the Solid Runtime.</h3>
+          <p>
+            Solid Hosted runs on the open-source, pure-Rust WASI Preview 2 runtime and single-binary
+            <code>solid pkg</code> toolchain. Run the exact same <code>.solid</code> bundle locally on your laptop,
+            inside a desktop GUI, or in production on Solid Hosted — with zero code changes.
+          </p>
+          <div style="display:flex;flex-wrap:wrap;gap:12px">
+            <a class="btn btn-primary" href="/runtime/">Explore Solid Runtime &amp; Docs →</a>
+            <a class="btn btn-ghost" href="/runtime/#playground">Try Live Metered Playground</a>
+          </div>
+        </div>
+        <pre class="code-box"># Build locally, deploy to Solid Hosted
+solid build app.wasm -o app.solid
+solid pkg --bundle solid.toml -o release.solid
+
+# Or let your AI agent deploy via MCP
+# https://solid.grexie.com/mcp</pre>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div>
+      <strong>Solid Hosted</strong> · Powered by Open-Source <a href="/runtime/">Solid Runtime</a> ·
+      <a href="/console/">Passkey Console</a> ·
+      <a href="/skill/hosted/SKILL.md">Hosted MCP Skill</a> ·
+      <a href="/skill/SKILL.md">Runtime Skill</a> ·
+      <a href="/llms.txt">llms.txt</a> ·
+      <a href="/mcp">MCP Endpoint</a>
+    </div>
+  </footer>
+
+  <script src="/hosted.js?v=20261224b"></script>
+</body>
+</html>

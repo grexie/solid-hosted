@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>C++ (`solid build --cpp`) · Solid</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Solid Runtime">
+  <meta property="og:title" content="C++ (`solid build --cpp`) · Solid">
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <link rel="alternate" type="text/markdown" href="/langs/cpp.md?raw=1">
+  <link rel="stylesheet" href="/styles.css?v=20261224c">
+  <link rel="stylesheet" href="/reader.css?v=20261224d">
+  <script defer src="/lang-runner.js"></script>
+</head>
+<body class="reader">
+  <a class="skip" href="#article">Skip to content</a>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
+        <span>Solid</span>
+      </a>
+      <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="raw" href="/langs/cpp.md?raw=1" type="text/markdown">
+        <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
+        <span>View </span>Markdown
+      </a>
+    </div>
+    <div class="progress" aria-hidden="true"></div>
+  </header>
+  <main>
+    <div class="mast">
+      <div class="measure">
+        <div class="identity">
+          <strong>SOL-CPP</strong>
+          <span class="status">Embedded Pure Rust · Zero LLVM</span>
+          <span class="category">CMake / vcpkg / Meson</span>
+        </div>
+        <h1>C++ (<code>solid build --cpp</code>)</h1>
+        <div class="seal" aria-hidden="true">
+          <svg viewBox="0 0 260 260" fill="none">
+            <circle cx="130" cy="130" r="118" stroke="#2997ff" stroke-opacity=".24" stroke-dasharray="2 7"/>
+            <circle cx="130" cy="130" r="92" stroke="#64d2ff" stroke-opacity=".35"/>
+            <polygon points="130,38 208,83 208,177 130,222 52,177 52,83" stroke="#2997ff" stroke-width="1.6" stroke-opacity=".65" fill="rgba(0,113,227,0.10)"/>
+            <polygon points="130,68 182,98 182,162 130,192 78,162 78,98" stroke="#64d2ff" stroke-width="1.4" stroke-opacity=".8" fill="rgba(41,151,255,0.16)"/>
+            <circle cx="130" cy="130" r="14" fill="#64d2ff" fill-opacity=".85"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+    <div class="measure layout">
+      <aside>
+        <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#packaging-standard-cmakelists-txt-vcpkg-json">Packaging Standard (CMakeLists.txt + vcpkg.json)</a><a href="#type-mapping">Type Mapping</a><a href="#cli-usage">CLI Usage</a><a href="#runnable-examples">Runnable Examples</a><a href="#differences-from-official-c-clang-g">Differences from Official C++ (clang++ / g++)</a></nav></details>
+        <div class="aside-links"><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
+      </aside>
+      <article id="article">
+        <dl class="metadata"><dt>CLI Flag</dt><dd><code>--cpp</code></dd><dt>Packaging Standard</dt><dd><code>CMakeLists.txt</code>, <code>vcpkg.json</code>, <code>meson.build</code>, or <code>Makefile</code> (<code>include/</code> + <code>src/</code>)</dd><dt>Solid Manifest Integration</dt><dd>Sibling <code>solid.toml</code> in project root</dd><dt>Compiler Backend</dt><dd>Pure-Rust Solid frontend -&gt; Canonical <code>IrProgram</code> -&gt; Compact WASI P2 (Zero LLVM)</dd><dt>Browser Wasm Compiler</dt><dd><code>/compilers/solid-cpp.wasm</code> (lazy-loaded on demand)</dd></dl>
+<h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
+<p>Solid&#x27;s <code>--cpp</code> frontend brings modern C++ ergonomics (<code>class</code>, <code>struct</code>, <code>namespace</code>, <code>auto</code>, <code>std::string</code>, <code>std::vector</code>, <code>std::cout &lt;&lt; ...</code>) directly to Solid&#x27;s shared IR and WASI Preview 2 component pipeline without linking <code>libstdc++</code> or invoking LLVM.</p>
+<h2 id="packaging-standard-cmakelists-txt-vcpkg-json">Packaging Standard (<code>CMakeLists.txt</code> + <code>vcpkg.json</code>)<a class="anchor" href="#packaging-standard-cmakelists-txt-vcpkg-json" aria-label="Link to Packaging Standard (`CMakeLists.txt` + `vcpkg.json`)">#</a></h2>
+<div class="listing"><div class="tools"><span>cmake</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>cmake_minimum_required(VERSION 3.24)
+project(physics_step CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+add_executable(physics_step
+    src/body.cpp
+    src/main.cpp
+)</code></pre></div>
+<h2 id="type-mapping">Type Mapping<a class="anchor" href="#type-mapping" aria-label="Link to Type Mapping">#</a></h2>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>C++ Type</th><th>Solid Canonical IR (<code>IrType</code>)</th><th>Wasm Representation</th></tr></thead><tbody><tr><td><code>double</code>, <code>float</code></td><td><code>IrType::Number</code></td><td><code>f64</code></td></tr><tr><td><code>int64_t</code>, <code>long long</code>, <code>size_t</code></td><td><code>IrType::BigInt</code></td><td><code>i64</code></td></tr><tr><td><code>int</code>, <code>int32_t</code></td><td><code>IrType::Int32</code></td><td><code>i32</code></td></tr><tr><td><code>bool</code></td><td><code>IrType::Boolean</code></td><td><code>i32</code></td></tr><tr><td><code>std::string</code>, <code>const char*</code></td><td><code>IrType::String</code></td><td>UTF-8 heap ptr (<code>i32</code>)</td></tr><tr><td><code>std::vector&lt;T&gt;</code></td><td><code>IrType::Array(T)</code></td><td>Contiguous growable array (<code>i32</code>)</td></tr><tr><td><code>class</code> / <code>struct</code></td><td><code>IrType::Class</code></td><td>Deterministic object + methods</td></tr></tbody></table></div>
+<h2 id="cli-usage">CLI Usage<a class="anchor" href="#cli-usage" aria-label="Link to CLI Usage">#</a></h2>
+<div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>solid build --cpp . -o physics.solid
+solid run --cpp .</code></pre></div>
+<h2 id="runnable-examples">Runnable Examples<a class="anchor" href="#runnable-examples" aria-label="Link to Runnable Examples">#</a></h2>
+<div class="runnable-card" data-lang="cpp"><div class="tools"><span>src/main.cpp · <strong>cpp</strong></span><div class="tools-actions"><button type="button" class="btn-run-wasm">Run in Browser (Wasm)</button><button type="button" class="btn-run-sandbox">Run in Metered Sandbox</button><button type="button" class="btn-reset">Reset</button><button type="button" class="btn-copy">Copy</button></div></div><textarea class="runnable-editor" spellcheck="false" aria-label="Editable cpp example">#include &lt;iostream&gt;
+
+class Particle {
+public:
+    double pos;
+    double vel;
+
+    double step(double dt) {
+        pos = pos + vel * dt;
+        return pos;
+    }
+};
+
+int main() {
+    Particle p;
+    p.pos = 0.0;
+    p.vel = 9.8;
+    for (int tick = 1; tick &lt;= 4; tick++) {
+        double nextPos = p.step(0.5);
+        std::cout &lt;&lt; &quot;tick &quot; &lt;&lt; tick &lt;&lt; &quot; -&gt; pos=&quot; &lt;&lt; nextPos &lt;&lt; std::endl;
+    }
+    return 0;
+}</textarea><div class="runnable-output" hidden><div class="runnable-meta"></div><pre class="runnable-console"></pre></div></div>
+<h2 id="differences-from-official-c-clang-g">Differences from Official C++ (<code>clang++</code> / <code>g++</code>)<a class="anchor" href="#differences-from-official-c-clang-g" aria-label="Link to Differences from Official C++ (`clang++` / `g++`)">#</a></h2>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Aspect</th><th>Official C++20</th><th>Solid <code>--cpp</code></th></tr></thead><tbody><tr><td>Backend</td><td>LLVM / GCC + <code>libstdc++</code></td><td>Embedded pure-Rust Solid IR -&gt; compact Wasm</td></tr><tr><td>Template metaprogramming &amp; SFINAE</td><td>Full Turing-complete templates</td><td>Focused concrete classes, functions, and typed containers</td></tr><tr><td>Exceptions &amp; RTTI</td><td>Stack unwinding tables</td><td>Deterministic control flow with zero unwinding bloat</td></tr><tr><td>Pointer arithmetic &amp; UB</td><td>Permitted</td><td>Disallowed for safe deterministic sandboxing</td></tr><tr><td>Binary size</td><td>Hundreds of KiB to MBs</td><td>A few KiB per <code>.solid</code> component</td></tr></tbody></table></div>
+      </article>
+    </div>
+  </main>
+  <footer class="measure">
+    <a href="/langs/">Solid Language Compilers (11 Languages)</a>
+    <a href="/#playground">Live Metered Sandbox</a>
+    <a href="#top">Back to top ↑</a>
+  </footer>
+</body>
+</html>

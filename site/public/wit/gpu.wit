@@ -1,0 +1,88 @@
+package solid:gpu@0.1.0;
+
+interface compute {
+    /// Active host GPU backend implementation.
+    enum gpu-backend {
+        metal,
+        vulkan,
+        dx12,
+        webgpu,
+        gl,
+        mock,
+        none,
+    }
+
+    /// Hardware/software GPU adapter capabilities and policy limits.
+    record adapter-info {
+        name: string,
+        backend: gpu-backend,
+        max-buffer-bytes: u64,
+        max-workgroups-per-dim: u32,
+        supports-f16: bool,
+        supports-subgroups: bool,
+    }
+
+    /// Intended GPU buffer usage class.
+    enum buffer-usage {
+        storage,
+        uniform,
+        staging,
+        storage-read-only,
+    }
+
+    /// Associates a WGSL `@group(0) @binding(N)` slot with a VRAM-resident buffer handle.
+    record buffer-binding {
+        binding: u32,
+        buffer-id: u64,
+    }
+
+    /// Single compute dispatch operation inside a batched submission.
+    record dispatch-op {
+        pipeline-id: u64,
+        bindings: list<buffer-binding>,
+        workgroups-x: u32,
+        workgroups-y: u32,
+        workgroups-z: u32,
+    }
+
+    /// Returns true if a GPU compute backend is available and active.
+    is-available: func() -> bool;
+
+    /// Query active GPU adapter metadata and effective limits.
+    get-adapter-info: func() -> adapter-info;
+
+    /// Allocate a zero-initialized VRAM-resident buffer and return its handle.
+    create-buffer: func(size-bytes: u64, usage: buffer-usage) -> result<u64, string>;
+
+    /// Upload bytes from guest linear memory into a GPU buffer starting at `offset`.
+    write-buffer: func(buffer-id: u64, offset: u64, data: list<u8>) -> result<_, string>;
+
+    /// Read `len` bytes back from a GPU buffer starting at `offset`.
+    read-buffer: func(buffer-id: u64, offset: u64, len: u64) -> result<list<u8>, string>;
+
+    /// GPU-to-GPU copy between two buffers without round-tripping through guest memory.
+    copy-buffer: func(src-id: u64, src-offset: u64, dst-id: u64, dst-offset: u64, len: u64) -> result<_, string>;
+
+    /// Zero-copy load of a supervisor-registered, SHA-256-verified binary asset (such as quantized
+    /// Pinot model weights) directly into a read-only GPU storage buffer without passing through Wasm memory.
+    load-registered-buffer: func(asset-id: string) -> result<u64, string>;
+
+    /// Release a GPU buffer handle immediately and reclaim VRAM quota.
+    destroy-buffer: func(buffer-id: u64) -> result<_, string>;
+
+    /// Compile a WGSL compute shader module.
+    create-shader-module: func(wgsl-source: string) -> result<u64, string>;
+
+    /// Create a compute pipeline from a compiled WGSL shader module and entry point name.
+    create-compute-pipeline: func(shader-id: u64, entry-point: string) -> result<u64, string>;
+
+    /// Release a shader or pipeline handle.
+    destroy-pipeline: func(pipeline-id: u64) -> result<_, string>;
+
+    /// Submit a batch of compute dispatches in a single host round-trip (WebLLM-style layer batching).
+    submit-batch: func(ops: list<dispatch-op>) -> result<_, string>;
+}
+
+world gpu-host {
+    import compute;
+}

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect x="1" y="1" width="62" height="62" rx="16" fill="#ffffff"/>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="15.5" fill="none" stroke="#558EFF" stroke-opacity="0.22" stroke-width="1"/>
+  <g fill="none" stroke="#558EFF" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+    <line x1="34.38" y1="12.88" x2="47.37" y2="20.38"/>
+    <line x1="29.62" y1="12.88" x2="16.63" y2="20.38"/>
+    <line x1="14.25" y1="24.50" x2="14.25" y2="39.50"/>
+    <line x1="49.75" y1="24.50" x2="49.75" y2="39.50"/>
+    <line x1="16.63" y1="43.62" x2="29.62" y2="51.12"/>
+    <line x1="47.37" y1="43.62" x2="34.38" y2="51.12"/>
+    <line x1="16.63" y1="23.12" x2="29.62" y2="30.62"/>
+    <line x1="47.37" y1="23.12" x2="34.38" y2="30.62"/>
+    <line x1="32.00" y1="34.75" x2="32.00" y2="49.75"/>
+    <circle cx="32.00" cy="11.50" r="2.75"/>
+    <circle cx="49.75" cy="21.75" r="2.75"/>
+    <circle cx="49.75" cy="42.25" r="2.75"/>
+    <circle cx="32.00" cy="52.50" r="2.75"/>
+    <circle cx="14.25" cy="42.25" r="2.75"/>
+    <circle cx="14.25" cy="21.75" r="2.75"/>
+    <circle cx="32.00" cy="32.00" r="2.75"/>
+  </g>
+</svg>

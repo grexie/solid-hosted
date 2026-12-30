@@ -1,0 +1,1588 @@
+//! Cost-controlled Amazon DynamoDB subscription-tier bucket provider implementing
+//! open-source `solid_db::DbProvider`, plus control-plane tenant & usage ledger persistence.
+//!
+//! Each subscription tier maps to a bounded DynamoDB bucket table (`solid-bucket-starter`,
+//! `solid-bucket-builder`, `solid-bucket-pro`) configured with hard `OnDemandThroughput`
+//! ceilings. Paired with per-tenant `GuardedDb` RCU/WCU token buckets, no single tenant
+//! can exhaust the shared table headroom or generate an unbounded AWS bill.
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use aws_sdk_dynamodb::types::{AttributeValue, Delete, Put, ReturnValue, TransactWriteItem};
+use aws_sdk_dynamodb::Client as DynamoClient;
+use solid_db::{
+    DbError, DbProvider, DbResult, Item, KeyValue, QueryPageRequest, QueryPageResult, QueryRequest,
+    QueryResult, WriteOp,
+};
+use solid_hosted_common::{
+    AccountRecord, AccountStore, BillingMode, CustomHostnameRecord, McpTokenRecord, OrgUser,
+    PasskeyCredential, PasskeyInvite, SessionRecord, StackRecord, TenantRecord, UsageDelta,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+const STORAGE_CACHE_TTL: Duration = Duration::from_secs(10);
+const STORAGE_CACHE_MAX_ENTRIES: usize = 4096;
+
+fn is_conditional_check_failed<E: std::fmt::Debug>(err: &E) -> bool {
+    let dbg = format!("{err:?}");
+    dbg.contains("ConditionalCheckFailed") || dbg.contains("TransactionCanceledException")
+}
+
+/// Outcome of an atomic cross-replica Stripe webhook credit transaction (`SOLID-013`).
+#[derive(Debug, Clone)]
+pub enum StripeApplyOutcome {
+    /// Event was newly claimed AND the account balance/slots were atomically updated in DynamoDB.
+    Applied(AccountRecord),
+    /// Event was already claimed on this or another replica; no balance change applied.
+    Duplicate,
+    /// Target account record does not exist in DynamoDB (event was NOT claimed so retries stay safe).
+    AccountNotFound,
+}
+
+/// Implements open-source `solid_db::DbProvider` against a shared, throughput-capped
+/// Amazon DynamoDB bucket table using tenant-scoped composite partition keys:
+/// `bucket_pk = "<scoped_table>#<pk>"`, `bucket_sk = "<sk>"` (or `"_"` when `sk` is None).
+///
+/// Tracks exact per-tenant stored byte totals incrementally in O(1) via an atomic
+/// `STORAGE#<tenant_prefix>` counter item (using `ReturnValues::AllOld` on mutations so
+/// overwrites and deletes compute exact net byte deltas without ever running a table Scan).
+#[derive(Clone)]
+pub struct DynamoDbBucketProvider {
+    client: DynamoClient,
+    bucket_table_name: String,
+    storage_cache: Arc<RwLock<HashMap<String, (u64, Instant)>>>,
+}
+
+impl DynamoDbBucketProvider {
+    pub fn new(client: DynamoClient, bucket_table_name: impl Into<String>) -> Self {
+        Self {
+            client,
+            bucket_table_name: bucket_table_name.into(),
+            storage_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    fn tenant_prefix_from_scoped(scoped_table: &str) -> String {
+        match scoped_table.split_once("::_::") {
+            Some((prefix, _)) => format!("{prefix}::_::"),
+            None => scoped_table.to_string(),
+        }
+    }
+
+    fn storage_counter_pk(table_prefix: &str) -> String {
+        format!("STORAGE#{table_prefix}")
+    }
+
+    async fn load_storage_bytes(&self, table_prefix: &str) -> DbResult<u64> {
+        let now = Instant::now();
+        if let Some(&(cached, expires_at)) = self.storage_cache.read().unwrap().get(table_prefix) {
+            if now < expires_at {
+                return Ok(cached);
+            }
+        }
+        let out = self
+            .client
+            .get_item()
+            .table_name(&self.bucket_table_name)
+            .key("pk", AttributeValue::S(Self::storage_counter_pk(table_prefix)))
+            .key("sk", AttributeValue::S("BYTES".to_string()))
+            .send()
+            .await
+            .map_err(|e| DbError::Backend(format!("dynamodb get storage counter: {e}")))?;
+        let bytes = out
+            .item()
+            .and_then(|row| row.get("bytes"))
+            .and_then(|v| v.as_n().ok())
+            .and_then(|n| n.parse::<i64>().ok())
+            .map(|n| n.max(0) as u64)
+            .unwrap_or(0);
+        self.put_storage_cache(table_prefix, bytes);
+        Ok(bytes)
+    }
+
+    fn put_storage_cache(&self, table_prefix: &str, bytes: u64) {
+        let now = Instant::now();
+        let mut cache = self.storage_cache.write().unwrap();
+        if cache.len() >= STORAGE_CACHE_MAX_ENTRIES {
+            cache.retain(|_, (_, exp)| now < *exp);
+            if cache.len() >= STORAGE_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(table_prefix.to_string(), (bytes, now + STORAGE_CACHE_TTL));
+    }
+
+    async fn adjust_storage_bytes(&self, table_prefix: &str, delta: i64) -> DbResult<u64> {
+        if delta == 0 {
+            return self.load_storage_bytes(table_prefix).await;
+        }
+        let out = self
+            .client
+            .update_item()
+            .table_name(&self.bucket_table_name)
+            .key("pk", AttributeValue::S(Self::storage_counter_pk(table_prefix)))
+            .key("sk", AttributeValue::S("BYTES".to_string()))
+            .update_expression("ADD bytes :delta")
+            .expression_attribute_values(":delta", AttributeValue::N(delta.to_string()))
+            .return_values(ReturnValue::AllNew)
+            .send()
+            .await
+            .map_err(|e| DbError::Backend(format!("dynamodb update storage counter: {e}")))?;
+        let raw = out
+            .attributes()
+            .and_then(|row| row.get("bytes"))
+            .and_then(|v| v.as_n().ok())
+            .and_then(|n| n.parse::<i64>().ok())
+            .unwrap_or(0);
+        let clamped = raw.max(0) as u64;
+        if raw < 0 {
+            // Re-floor counter to 0 if deletes exceeded legacy pre-metered items.
+            let _ = self
+                .client
+                .update_item()
+                .table_name(&self.bucket_table_name)
+                .key("pk", AttributeValue::S(Self::storage_counter_pk(table_prefix)))
+                .key("sk", AttributeValue::S("BYTES".to_string()))
+                .update_expression("SET bytes = :zero")
+                .expression_attribute_values(":zero", AttributeValue::N("0".to_string()))
+                .send()
+                .await;
+        }
+        self.put_storage_cache(table_prefix, clamped);
+        Ok(clamped)
+    }
+
+    fn old_item_size(attrs: Option<&HashMap<String, AttributeValue>>) -> i64 {
+        attrs
+            .and_then(|row| row.get("size_bytes"))
+            .and_then(|v| v.as_n().ok())
+            .and_then(|n| n.parse::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn composite_pk(scoped_table: &str, pk: &str) -> String {
+        format!("{scoped_table}#{pk}")
+    }
+
+    fn encode_sk(sk: &Option<String>) -> String {
+        sk.clone().unwrap_or_else(|| "_".to_string())
+    }
+
+    fn decode_sk(raw: &str) -> Option<String> {
+        if raw == "_" || raw.is_empty() {
+            None
+        } else {
+            Some(raw.to_string())
+        }
+    }
+}
+
+#[async_trait]
+impl DbProvider for DynamoDbBucketProvider {
+    async fn get_item(
+        &self,
+        scoped_table: &str,
+        key: &KeyValue,
+        consistent_read: bool,
+    ) -> DbResult<Option<Item>> {
+        let out = self
+            .client
+            .get_item()
+            .table_name(&self.bucket_table_name)
+            .consistent_read(consistent_read)
+            .key("pk", AttributeValue::S(Self::composite_pk(scoped_table, &key.pk)))
+            .key("sk", AttributeValue::S(Self::encode_sk(&key.sk)))
+            .send()
+            .await
+            .map_err(|e| DbError::Backend(format!("dynamodb get_item: {e}")))?;
+
+        Ok(out.item().and_then(parse_ddb_item))
+    }
+
+    async fn put_item(&self, scoped_table: &str, item: &Item) -> DbResult<()> {
+        let new_size = item.byte_size() as i64;
+        let mut map = HashMap::new();
+        map.insert("pk".into(), AttributeValue::S(Self::composite_pk(scoped_table, &item.pk)));
+        map.insert("sk".into(), AttributeValue::S(Self::encode_sk(&item.sk)));
+        map.insert("raw_pk".into(), AttributeValue::S(item.pk.clone()));
+        map.insert("scoped_table".into(), AttributeValue::S(scoped_table.to_string()));
+        map.insert("attrs".into(), AttributeValue::S(item.attributes_json.clone()));
+        map.insert("size_bytes".into(), AttributeValue::N(new_size.to_string()));
+
+        let out = self
+            .client
+            .put_item()
+            .table_name(&self.bucket_table_name)
+            .set_item(Some(map))
+            .return_values(ReturnValue::AllOld)
+            .send()
+            .await
+            .map_err(|e| DbError::Backend(format!("dynamodb put_item: {e}")))?;
+        let old_size = Self::old_item_size(out.attributes());
+        let delta = new_size - old_size;
+        if delta != 0 {
+            let prefix = Self::tenant_prefix_from_scoped(scoped_table);
+            let _ = self.adjust_storage_bytes(&prefix, delta).await;
+        }
+        Ok(())
+    }
+
+    async fn delete_item(&self, scoped_table: &str, key: &KeyValue) -> DbResult<()> {
+        let out = self
+            .client
+            .delete_item()
+            .table_name(&self.bucket_table_name)
+            .key("pk", AttributeValue::S(Self::composite_pk(scoped_table, &key.pk)))
+            .key("sk", AttributeValue::S(Self::encode_sk(&key.sk)))
+            .return_values(ReturnValue::AllOld)
+            .send()
+            .await
+            .map_err(|e| DbError::Backend(format!("dynamodb delete_item: {e}")))?;
+        let old_size = Self::old_item_size(out.attributes());
+        if old_size > 0 {
+            let prefix = Self::tenant_prefix_from_scoped(scoped_table);
+            let _ = self.adjust_storage_bytes(&prefix, -old_size).await;
+        }
+        Ok(())
+    }
+
+    async fn update_item(
+        &self,
+        scoped_table: &str,
+        key: &KeyValue,
+        patch_json: &str,
+    ) -> DbResult<Item> {
+        let existing = self.get_item(scoped_table, key, true).await?;
+        let mut base = match existing {
+            Some(it) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                &it.attributes_json,
+            )
+            .unwrap_or_default(),
+            None => serde_json::Map::new(),
+        };
+        let patch = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(patch_json)
+            .map_err(|e| DbError::InvalidJson(e.to_string()))?;
+        for (k, v) in patch {
+            if v.is_null() {
+                base.remove(&k);
+            } else {
+                base.insert(k, v);
+            }
+        }
+        let merged = Item {
+            pk: key.pk.clone(),
+            sk: key.sk.clone(),
+            attributes_json: serde_json::to_string(&serde_json::Value::Object(base))
+                .map_err(|e| DbError::Backend(e.to_string()))?,
+        };
+        self.put_item(scoped_table, &merged).await?;
+        Ok(merged)
+    }
+
+    async fn query(&self, scoped_table: &str, req: &QueryRequest) -> DbResult<QueryResult> {
+        let target = req.limit.unwrap_or(100).clamp(1, 1000) as usize;
+        let mut items = Vec::new();
+        let mut scanned_bytes = 0u64;
+        let mut after_sk: Option<String> = None;
+
+        // Paginate across DynamoDB 1 MiB page boundaries up to `target` items (bounded to 5 pages).
+        for _ in 0..5 {
+            let remaining = target.saturating_sub(items.len());
+            if remaining == 0 {
+                break;
+            }
+            let page = self
+                .query_page(
+                    scoped_table,
+                    &QueryPageRequest {
+                        table: req.table.clone(),
+                        pk: req.pk.clone(),
+                        sk_prefix: req.sk_prefix.clone(),
+                        after_sk: after_sk.clone(),
+                        limit: Some(remaining as u32),
+                        consistent_read: req.consistent_read,
+                    },
+                )
+                .await?;
+            scanned_bytes += page.scanned_bytes;
+            items.extend(page.items);
+            match page.next_sk {
+                Some(next) if items.len() < target => after_sk = Some(next),
+                _ => break,
+            }
+        }
+        Ok(QueryResult {
+            items,
+            scanned_bytes,
+        })
+    }
+
+    async fn query_page(
+        &self,
+        scoped_table: &str,
+        req: &QueryPageRequest,
+    ) -> DbResult<QueryPageResult> {
+        let comp_pk = Self::composite_pk(scoped_table, &req.pk);
+        let limit = req.limit.unwrap_or(100).clamp(1, 1000) as i32;
+        let sk_prefix = req.sk_prefix.as_deref().filter(|s| !s.is_empty());
+        let after_sk = req.after_sk.as_deref().filter(|s| !s.is_empty());
+
+        let mut q = self
+            .client
+            .query()
+            .table_name(&self.bucket_table_name)
+            .consistent_read(req.consistent_read)
+            .limit(limit);
+
+        match (sk_prefix, after_sk) {
+            (Some(prefix), Some(after)) => {
+                q = q
+                    .key_condition_expression("pk = :pk AND begins_with(sk, :skp)")
+                    .expression_attribute_values(":pk", AttributeValue::S(comp_pk.clone()))
+                    .expression_attribute_values(":skp", AttributeValue::S(prefix.to_string()))
+                    .exclusive_start_key("pk", AttributeValue::S(comp_pk))
+                    .exclusive_start_key("sk", AttributeValue::S(after.to_string()));
+            }
+            (Some(prefix), None) => {
+                q = q
+                    .key_condition_expression("pk = :pk AND begins_with(sk, :skp)")
+                    .expression_attribute_values(":pk", AttributeValue::S(comp_pk))
+                    .expression_attribute_values(":skp", AttributeValue::S(prefix.to_string()));
+            }
+            (None, Some(after)) => {
+                q = q
+                    .key_condition_expression("pk = :pk AND sk > :after")
+                    .expression_attribute_values(":pk", AttributeValue::S(comp_pk))
+                    .expression_attribute_values(":after", AttributeValue::S(after.to_string()));
+            }
+            (None, None) => {
+                q = q
+                    .key_condition_expression("pk = :pk")
+                    .expression_attribute_values(":pk", AttributeValue::S(comp_pk));
+            }
+        }
+
+        let out = q
+            .send()
+            .await
+            .map_err(|e| DbError::Backend(format!("dynamodb query_page: {e}")))?;
+
+        let mut items = Vec::new();
+        let mut scanned_bytes = 0u64;
+        for row in out.items() {
+            if let Some(it) = parse_ddb_item(row) {
+                scanned_bytes += it.byte_size() as u64;
+                items.push(it);
+            }
+        }
+        let next_sk = out
+            .last_evaluated_key()
+            .and_then(|lek| lek.get("sk"))
+            .and_then(|v| v.as_s().ok())
+            .and_then(|s| Self::decode_sk(s));
+
+        Ok(QueryPageResult {
+            items,
+            scanned_bytes,
+            next_sk,
+        })
+    }
+
+    async fn scan(&self, _scoped_table: &str, _limit: Option<u32>) -> DbResult<QueryResult> {
+        // Never allow full DynamoDB scans across shared multi-tenant bucket tables.
+        Err(DbError::ScanDisabled)
+    }
+
+    async fn transact_write(&self, scoped_ops: &[(String, WriteOp)]) -> DbResult<()> {
+        let mut tx_items = Vec::with_capacity(scoped_ops.len());
+        let mut deltas_by_prefix: HashMap<String, i64> = HashMap::new();
+        for (scoped_table, op) in scoped_ops {
+            let prefix = Self::tenant_prefix_from_scoped(scoped_table);
+            match op {
+                WriteOp::Put(item) => {
+                    let existing = self
+                        .get_item(
+                            scoped_table,
+                            &KeyValue {
+                                pk: item.pk.clone(),
+                                sk: item.sk.clone(),
+                            },
+                            true,
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                    let old_size = existing.map(|it| it.byte_size() as i64).unwrap_or(0);
+                    let new_size = item.byte_size() as i64;
+                    *deltas_by_prefix.entry(prefix).or_insert(0) += new_size - old_size;
+
+                    let mut map = HashMap::new();
+                    map.insert(
+                        "pk".into(),
+                        AttributeValue::S(Self::composite_pk(scoped_table, &item.pk)),
+                    );
+                    map.insert("sk".into(), AttributeValue::S(Self::encode_sk(&item.sk)));
+                    map.insert("raw_pk".into(), AttributeValue::S(item.pk.clone()));
+                    map.insert(
+                        "scoped_table".into(),
+                        AttributeValue::S(scoped_table.to_string()),
+                    );
+                    map.insert("attrs".into(), AttributeValue::S(item.attributes_json.clone()));
+                    map.insert(
+                        "size_bytes".into(),
+                        AttributeValue::N(new_size.to_string()),
+                    );
+                    let put = Put::builder()
+                        .table_name(&self.bucket_table_name)
+                        .set_item(Some(map))
+                        .build()
+                        .map_err(|e| DbError::Backend(e.to_string()))?;
+                    tx_items.push(TransactWriteItem::builder().put(put).build());
+                }
+                WriteOp::Delete(key) => {
+                    let existing = self.get_item(scoped_table, key, true).await.ok().flatten();
+                    let old_size = existing.map(|it| it.byte_size() as i64).unwrap_or(0);
+                    *deltas_by_prefix.entry(prefix).or_insert(0) -= old_size;
+
+                    let del = Delete::builder()
+                        .table_name(&self.bucket_table_name)
+                        .key(
+                            "pk",
+                            AttributeValue::S(Self::composite_pk(scoped_table, &key.pk)),
+                        )
+                        .key("sk", AttributeValue::S(Self::encode_sk(&key.sk)))
+                        .build()
+                        .map_err(|e| DbError::Backend(e.to_string()))?;
+                    tx_items.push(TransactWriteItem::builder().delete(del).build());
+                }
+            }
+        }
+        self.client
+            .transact_write_items()
+            .set_transact_items(Some(tx_items))
+            .send()
+            .await
+            .map_err(|e| DbError::Backend(format!("dynamodb transact_write: {e}")))?;
+        for (prefix, delta) in deltas_by_prefix {
+            if delta != 0 {
+                let _ = self.adjust_storage_bytes(&prefix, delta).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn storage_bytes(&self, table_prefix: &str) -> DbResult<u64> {
+        self.load_storage_bytes(table_prefix).await
+    }
+}
+
+fn parse_ddb_item(row: &HashMap<String, AttributeValue>) -> Option<Item> {
+    let raw_pk = row.get("raw_pk")?.as_s().ok()?.clone();
+    let sk_raw = row.get("sk")?.as_s().ok()?;
+    let attrs = row.get("attrs")?.as_s().ok()?.clone();
+    Some(Item {
+        pk: raw_pk,
+        sk: DynamoDbBucketProvider::decode_sk(sk_raw),
+        attributes_json: attrs,
+    })
+}
+
+/// Control-plane DynamoDB store persisting paid `TenantRecord`s and flushing `UsageDelta`s
+/// (including synchronous flush on AWS Fargate Spot SIGTERM).
+#[derive(Clone)]
+pub struct ControlPlaneStore {
+    client: DynamoClient,
+    table_name: String,
+}
+
+impl ControlPlaneStore {
+    pub fn new(client: DynamoClient, table_name: impl Into<String>) -> Self {
+        Self {
+            client,
+            table_name: table_name.into(),
+        }
+    }
+
+    pub async fn save_tenant(&self, rec: &TenantRecord) -> Result<()> {
+        let json = serde_json::to_string(rec)?;
+        self.client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(format!("TENANT#{}", rec.tenant_id)))
+            .item("sk", AttributeValue::S("META".to_string()))
+            .item("record_json", AttributeValue::S(json))
+            .send()
+            .await
+            .context("control-plane save_tenant failed")?;
+        Ok(())
+    }
+
+    pub async fn load_all_tenants(&self) -> Result<Vec<TenantRecord>> {
+        let mut list = Vec::new();
+        let mut last_key: Option<HashMap<String, AttributeValue>> = None;
+        loop {
+            let mut req = self
+                .client
+                .scan()
+                .table_name(&self.table_name)
+                .filter_expression("sk = :meta")
+                .expression_attribute_values(":meta", AttributeValue::S("META".to_string()));
+            if let Some(lek) = last_key {
+                req = req.set_exclusive_start_key(Some(lek));
+            }
+            let out = req
+                .send()
+                .await
+                .context("control-plane load_all_tenants failed")?;
+            for row in out.items() {
+                if let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) {
+                    if let Ok(rec) = serde_json::from_str::<TenantRecord>(json) {
+                        list.push(rec);
+                    }
+                }
+            }
+            match out.last_evaluated_key() {
+                Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
+                _ => break,
+            }
+        }
+        Ok(list)
+    }
+
+    /// Persists a batch of usage deltas to the control-plane ledger table.
+    pub async fn flush_usage_deltas(&self, deltas: &[UsageDelta]) -> Result<()> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        for d in deltas {
+            let json = serde_json::to_string(d)?;
+            self.client
+                .put_item()
+                .table_name(&self.table_name)
+                .item("pk", AttributeValue::S(format!("USAGE#{}", d.tenant_id)))
+                .item("sk", AttributeValue::S(format!("TS#{ts}")))
+                .item("delta_json", AttributeValue::S(json))
+                .send()
+                .await
+                .with_context(|| format!("flush_usage_deltas failed for {}", d.tenant_id))?;
+        }
+        Ok(())
+    }
+
+    pub async fn save_stack(&self, stack: &StackRecord) -> Result<()> {
+        self.put_meta(&format!("STACK#{}", stack.stack_id), "STACK", stack)
+            .await
+    }
+
+    pub async fn load_stack(&self, stack_id: &str) -> Result<Option<StackRecord>> {
+        self.load_json_item(&format!("STACK#{stack_id}"), "STACK")
+            .await
+    }
+
+    pub async fn delete_stack(&self, stack_id: &str) -> Result<()> {
+        self.client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(format!("STACK#{stack_id}")))
+            .key("sk", AttributeValue::S("STACK".to_string()))
+            .send()
+            .await
+            .context("control-plane delete_stack failed")?;
+        Ok(())
+    }
+
+    pub async fn load_all_stacks(&self) -> Result<Vec<StackRecord>> {
+        let mut list = Vec::new();
+        let mut last_key: Option<HashMap<String, AttributeValue>> = None;
+        loop {
+            let mut req = self
+                .client
+                .scan()
+                .table_name(&self.table_name)
+                .filter_expression("sk = :stack")
+                .expression_attribute_values(":stack", AttributeValue::S("STACK".to_string()));
+            if let Some(lek) = last_key {
+                req = req.set_exclusive_start_key(Some(lek));
+            }
+            let out = req
+                .send()
+                .await
+                .context("control-plane load_all_stacks failed")?;
+            for row in out.items() {
+                if let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) {
+                    if let Ok(rec) = serde_json::from_str::<StackRecord>(json) {
+                        list.push(rec);
+                    }
+                }
+            }
+            match out.last_evaluated_key() {
+                Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
+                _ => break,
+            }
+        }
+        Ok(list)
+    }
+
+    /// Atomically commits a `StackRecord`, all its `TenantRecord`s, any removed `TenantRecord`s,
+    /// and the owning `AccountRecord` in a single DynamoDB `TransactWriteItems` transaction.
+    pub async fn commit_stack_atomic(
+        &self,
+        stack: &StackRecord,
+        tenants_to_upsert: &[TenantRecord],
+        tenants_to_delete: &[String],
+        account: &AccountRecord,
+    ) -> Result<()> {
+        let mut tx_items: Vec<TransactWriteItem> = Vec::new();
+
+        // 1. Stack record
+        let mut stack_item = HashMap::new();
+        stack_item.insert(
+            "pk".into(),
+            AttributeValue::S(format!("STACK#{}", stack.stack_id)),
+        );
+        stack_item.insert("sk".into(), AttributeValue::S("STACK".to_string()));
+        stack_item.insert(
+            "record_json".into(),
+            AttributeValue::S(serde_json::to_string(stack)?),
+        );
+        tx_items.push(
+            TransactWriteItem::builder()
+                .put(
+                    Put::builder()
+                        .table_name(&self.table_name)
+                        .set_item(Some(stack_item))
+                        .build()?,
+                )
+                .build(),
+        );
+
+        // 2. Account record
+        let mut acc_item = HashMap::new();
+        acc_item.insert(
+            "pk".into(),
+            AttributeValue::S(format!("ACCOUNT#{}", account.account_id)),
+        );
+        acc_item.insert("sk".into(), AttributeValue::S("ACCOUNT".to_string()));
+        acc_item.insert(
+            "record_json".into(),
+            AttributeValue::S(serde_json::to_string(account)?),
+        );
+        tx_items.push(
+            TransactWriteItem::builder()
+                .put(
+                    Put::builder()
+                        .table_name(&self.table_name)
+                        .set_item(Some(acc_item))
+                        .build()?,
+                )
+                .build(),
+        );
+
+        // 3. Upserted service tenants + conditional DOMAIN#<host> uniqueness locks (SOLID-001)
+        for t in tenants_to_upsert {
+            let mut t_item = HashMap::new();
+            t_item.insert(
+                "pk".into(),
+                AttributeValue::S(format!("TENANT#{}", t.tenant_id)),
+            );
+            t_item.insert("sk".into(), AttributeValue::S("META".to_string()));
+            t_item.insert(
+                "record_json".into(),
+                AttributeValue::S(serde_json::to_string(t)?),
+            );
+            tx_items.push(
+                TransactWriteItem::builder()
+                    .put(
+                        Put::builder()
+                            .table_name(&self.table_name)
+                            .set_item(Some(t_item))
+                            .build()?,
+                    )
+                    .build(),
+            );
+            for dom in &t.domains {
+                let clean = dom.trim().trim_end_matches('.').to_ascii_lowercase();
+                if clean.is_empty() {
+                    continue;
+                }
+                let mut d_item = HashMap::new();
+                d_item.insert("pk".into(), AttributeValue::S(format!("DOMAIN#{clean}")));
+                d_item.insert("sk".into(), AttributeValue::S("LOCK".to_string()));
+                d_item.insert("tenant_id".into(), AttributeValue::S(t.tenant_id.clone()));
+                if let Some(org) = &t.owner_account_id {
+                    d_item.insert("org_id".into(), AttributeValue::S(org.clone()));
+                }
+                tx_items.push(
+                    TransactWriteItem::builder()
+                        .put(
+                            Put::builder()
+                                .table_name(&self.table_name)
+                                .set_item(Some(d_item))
+                                .condition_expression("attribute_not_exists(pk) OR tenant_id = :tid")
+                                .expression_attribute_values(
+                                    ":tid",
+                                    AttributeValue::S(t.tenant_id.clone()),
+                                )
+                                .build()?,
+                        )
+                        .build(),
+                );
+            }
+        }
+
+        // 4. Removed service tenants
+        for tid in tenants_to_delete {
+            tx_items.push(
+                TransactWriteItem::builder()
+                    .delete(
+                        Delete::builder()
+                            .table_name(&self.table_name)
+                            .key("pk", AttributeValue::S(format!("TENANT#{tid}")))
+                            .key("sk", AttributeValue::S("META".to_string()))
+                            .build()?,
+                    )
+                    .build(),
+            );
+        }
+
+        if tx_items.len() <= 100 {
+            self.client
+                .transact_write_items()
+                .set_transact_items(Some(tx_items))
+                .send()
+                .await
+                .context("control-plane commit_stack_atomic TransactWriteItems failed")?;
+        } else {
+            // Chunk fallback for extreme stacks > 98 services.
+            for t in tenants_to_upsert {
+                self.save_tenant(t).await?;
+            }
+            for tid in tenants_to_delete {
+                let _ = self
+                    .client
+                    .delete_item()
+                    .table_name(&self.table_name)
+                    .key("pk", AttributeValue::S(format!("TENANT#{tid}")))
+                    .key("sk", AttributeValue::S("META".to_string()))
+                    .send()
+                    .await;
+            }
+            self.save_account(account).await?;
+            self.save_stack(stack).await?;
+        }
+        Ok(())
+    }
+
+    /// Atomically deletes a `StackRecord`, all its service `TenantRecord`s, and updates `AccountRecord`.
+    pub async fn delete_stack_atomic(
+        &self,
+        stack_id: &str,
+        tenants_to_delete: &[String],
+        account: &AccountRecord,
+    ) -> Result<()> {
+        let mut tx_items: Vec<TransactWriteItem> = Vec::new();
+        tx_items.push(
+            TransactWriteItem::builder()
+                .delete(
+                    Delete::builder()
+                        .table_name(&self.table_name)
+                        .key("pk", AttributeValue::S(format!("STACK#{stack_id}")))
+                        .key("sk", AttributeValue::S("STACK".to_string()))
+                        .build()?,
+                )
+                .build(),
+        );
+        let mut acc_item = HashMap::new();
+        acc_item.insert(
+            "pk".into(),
+            AttributeValue::S(format!("ACCOUNT#{}", account.account_id)),
+        );
+        acc_item.insert("sk".into(), AttributeValue::S("ACCOUNT".to_string()));
+        acc_item.insert(
+            "record_json".into(),
+            AttributeValue::S(serde_json::to_string(account)?),
+        );
+        tx_items.push(
+            TransactWriteItem::builder()
+                .put(
+                    Put::builder()
+                        .table_name(&self.table_name)
+                        .set_item(Some(acc_item))
+                        .build()?,
+                )
+                .build(),
+        );
+        for tid in tenants_to_delete {
+            tx_items.push(
+                TransactWriteItem::builder()
+                    .delete(
+                        Delete::builder()
+                            .table_name(&self.table_name)
+                            .key("pk", AttributeValue::S(format!("TENANT#{tid}")))
+                            .key("sk", AttributeValue::S("META".to_string()))
+                            .build()?,
+                    )
+                    .build(),
+            );
+        }
+        if tx_items.len() <= 100 {
+            self.client
+                .transact_write_items()
+                .set_transact_items(Some(tx_items))
+                .send()
+                .await
+                .context("control-plane delete_stack_atomic TransactWriteItems failed")?;
+        } else {
+            for tid in tenants_to_delete {
+                let _ = self
+                    .client
+                    .delete_item()
+                    .table_name(&self.table_name)
+                    .key("pk", AttributeValue::S(format!("TENANT#{tid}")))
+                    .key("sk", AttributeValue::S("META".to_string()))
+                    .send()
+                    .await;
+            }
+            self.save_account(account).await?;
+            self.delete_stack(stack_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Atomically deletes a single `TenantRecord` and updates its owning `AccountRecord`.
+    pub async fn delete_tenant_atomic(
+        &self,
+        tenant_id: &str,
+        account: &AccountRecord,
+    ) -> Result<()> {
+        let mut acc_item = HashMap::new();
+        acc_item.insert(
+            "pk".into(),
+            AttributeValue::S(format!("ACCOUNT#{}", account.account_id)),
+        );
+        acc_item.insert("sk".into(), AttributeValue::S("ACCOUNT".to_string()));
+        acc_item.insert(
+            "record_json".into(),
+            AttributeValue::S(serde_json::to_string(account)?),
+        );
+        let tx_items = vec![
+            TransactWriteItem::builder()
+                .delete(
+                    Delete::builder()
+                        .table_name(&self.table_name)
+                        .key("pk", AttributeValue::S(format!("TENANT#{tenant_id}")))
+                        .key("sk", AttributeValue::S("META".to_string()))
+                        .build()?,
+                )
+                .build(),
+            TransactWriteItem::builder()
+                .put(
+                    Put::builder()
+                        .table_name(&self.table_name)
+                        .set_item(Some(acc_item))
+                        .build()?,
+                )
+                .build(),
+        ];
+        self.client
+            .transact_write_items()
+            .set_transact_items(Some(tx_items))
+            .send()
+            .await
+            .context("control-plane delete_tenant_atomic TransactWriteItems failed")?;
+        Ok(())
+    }
+
+    pub async fn save_account(&self, rec: &AccountRecord) -> Result<()> {
+        self.put_meta(&format!("ACCOUNT#{}", rec.account_id), "ACCOUNT", rec).await
+    }
+
+    /// O(1) direct `GetItem` lookup for an organisation `AccountRecord`.
+    pub async fn load_account(&self, account_id: &str) -> Result<Option<AccountRecord>> {
+        self.load_json_item::<AccountRecord>(&format!("ACCOUNT#{account_id}"), "ACCOUNT")
+            .await
+    }
+
+    pub async fn save_user(&self, user: &OrgUser) -> Result<()> {
+        self.put_meta(&format!("USER#{}", user.user_id), "USER", user).await
+    }
+
+    /// O(1) direct `GetItem` lookup for an `OrgUser`.
+    pub async fn load_user(&self, user_id: &str) -> Result<Option<OrgUser>> {
+        self.load_json_item::<OrgUser>(&format!("USER#{user_id}"), "USER")
+            .await
+    }
+
+    pub async fn save_invite(&self, inv: &PasskeyInvite) -> Result<()> {
+        self.put_meta(&format!("INVITE#{}", inv.token), "INVITE", inv).await
+    }
+
+    /// Atomically claims a globally unique DynamoDB lock item (`PK=DOMAIN#<host>`, `SK=LOCK`)
+    /// for `tenant_id` using `attribute_not_exists(pk) OR tenant_id = :tid` (SOLID-001).
+    /// Returns `Ok(true)` if acquired/owned by `tenant_id`, or `Ok(false)` on cross-tenant collision.
+    pub async fn acquire_domain_lock(
+        &self,
+        hostname: &str,
+        tenant_id: &str,
+        org_id: Option<&str>,
+    ) -> Result<bool> {
+        let clean = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+        let mut req = self
+            .client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(format!("DOMAIN#{clean}")))
+            .item("sk", AttributeValue::S("LOCK".to_string()))
+            .item("tenant_id", AttributeValue::S(tenant_id.to_string()))
+            .condition_expression("attribute_not_exists(pk) OR tenant_id = :tid")
+            .expression_attribute_values(":tid", AttributeValue::S(tenant_id.to_string()));
+        if let Some(org) = org_id {
+            req = req.item("org_id", AttributeValue::S(org.to_string()));
+        }
+        match req.send().await {
+            Ok(_) => Ok(true),
+            Err(e) if is_conditional_check_failed(&e) => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("acquire_domain_lock failed for {clean}")),
+        }
+    }
+
+    /// Releases a `DOMAIN#<host>` lock ONLY if owned by `tenant_id`.
+    pub async fn release_domain_lock(&self, hostname: &str, tenant_id: &str) -> Result<()> {
+        let clean = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+        let res = self
+            .client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(format!("DOMAIN#{clean}")))
+            .key("sk", AttributeValue::S("LOCK".to_string()))
+            .condition_expression("tenant_id = :tid")
+            .expression_attribute_values(":tid", AttributeValue::S(tenant_id.to_string()))
+            .send()
+            .await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) if is_conditional_check_failed(&e) => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("release_domain_lock failed for {clean}")),
+        }
+    }
+
+    pub async fn save_custom_hostname(&self, rec: &CustomHostnameRecord) -> Result<()> {
+        let clean = rec.hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.put_meta(&format!("CUSTOM_HOST#{clean}"), "CUSTOM_HOST", rec)
+            .await
+    }
+
+    pub async fn load_all_custom_hostnames(&self) -> Result<Vec<CustomHostnameRecord>> {
+        let mut list = Vec::new();
+        let mut last_key: Option<HashMap<String, AttributeValue>> = None;
+        loop {
+            let mut req = self
+                .client
+                .scan()
+                .table_name(&self.table_name)
+                .filter_expression("sk = :ch")
+                .expression_attribute_values(":ch", AttributeValue::S("CUSTOM_HOST".to_string()));
+            if let Some(lek) = last_key {
+                req = req.set_exclusive_start_key(Some(lek));
+            }
+            let out = req
+                .send()
+                .await
+                .context("control-plane load_all_custom_hostnames failed")?;
+            for row in out.items() {
+                if let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) {
+                    if let Ok(rec) = serde_json::from_str::<CustomHostnameRecord>(json) {
+                        list.push(rec);
+                    }
+                }
+            }
+            match out.last_evaluated_key() {
+                Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
+                _ => break,
+            }
+        }
+        Ok(list)
+    }
+
+    pub async fn save_credential(&self, cred: &PasskeyCredential) -> Result<()> {
+        self.put_meta(&format!("CRED#{}", cred.credential_id), "CRED", cred).await
+    }
+
+    /// Conditionally inserts a brand-new Passkey credential (`attribute_not_exists(pk)`) (SOLID-012).
+    /// Returns `Ok(true)` if created, `Ok(false)` if another user already owns `credential_id`.
+    pub async fn save_credential_unique(&self, cred: &PasskeyCredential) -> Result<bool> {
+        let res = self
+            .client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(format!("CRED#{}", cred.credential_id)))
+            .item("sk", AttributeValue::S("CRED".to_string()))
+            .item("record_json", AttributeValue::S(serde_json::to_string(cred)?))
+            .condition_expression("attribute_not_exists(pk)")
+            .send()
+            .await;
+        match res {
+            Ok(_) => Ok(true),
+            Err(e) if is_conditional_check_failed(&e) => Ok(false),
+            Err(e) => Err(e).context("control-plane save_credential_unique failed"),
+        }
+    }
+
+    /// O(1) direct `GetItem` lookup for a Passkey credential plus its owning user & organisation.
+    pub async fn load_credential_into_store(
+        &self,
+        cred_id: &str,
+        store: &AccountStore,
+    ) -> Result<bool> {
+        let Some(cred) = self
+            .load_json_item::<PasskeyCredential>(&format!("CRED#{cred_id}"), "CRED")
+            .await?
+        else {
+            return Ok(false);
+        };
+        let org_id = cred.account_id.clone();
+        let user_id = cred.user_id.clone();
+        store.upsert_credential(cred);
+        if let Some(org) = self
+            .load_json_item::<AccountRecord>(&format!("ACCOUNT#{org_id}"), "ACCOUNT")
+            .await?
+        {
+            store.upsert_account(org);
+        }
+        if let Some(user) = self
+            .load_json_item::<OrgUser>(&format!("USER#{user_id}"), "USER")
+            .await?
+        {
+            store.upsert_user(user);
+        }
+        Ok(true)
+    }
+
+    /// Atomically claims `STRIPE_EVENT#<event_id>` AND credits `ACCOUNT#<account_id>` in a single
+    /// DynamoDB `TransactWriteItems` with optimistic concurrency (`record_json = :expected_json`)
+    /// so:
+    /// - Cold replicas always hydrate the target account from DynamoDB BEFORE claiming the event
+    ///   (never losing paid credits on a cold replica or transient DB failure).
+    /// - Concurrent webhooks/updates against the same org retry CAS cleanly with ZERO lost updates.
+    /// - Duplicate deliveries cancel on Item 0 (`STRIPE_EVENT#`) and return `StripeApplyOutcome::Duplicate`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_stripe_credit_atomic(
+        &self,
+        event_id: &str,
+        account_id: &str,
+        add_app_slots: u32,
+        add_microcents: u64,
+        stripe_customer_id: Option<&str>,
+        ttl_epoch_s: u64,
+    ) -> Result<StripeApplyOutcome> {
+        const MAX_CAS_RETRIES: usize = 6;
+        let acc_pk = format!("ACCOUNT#{account_id}");
+        let evt_pk = format!("STRIPE_EVENT#{event_id}");
+
+        for attempt in 0..MAX_CAS_RETRIES {
+            // 1. Read exact raw `record_json` for `ACCOUNT#<account_id>` BEFORE claiming `STRIPE_EVENT#`.
+            let out = self
+                .client
+                .get_item()
+                .table_name(&self.table_name)
+                .key("pk", AttributeValue::S(acc_pk.clone()))
+                .key("sk", AttributeValue::S("ACCOUNT".to_string()))
+                .consistent_read(true)
+                .send()
+                .await
+                .with_context(|| format!("load ACCOUNT#{account_id} before Stripe credit failed"))?;
+
+            let Some(row) = out.item() else {
+                return Ok(StripeApplyOutcome::AccountNotFound);
+            };
+            let Some(Ok(expected_json)) = row.get("record_json").map(|v| v.as_s()) else {
+                return Ok(StripeApplyOutcome::AccountNotFound);
+            };
+            let expected_json = expected_json.clone();
+            let mut updated: AccountRecord = serde_json::from_str(&expected_json)
+                .with_context(|| format!("invalid AccountRecord JSON for {account_id}"))?;
+
+            if add_app_slots > 0 {
+                updated.paid_app_slots = updated.paid_app_slots.saturating_add(add_app_slots);
+                updated.billing_mode = BillingMode::BaseApps;
+            }
+            if add_microcents > 0 {
+                updated.prepaid_microcents =
+                    updated.prepaid_microcents.saturating_add(add_microcents);
+            }
+            if let Some(cid) = stripe_customer_id {
+                updated.stripe_customer_id = Some(cid.to_string());
+            }
+            let new_json = serde_json::to_string(&updated)?;
+
+            // 2. Single atomic `TransactWriteItems`:
+            //    Item 0: Put STRIPE_EVENT#<id> if not exists (exactly-once dedup).
+            //    Item 1: Put ACCOUNT#<id> conditioned on exact prior `record_json` (CAS prevents lost updates!).
+            let mut evt_item = HashMap::new();
+            evt_item.insert("pk".into(), AttributeValue::S(evt_pk.clone()));
+            evt_item.insert("sk".into(), AttributeValue::S("EVENT".to_string()));
+            evt_item.insert("account_id".into(), AttributeValue::S(account_id.to_string()));
+            evt_item.insert("ttl".into(), AttributeValue::N(ttl_epoch_s.to_string()));
+
+            let mut acc_item = HashMap::new();
+            acc_item.insert("pk".into(), AttributeValue::S(acc_pk.clone()));
+            acc_item.insert("sk".into(), AttributeValue::S("ACCOUNT".to_string()));
+            acc_item.insert("record_json".into(), AttributeValue::S(new_json));
+
+            let tx_items = vec![
+                TransactWriteItem::builder()
+                    .put(
+                        Put::builder()
+                            .table_name(&self.table_name)
+                            .set_item(Some(evt_item))
+                            .condition_expression("attribute_not_exists(pk)")
+                            .build()?,
+                    )
+                    .build(),
+                TransactWriteItem::builder()
+                    .put(
+                        Put::builder()
+                            .table_name(&self.table_name)
+                            .set_item(Some(acc_item))
+                            .condition_expression(
+                                "attribute_exists(pk) AND record_json = :expected_json",
+                            )
+                            .expression_attribute_values(
+                                ":expected_json",
+                                AttributeValue::S(expected_json),
+                            )
+                            .build()?,
+                    )
+                    .build(),
+            ];
+
+            match self
+                .client
+                .transact_write_items()
+                .set_transact_items(Some(tx_items))
+                .send()
+                .await
+            {
+                Ok(_) => return Ok(StripeApplyOutcome::Applied(updated)),
+                Err(sdk_err) => {
+                    if let Some(
+                        aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::TransactionCanceledException(tce),
+                    ) = sdk_err.as_service_error()
+                    {
+                        let reasons = tce.cancellation_reasons();
+                        let evt_failed = reasons
+                            .first()
+                            .and_then(|r| r.code())
+                            .map(|c| c == "ConditionalCheckFailed")
+                            .unwrap_or(false);
+                        if evt_failed {
+                            return Ok(StripeApplyOutcome::Duplicate);
+                        }
+                        let acc_failed = reasons
+                            .get(1)
+                            .and_then(|r| r.code())
+                            .map(|c| c == "ConditionalCheckFailed")
+                            .unwrap_or(false);
+                        if acc_failed && attempt + 1 < MAX_CAS_RETRIES {
+                            continue;
+                        }
+                    }
+                    return Err(sdk_err).context("control-plane apply_stripe_credit_atomic failed");
+                }
+            }
+        }
+        anyhow::bail!("apply_stripe_credit_atomic exceeded CAS retries for {account_id}")
+    }
+
+    /// Atomically claims a Stripe webhook event ID across all ECS replicas (`SOLID-013`).
+    /// Returns `Ok(true)` if newly claimed, `Ok(false)` if already processed on ANY replica.
+    pub async fn claim_stripe_event_atomic(
+        &self,
+        event_id: &str,
+        ttl_epoch_s: u64,
+    ) -> Result<bool> {
+        let res = self
+            .client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(format!("STRIPE_EVENT#{event_id}")))
+            .item("sk", AttributeValue::S("EVENT".to_string()))
+            .item("ttl", AttributeValue::N(ttl_epoch_s.to_string()))
+            .condition_expression("attribute_not_exists(pk)")
+            .send()
+            .await;
+        match res {
+            Ok(_) => Ok(true),
+            Err(e) if is_conditional_check_failed(&e) => Ok(false),
+            Err(e) => Err(e).context("control-plane claim_stripe_event_atomic failed"),
+        }
+    }
+
+    /// Atomically consumes a deploy upload ticket nonce across all ECS replicas (`SOLID-019`).
+    /// Returns `Ok(true)` if newly consumed, `Ok(false)` if already used on ANY replica.
+    pub async fn consume_upload_ticket_atomic(
+        &self,
+        nonce: &str,
+        expires_at_epoch_s: u64,
+    ) -> Result<bool> {
+        let res = self
+            .client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(format!("UPLOAD_TICKET#{nonce}")))
+            .item("sk", AttributeValue::S("USED".to_string()))
+            .item(
+                "ttl",
+                AttributeValue::N(expires_at_epoch_s.saturating_add(300).to_string()),
+            )
+            .condition_expression("attribute_not_exists(pk)")
+            .send()
+            .await;
+        match res {
+            Ok(_) => Ok(true),
+            Err(e) if is_conditional_check_failed(&e) => Ok(false),
+            Err(e) => Err(e).context("control-plane consume_upload_ticket_atomic failed"),
+        }
+    }
+
+    pub async fn delete_credential(&self, cred_id: &str) -> Result<()> {
+        let _ = self
+            .client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(format!("CRED#{cred_id}")))
+            .key("sk", AttributeValue::S("CRED".to_string()))
+            .send()
+            .await;
+        Ok(())
+    }
+
+    pub async fn save_mcp_token(&self, tok: &McpTokenRecord) -> Result<()> {
+        self.put_meta(&format!("MCPTOKEN#{}", tok.token_sha256), "MCPTOKEN", tok).await
+    }
+
+    pub async fn save_session(&self, sess: &SessionRecord) -> Result<()> {
+        self.put_meta(&format!("SESSION#{}", sess.token_sha256), "SESSION", sess).await
+    }
+
+    pub async fn delete_session(&self, token_sha256: &str) -> Result<()> {
+        let _ = self
+            .client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(format!("SESSION#{token_sha256}")))
+            .key("sk", AttributeValue::S("SESSION".to_string()))
+            .send()
+            .await;
+        Ok(())
+    }
+
+    pub async fn save_json_item<T: serde::Serialize>(&self, pk: &str, sk: &str, val: &T) -> Result<()> {
+        self.put_meta(pk, sk, val).await
+    }
+
+    /// Stores a JSON item with a DynamoDB TTL epoch-seconds attribute (`ttl`) for automatic expiry.
+    pub async fn save_json_item_with_ttl<T: serde::Serialize>(
+        &self,
+        pk: &str,
+        sk: &str,
+        val: &T,
+        ttl_epoch_s: u64,
+    ) -> Result<()> {
+        self.client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(pk.to_string()))
+            .item("sk", AttributeValue::S(sk.to_string()))
+            .item("record_json", AttributeValue::S(serde_json::to_string(val)?))
+            .item("ttl", AttributeValue::N(ttl_epoch_s.to_string()))
+            .send()
+            .await
+            .with_context(|| format!("control-plane save_json_item_with_ttl {pk}/{sk} failed"))?;
+        Ok(())
+    }
+
+    /// Atomically deletes and returns a single-use item via DynamoDB conditional `DeleteItem`
+    /// (`attribute_exists(pk)`, `ReturnValue::AllOld`). Guarantees single-use across all ECS
+    /// replicas for OAuth authorization codes (`SOLID-002`) and WebAuthn challenges (`SOLID-012`).
+    pub async fn consume_json_item_atomic<T: serde::de::DeserializeOwned>(
+        &self,
+        pk: &str,
+        sk: &str,
+    ) -> Result<Option<T>> {
+        let res = self
+            .client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(pk.to_string()))
+            .key("sk", AttributeValue::S(sk.to_string()))
+            .condition_expression("attribute_exists(pk)")
+            .return_values(ReturnValue::AllOld)
+            .send()
+            .await;
+        match res {
+            Ok(out) => {
+                let Some(attrs) = out.attributes() else {
+                    return Ok(None);
+                };
+                let Some(Ok(json)) = attrs.get("record_json").map(|v| v.as_s()) else {
+                    return Ok(None);
+                };
+                Ok(Some(serde_json::from_str::<T>(json)?))
+            }
+            Err(e) if is_conditional_check_failed(&e) => Ok(None),
+            Err(e) => Err(e)
+                .with_context(|| format!("control-plane consume_json_item_atomic {pk}/{sk} failed")),
+        }
+    }
+
+    pub async fn delete_json_item(&self, pk: &str, sk: &str) -> Result<()> {
+        let _ = self
+            .client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(pk.to_string()))
+            .key("sk", AttributeValue::S(sk.to_string()))
+            .send()
+            .await;
+        Ok(())
+    }
+
+    pub async fn load_json_item<T: serde::de::DeserializeOwned>(
+        &self,
+        pk: &str,
+        sk: &str,
+    ) -> Result<Option<T>> {
+        let out = self
+            .client
+            .get_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(pk.to_string()))
+            .key("sk", AttributeValue::S(sk.to_string()))
+            .send()
+            .await
+            .with_context(|| format!("control-plane load_json_item {pk}/{sk} failed"))?;
+        let Some(row) = out.item() else {
+            return Ok(None);
+        };
+        let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_str::<T>(json)?))
+    }
+
+    async fn put_meta<T: serde::Serialize>(&self, pk: &str, sk: &str, val: &T) -> Result<()> {
+        self.client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(pk.to_string()))
+            .item("sk", AttributeValue::S(sk.to_string()))
+            .item("record_json", AttributeValue::S(serde_json::to_string(val)?))
+            .send()
+            .await
+            .with_context(|| format!("control-plane put_meta {pk}/{sk} failed"))?;
+        Ok(())
+    }
+
+    /// O(1) direct `GetItem` lookup for an MCP bearer token plus its owning user & organisation.
+    pub async fn load_mcp_token_into_store(
+        &self,
+        token_sha256: &str,
+        store: &AccountStore,
+    ) -> Result<bool> {
+        let Some(tok) = self
+            .load_json_item::<McpTokenRecord>(&format!("MCPTOKEN#{token_sha256}"), "MCPTOKEN")
+            .await?
+        else {
+            return Ok(false);
+        };
+        let org_id = tok.account_id.clone();
+        let user_id = tok.user_id.clone();
+        store.upsert_mcp_token(tok);
+        if let Some(org) = self
+            .load_json_item::<AccountRecord>(&format!("ACCOUNT#{org_id}"), "ACCOUNT")
+            .await?
+        {
+            store.upsert_account(org);
+        }
+        if let Some(user) = self
+            .load_json_item::<OrgUser>(&format!("USER#{user_id}"), "USER")
+            .await?
+        {
+            store.upsert_user(user);
+        }
+        Ok(true)
+    }
+
+    /// O(1) direct `GetItem` lookup for a Passkey session plus its owning user & organisation.
+    pub async fn load_session_into_store(
+        &self,
+        token_sha256: &str,
+        store: &AccountStore,
+    ) -> Result<bool> {
+        let Some(sess) = self
+            .load_json_item::<SessionRecord>(&format!("SESSION#{token_sha256}"), "SESSION")
+            .await?
+        else {
+            return Ok(false);
+        };
+        let org_id = sess.org_id.clone();
+        let user_id = sess.user_id.clone();
+        store.insert_session(sess);
+        if let Some(org) = self
+            .load_json_item::<AccountRecord>(&format!("ACCOUNT#{org_id}"), "ACCOUNT")
+            .await?
+        {
+            store.upsert_account(org);
+        }
+        if let Some(user) = self
+            .load_json_item::<OrgUser>(&format!("USER#{user_id}"), "USER")
+            .await?
+        {
+            store.upsert_user(user);
+        }
+        Ok(true)
+    }
+
+    /// Loads all Organisations, Users, Invites, Passkey Credentials, Sessions, and MCP tokens
+    /// across all DynamoDB scan pages (paginating via `LastEvaluatedKey`).
+    pub async fn hydrate_account_store(&self, store: &AccountStore) -> Result<()> {
+        let mut last_key: Option<HashMap<String, AttributeValue>> = None;
+        loop {
+            let mut req = self
+                .client
+                .scan()
+                .table_name(&self.table_name)
+                .filter_expression("sk IN (:a, :u, :i, :c, :m, :s)")
+                .expression_attribute_values(":a", AttributeValue::S("ACCOUNT".to_string()))
+                .expression_attribute_values(":u", AttributeValue::S("USER".to_string()))
+                .expression_attribute_values(":i", AttributeValue::S("INVITE".to_string()))
+                .expression_attribute_values(":c", AttributeValue::S("CRED".to_string()))
+                .expression_attribute_values(":m", AttributeValue::S("MCPTOKEN".to_string()))
+                .expression_attribute_values(":s", AttributeValue::S("SESSION".to_string()));
+            if let Some(lek) = last_key {
+                req = req.set_exclusive_start_key(Some(lek));
+            }
+            let out = req
+                .send()
+                .await
+                .context("control-plane hydrate_account_store failed")?;
+            for row in out.items() {
+                let sk = row.get("sk").and_then(|v| v.as_s().ok()).map(|s| s.as_str());
+                let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) else {
+                    continue;
+                };
+                match sk {
+                    Some("ACCOUNT") => {
+                        if let Ok(rec) = serde_json::from_str::<AccountRecord>(json) {
+                            store.upsert_account(rec);
+                        }
+                    }
+                    Some("USER") => {
+                        if let Ok(rec) = serde_json::from_str::<OrgUser>(json) {
+                            store.upsert_user(rec);
+                        }
+                    }
+                    Some("INVITE") => {
+                        if let Ok(rec) = serde_json::from_str::<PasskeyInvite>(json) {
+                            store.upsert_invite(rec);
+                        }
+                    }
+                    Some("CRED") => {
+                        if let Ok(rec) = serde_json::from_str::<PasskeyCredential>(json) {
+                            store.upsert_credential(rec);
+                        }
+                    }
+                    Some("MCPTOKEN") => {
+                        if let Ok(rec) = serde_json::from_str::<McpTokenRecord>(json) {
+                            store.upsert_mcp_token(rec);
+                        }
+                    }
+                    Some("SESSION") => {
+                        if let Ok(rec) = serde_json::from_str::<SessionRecord>(json) {
+                            store.insert_session(rec);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match out.last_evaluated_key() {
+                Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers or refreshes a `solid-daemon` ECS replica's private VPC URL in the
+    /// cross-replica WebSocket mesh registry (`pk = "WS_MESH#PEERS"`, `sk = replica_id`).
+    pub async fn upsert_ws_mesh_peer(
+        &self,
+        replica_id: &str,
+        peer_url: &str,
+        updated_at_ms: u64,
+    ) -> Result<()> {
+        self.client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S("WS_MESH#PEERS".to_string()))
+            .item("sk", AttributeValue::S(replica_id.to_string()))
+            .item("peer_url", AttributeValue::S(peer_url.to_string()))
+            .item("updated_at_ms", AttributeValue::N(updated_at_ms.to_string()))
+            .send()
+            .await
+            .context("control-plane upsert_ws_mesh_peer failed")?;
+        Ok(())
+    }
+
+    /// Removes a draining `solid-daemon` replica from the WebSocket mesh registry.
+    pub async fn delete_ws_mesh_peer(&self, replica_id: &str) -> Result<()> {
+        self.client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S("WS_MESH#PEERS".to_string()))
+            .key("sk", AttributeValue::S(replica_id.to_string()))
+            .send()
+            .await
+            .context("control-plane delete_ws_mesh_peer failed")?;
+        Ok(())
+    }
+
+    /// Lists all active `solid-daemon` replicas whose heartbeat is within `max_age_ms`.
+    pub async fn list_ws_mesh_peers(
+        &self,
+        max_age_ms: u64,
+        now_ms: u64,
+    ) -> Result<Vec<(String, String)>> {
+        let out = self
+            .client
+            .query()
+            .table_name(&self.table_name)
+            .key_condition_expression("pk = :pk")
+            .expression_attribute_values(":pk", AttributeValue::S("WS_MESH#PEERS".to_string()))
+            .send()
+            .await
+            .context("control-plane list_ws_mesh_peers failed")?;
+        let mut peers = Vec::new();
+        for row in out.items() {
+            let Some(Ok(replica_id)) = row.get("sk").map(|v| v.as_s()) else {
+                continue;
+            };
+            let Some(Ok(url)) = row.get("peer_url").map(|v| v.as_s()) else {
+                continue;
+            };
+            let updated_ms: u64 = row
+                .get("updated_at_ms")
+                .and_then(|v| v.as_n().ok())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if now_ms.saturating_sub(updated_ms) <= max_age_ms {
+                peers.push((replica_id.clone(), url.clone()));
+            }
+        }
+        Ok(peers)
+    }
+}

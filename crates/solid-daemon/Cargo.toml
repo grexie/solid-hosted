@@ -1,0 +1,54 @@
+[package]
+name = "solid-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "solid-daemon"
+path = "src/main.rs"
+
+[dependencies]
+solid-core.workspace = true
+solid-pkg.workspace = true
+solid-compiler.workspace = true
+solid-db.workspace = true
+solid-crypto.workspace = true
+solid-onnx.workspace = true
+solid-ui.workspace = true
+ed25519-dalek = "2"
+solid-hosted-common.workspace = true
+solid-hosted-s3.workspace = true
+solid-hosted-dynamodb.workspace = true
+solid-hosted-egress.workspace = true
+solid-storage.workspace = true
+solid-vnet.workspace = true
+base64 = "0.22"
+getrandom = "0.2"
+hmac = "0.12"
+p256 = { version = "0.13", features = ["ecdsa"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots = "1.0"
+wasmtime.workspace = true
+wasmtime-wasi-http.workspace = true
+aws-config.workspace = true
+aws-sdk-s3.workspace = true
+aws-sdk-dynamodb.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+lru.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

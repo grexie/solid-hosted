@@ -1,0 +1,32 @@
+[package]
+name = "solid-vnet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "solid-vnet"
+path = "src/main.rs"
+
+[dependencies]
+solid-core.workspace = true
+solid-pkg.workspace = true
+solid-hosted-common.workspace = true
+solid-hosted-dynamodb.workspace = true
+solid-hosted-egress.workspace = true
+aws-config.workspace = true
+aws-sdk-dynamodb.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

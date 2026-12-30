@@ -1,0 +1,98 @@
+package solid:supervisor@0.1.0;
+
+interface control {
+    enum worker-state {
+        running,
+        completed,
+        out-of-fuel,
+        timed-out,
+        cancelled,
+        trapped,
+    }
+
+    record worker-status {
+        state: worker-state,
+        fuel-consumed: option<u64>,
+        elapsed-ms: u64,
+        error: option<string>,
+    }
+
+    record worker-spec {
+        module-name: string,
+        args: list<string>,
+        fuel: option<u64>,
+        timeout-ms: option<u64>,
+        max-memory-bytes: option<u64>,
+    }
+
+    /// Spawn a child worker component instance on a host-managed Tokio task.
+    spawn: func(spec: worker-spec) -> result<u64, string>;
+
+    /// Repeatedly spawn a child worker on a fixed interval (milliseconds).
+    spawn-interval: func(spec: worker-spec, interval-ms: u64) -> result<u64, string>;
+
+    /// Dynamically add fuel to a running worker.
+    add-fuel: func(worker-id: u64, delta: u64) -> result<_, string>;
+
+    /// Dynamically update the wall-clock deadline (in milliseconds from now) for a worker.
+    set-deadline: func(worker-id: u64, timeout-ms: u64) -> result<_, string>;
+
+    /// Cancel a running worker or interval handle.
+    cancel: func(worker-id: u64) -> result<_, string>;
+
+    /// Query the current status of a worker.
+    status: func(worker-id: u64) -> result<worker-status, string>;
+
+    /// Send an IPC message from the supervisor to a child worker.
+    send-message: func(worker-id: u64, payload: list<u8>) -> result<_, string>;
+
+    /// Receive the next IPC message from a child worker (non-blocking).
+    recv-message: func(worker-id: u64) -> result<option<list<u8>>, string>;
+}
+
+interface loader {
+    record vfs-mount-info {
+        target: string,
+        readonly: bool,
+        file-count: u32,
+        files: list<string>,
+    }
+
+    record solid-inspection {
+        name: string,
+        is-bundle: bool,
+        entrypoints: list<string>,
+        modules: list<string>,
+        manifest-toml: option<string>,
+        vfs-mounts: list<vfs-mount-info>,
+        signed: bool,
+    }
+
+    record execute-solid-options {
+        args: list<string>,
+        fuel: option<u64>,
+        timeout-ms: option<u64>,
+        max-memory-bytes: option<u64>,
+        allow-network: bool,
+        expose-embedded-vfs: bool,
+        expose-vfs-targets: option<list<string>>,
+    }
+
+    /// Load a .solid artifact or multi-VFS bundle from the supervisor's own filesystem.
+    load-solid: func(path: string) -> result<u64, string>;
+
+    /// Inspect entrypoints, solid.toml manifest, embedded VFS mounts, and signature metadata.
+    inspect-solid: func(solid-id: u64) -> result<solid-inspection, string>;
+
+    /// Execute a loaded .solid file with explicit permissions and optional embedded VFS exposure.
+    execute-solid: func(solid-id: u64, opts: execute-solid-options) -> result<u64, string>;
+}
+
+world supervisor {
+    import control;
+}
+
+world supervisor-loader {
+    import control;
+    import loader;
+}

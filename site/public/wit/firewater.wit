@@ -1,0 +1,66 @@
+package solid:pinot@0.1.0;
+
+interface firewater {
+    /// Target Pinot Firewater non-autoregressive model sizes.
+    enum firewater-size {
+        m100,
+        m500,
+        m1500,
+    }
+
+    /// Weight quantization format inside a Firewater bottle.
+    enum firewater-quant {
+        q4,
+        float16,
+        float32,
+    }
+
+    /// Metadata describing a Pinot Firewater decision model.
+    record firewater-info {
+        id: string,
+        size: firewater-size,
+        vintage: string,
+        params-millions: u32,
+        approx-q4-mb: u32,
+        quantization: firewater-quant,
+        max-context-tokens: u32,
+        calibration-temperature: f32,
+        sha256: string,
+    }
+
+    /// Strongly-typed proposition input for `score-propositions`.
+    record named-proposition {
+        key: string,
+        question: string,
+    }
+
+    /// Calibrated probability output in [0.0, 1.0] for one named proposition.
+    record scored-proposition {
+        key: string,
+        probability: f64,
+    }
+
+    /// List the three canonical Pinot Firewater sizes (100M, 500M, 1.5B) plus locally installed bottles.
+    list-models: func() -> list<firewater-info>;
+
+    /// Load a SHA-256-verified Firewater bottle by ID (from NativeAssetRegistry or local Cellar).
+    load-model: func(model-id: string) -> result<u64, string>;
+
+    /// Release a loaded Firewater model handle.
+    unload-model: func(handle: u64) -> result<_, string>;
+
+    /// Single-forward-pass non-autoregressive scoring over arbitrary JSON.
+    /// Accepts BOTH:
+    /// - Flat shorthand: `{"context": <any JSON>, "questions": {"k": "proposition?"}}` -> `{"k": 0.998}`
+    /// - TypeSafe Jev-style System One: `{"state": <any JSON>, "questions": {"k": {"type": "noul"|"choice"|"score", ...}}}`
+    ///   -> `{"model": ..., "answers": {...}, "usage": {"input_tokens": N, "output_tokens": 0}}`
+    score-json: func(handle: u64, request-json: string) -> result<string, string>;
+
+    /// Typed fast-path scoring for independent binary propositions over a shared JSON context
+    /// (available cleanly to all 22 Solid language frontends).
+    score-propositions: func(handle: u64, context-json: string, propositions: list<named-proposition>) -> result<list<scored-proposition>, string>;
+}
+
+world firewater-host {
+    import firewater;
+}

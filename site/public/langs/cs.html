@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>C# (`solid build --cs`) · Solid</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Solid Runtime">
+  <meta property="og:title" content="C# (`solid build --cs`) · Solid">
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <link rel="alternate" type="text/markdown" href="/langs/cs.md?raw=1">
+  <link rel="stylesheet" href="/styles.css?v=20261224c">
+  <link rel="stylesheet" href="/reader.css?v=20261224d">
+  <script defer src="/lang-runner.js"></script>
+</head>
+<body class="reader">
+  <a class="skip" href="#article">Skip to content</a>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
+        <span>Solid</span>
+      </a>
+      <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="raw" href="/langs/cs.md?raw=1" type="text/markdown">
+        <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
+        <span>View </span>Markdown
+      </a>
+    </div>
+    <div class="progress" aria-hidden="true"></div>
+  </header>
+  <main>
+    <div class="mast">
+      <div class="measure">
+        <div class="identity">
+          <strong>SOL-CS</strong>
+          <span class="status">Embedded Pure Rust · Zero LLVM</span>
+          <span class="category">.NET SDK · *.csproj</span>
+        </div>
+        <h1>C# (<code>solid build --cs</code>)</h1>
+        <div class="seal" aria-hidden="true">
+          <svg viewBox="0 0 260 260" fill="none">
+            <circle cx="130" cy="130" r="118" stroke="#2997ff" stroke-opacity=".24" stroke-dasharray="2 7"/>
+            <circle cx="130" cy="130" r="92" stroke="#64d2ff" stroke-opacity=".35"/>
+            <polygon points="130,38 208,83 208,177 130,222 52,177 52,83" stroke="#2997ff" stroke-width="1.6" stroke-opacity=".65" fill="rgba(0,113,227,0.10)"/>
+            <polygon points="130,68 182,98 182,162 130,192 78,162 78,98" stroke="#64d2ff" stroke-width="1.4" stroke-opacity=".8" fill="rgba(41,151,255,0.16)"/>
+            <circle cx="130" cy="130" r="14" fill="#64d2ff" fill-opacity=".85"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+    <div class="measure layout">
+      <aside>
+        <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#packaging-standard-csproj">Packaging Standard (*.csproj)</a><a href="#type-mapping">Type Mapping</a><a href="#cli-usage">CLI Usage</a><a href="#runnable-examples">Runnable Examples</a><a href="#differences-from-official-c-dotnet-roslyn-clr">Differences from Official C# (dotnet / Roslyn + CLR)</a></nav></details>
+        <div class="aside-links"><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
+      </aside>
+      <article id="article">
+        <dl class="metadata"><dt>CLI Flag</dt><dd><code>--cs</code> (alias <code>--csharp</code>)</dd><dt>Packaging Standard</dt><dd>Modern SDK-style <code>*.csproj</code> (<code>&lt;AssemblyName&gt;</code>, <code>&lt;ProjectReference&gt;</code>, implicit <code>**/*.cs</code> glob)</dd><dt>Solid Manifest Integration</dt><dd>Sibling <code>solid.toml</code> in project root</dd><dt>Compiler Backend</dt><dd>Pure-Rust Solid frontend -&gt; Canonical <code>IrProgram</code> -&gt; Compact WASI P2 (Zero .NET CLR / Mono)</dd><dt>Browser Wasm Compiler</dt><dd><code>/compilers/solid-cs.wasm</code> (lazy-loaded on demand)</dd></dl>
+<h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
+<p>Solid&#x27;s <code>--cs</code> compiler reads modern SDK-style <code>*.csproj</code> projects, follows <code>&lt;ProjectReference&gt;</code> dependencies, and compiles C# classes, methods, <code>$&quot;...&quot;</code> interpolated strings, arrays, and <code>Console.WriteLine</code> directly into compact WASI Preview 2 components — with zero .NET CLR or Mono Wasm runtime overhead.</p>
+<h2 id="packaging-standard-csproj">Packaging Standard (<code>*.csproj</code>)<a class="anchor" href="#packaging-standard-csproj" aria-label="Link to Packaging Standard (`*.csproj`)">#</a></h2>
+<div class="listing"><div class="tools"><span>xml</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>&lt;Project Sdk=&quot;Microsoft.NET.Sdk&quot;&gt;
+  &lt;PropertyGroup&gt;
+    &lt;OutputType&gt;Exe&lt;/OutputType&gt;
+    &lt;TargetFramework&gt;net9.0&lt;/TargetFramework&gt;
+    &lt;AssemblyName&gt;invoice-worker&lt;/AssemblyName&gt;
+  &lt;/PropertyGroup&gt;
+  &lt;ItemGroup&gt;
+    &lt;ProjectReference Include=&quot;../Shared/Shared.csproj&quot; /&gt;
+  &lt;/ItemGroup&gt;
+&lt;/Project&gt;</code></pre></div>
+<h2 id="type-mapping">Type Mapping<a class="anchor" href="#type-mapping" aria-label="Link to Type Mapping">#</a></h2>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>C# Type</th><th>Solid Canonical IR (<code>IrType</code>)</th><th>Wasm Representation</th></tr></thead><tbody><tr><td><code>double</code>, <code>float</code>, <code>decimal</code></td><td><code>IrType::Number</code></td><td><code>f64</code></td></tr><tr><td><code>long</code>, <code>ulong</code></td><td><code>IrType::BigInt</code></td><td><code>i64</code></td></tr><tr><td><code>int</code>, <code>uint</code>, <code>short</code>, <code>byte</code></td><td><code>IrType::Int32</code></td><td><code>i32</code></td></tr><tr><td><code>bool</code></td><td><code>IrType::Boolean</code></td><td><code>i32</code></td></tr><tr><td><code>string</code></td><td><code>IrType::String</code></td><td>UTF-8 heap ptr (<code>i32</code>)</td></tr><tr><td><code>T[]</code>, <code>List&lt;T&gt;</code></td><td><code>IrType::Array(T)</code></td><td>Contiguous typed array (<code>i32</code>)</td></tr><tr><td><code>class</code> / <code>struct</code> / <code>record</code></td><td><code>IrType::Class</code></td><td>Deterministic struct + methods</td></tr></tbody></table></div>
+<h2 id="cli-usage">CLI Usage<a class="anchor" href="#cli-usage" aria-label="Link to CLI Usage">#</a></h2>
+<div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>solid build --cs . -o invoice-worker.solid
+solid run --cs .</code></pre></div>
+<h2 id="runnable-examples">Runnable Examples<a class="anchor" href="#runnable-examples" aria-label="Link to Runnable Examples">#</a></h2>
+<div class="runnable-card" data-lang="cs"><div class="tools"><span>Program.cs · <strong>cs</strong></span><div class="tools-actions"><button type="button" class="btn-run-wasm">Run in Browser (Wasm)</button><button type="button" class="btn-run-sandbox">Run in Metered Sandbox</button><button type="button" class="btn-reset">Reset</button><button type="button" class="btn-copy">Copy</button></div></div><textarea class="runnable-editor" spellcheck="false" aria-label="Editable cs example">using System;
+
+public class Invoice {
+    public double Subtotal;
+    public double TaxRate;
+
+    public double Total() {
+        return Subtotal * (1.0 + TaxRate);
+    }
+}
+
+public class Program {
+    public static void Main(string[] args) {
+        Invoice inv = new Invoice();
+        inv.Subtotal = 240.0;
+        inv.TaxRate = 0.08;
+        Console.WriteLine($&quot;Subtotal: {inv.Subtotal}&quot;);
+        Console.WriteLine($&quot;Total with tax: {inv.Total()}&quot;);
+    }
+}</textarea><div class="runnable-output" hidden><div class="runnable-meta"></div><pre class="runnable-console"></pre></div></div>
+<h2 id="differences-from-official-c-dotnet-roslyn-clr">Differences from Official C# (<code>dotnet</code> / Roslyn + CLR)<a class="anchor" href="#differences-from-official-c-dotnet-roslyn-clr" aria-label="Link to Differences from Official C# (`dotnet` / Roslyn + CLR)">#</a></h2>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Aspect</th><th>Official .NET (<code>dotnet</code>)</th><th>Solid <code>--cs</code></th></tr></thead><tbody><tr><td>Runtime</td><td>Ships CLR / Mono Wasm (~2–20 MB)</td><td>Ahead-of-time compact Wasm (a few KiB)</td></tr><tr><td><code>dynamic</code> keyword &amp; reflection</td><td>Runtime DLR / reflection</td><td>Disallowed — strictly static types</td></tr><tr><td>Async/Task thread pool</td><td>CLR <code>ThreadPool</code></td><td>Single-threaded deterministic WASI P2 workers</td></tr><tr><td>NuGet native packages</td><td>Host/CLR dependencies</td><td>Local <code>&lt;ProjectReference&gt;</code> + Solid WIT capabilities</td></tr><tr><td>Packaging</td><td>Assemblies + <code>.dll</code>s</td><td>Single <code>.solid</code> artifact with deduped runtime stub</td></tr></tbody></table></div>
+      </article>
+    </div>
+  </main>
+  <footer class="measure">
+    <a href="/langs/">Solid Language Compilers (11 Languages)</a>
+    <a href="/#playground">Live Metered Sandbox</a>
+    <a href="#top">Back to top ↑</a>
+  </footer>
+</body>
+</html>
