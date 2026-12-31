@@ -385,7 +385,6 @@ pub fn build_pooling_engine(max_instances: u32) -> Result<Engine> {
 pub struct SolidDaemon {
     pub config: DaemonConfig,
     pub engine: SolidEngine,
-    pub pooling_engine: Engine,
     pub registry: TenantRegistry,
     pub artifacts: Arc<dyn ArtifactRepository>,
     pub db_buckets: Arc<HashMap<SubscriptionTier, Arc<dyn DbProvider>>>,
@@ -437,7 +436,6 @@ impl SolidDaemon {
                 .with_epoch_interval(Duration::from_millis(10))
                 .with_max_memory_bytes(64 * 1024 * 1024),
         )?;
-        let pooling_engine = build_pooling_engine(config.pooling_max_instances)?;
         let cap = NonZeroUsize::new(config.csolid_lru_capacity.max(8)).unwrap();
 
         let ws_hub = ws::WsHub::new();
@@ -452,7 +450,6 @@ impl SolidDaemon {
         Ok(Self {
             config,
             engine,
-            pooling_engine,
             registry,
             artifacts,
             db_buckets: Arc::new(db_buckets),
