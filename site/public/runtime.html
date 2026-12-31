@@ -456,10 +456,10 @@
 
             <div class="dom-preview-wrap" id="dom-preview-wrap" style="display:none;">
               <div class="dom-preview-bar">
-                <span>Live <code>solid:ui</code> Portable DOM Output (isolated <code>&lt;iframe sandbox=""&gt;</code>)</span>
+                <span>Live <code>solid:ui</code> Portable DOM Output (isolated <code>&lt;iframe sandbox="allow-same-origin"&gt;</code> · zero guest scripts)</span>
                 <span>TargetPlatform::Dom</span>
               </div>
-              <iframe class="dom-preview-frame" id="dom-preview-frame" sandbox="" title="Solid Portable DOM UI Preview"></iframe>
+              <iframe class="dom-preview-frame" id="dom-preview-frame" sandbox="allow-same-origin" title="Solid Portable DOM UI Preview"></iframe>
             </div>
           </div>
         </div>
@@ -717,7 +717,7 @@ impl solid_core::NetworkTunnel for MyMeshTunnel {
     </div>
   </footer>
 
-  <script src="/app.js"></script>
+  <script src="/app.js?v=20261231b"></script>
 <script src="https://hello.grexie.com/support.js" defer></script>
 </body>
 </html>

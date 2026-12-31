@@ -221,17 +221,27 @@
 
       if (data.dom_html) {
         const doc = `<!doctype html><html><head><meta charset="utf-8"><style>
+          *{box-sizing:border-box;}
           body{margin:0;padding:20px;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;background:#f5f5f7;color:#1d1d1f;}
           .solid-vstack{display:flex;flex-direction:column;gap:11px;}
-          .solid-hstack{display:flex;flex-direction:row;gap:8px;flex-wrap:wrap;}
+          .solid-hstack{display:flex;flex-direction:row;gap:8px;flex-wrap:wrap;align-items:center;}
           .solid-label{font-size:14px;line-height:1.45;}
           #header{font-size:19px;font-weight:700;letter-spacing:-0.02em;}
           #subtitle{color:#6e6e73;font-size:13px;}
-          .solid-input{padding:9px 12px;border-radius:10px;border:1px solid #d2d2d7;background:#fff;font-size:13px;}
-          .solid-button{padding:8px 15px;border-radius:980px;border:none;background:#0071e3;color:#fff;font-size:13px;font-weight:500;}
-          .solid-progress{width:100%;height:8px;}
-          .solid-list{list-style:none;margin:4px 0 0;padding:12px 14px;border-radius:12px;background:#fff;border:1px solid rgba(0,0,0,0.08);display:flex;flex-direction:column;gap:6px;font-size:13px;}
+          .solid-input{padding:9px 12px;border-radius:10px;border:1px solid #d2d2d7;background:#fff;font-size:13px;color:#1d1d1f;outline:none;transition:border-color 0.14s ease,box-shadow 0.14s ease;}
+          .solid-input:focus{border-color:#0071e3;box-shadow:0 0 0 3px rgba(0,113,227,0.16);}
+          .solid-button{padding:8px 15px;border-radius:980px;border:none;background:#0071e3;color:#fff;font-size:13px;font-weight:500;cursor:pointer;transition:background 0.14s ease,transform 0.1s ease,opacity 0.14s ease;}
+          .solid-button:hover{background:#0077ed;}
+          .solid-button:active{transform:scale(0.97);}
+          .solid-button:disabled{opacity:0.6;cursor:wait;}
+          .solid-button.is-paused{background:#1d1d1f;}
+          .solid-button.is-paused:hover{background:#333336;}
+          .solid-progress{width:100%;height:8px;accent-color:#0071e3;}
+          .solid-list{list-style:none;margin:4px 0 0;padding:12px 14px;border-radius:12px;background:#fff;border:1px solid rgba(0,0,0,0.08);display:flex;flex-direction:column;gap:7px;font-size:13px;}
+          .solid-list li.is-empty{color:#6e6e73;font-style:italic;}
+          .solid-list li.is-fresh{color:#0071e3;font-weight:500;}
         </style></head><body>${data.dom_html}</body></html>`;
+        domFrame.onload = () => wireSolidDomBridge(domFrame);
         domFrame.setAttribute("srcdoc", doc);
         domWrap.style.display = "block";
       }
@@ -242,6 +252,169 @@
     } finally {
       runBtn.disabled = false;
       runBtn.textContent = "Run in Metered Sandbox";
+    }
+  }
+
+  function wireSolidDomBridge(iframe) {
+    const idoc = iframe.contentDocument;
+    if (!idoc) return;
+
+    const resizeFrame = () => {
+      const h = Math.max(340, Math.min(540, (idoc.documentElement?.scrollHeight || 340) + 6));
+      iframe.style.height = h + "px";
+    };
+    resizeFrame();
+
+    const logUiEvent = (msg) => {
+      consoleEl.textContent += "\n[solid:ui] " + msg;
+      consoleEl.scrollTop = consoleEl.scrollHeight;
+    };
+
+    const meter = idoc.getElementById("meter");
+    const meterLabel = idoc.getElementById("meter_label");
+    const list = idoc.getElementById("workers_list");
+    const search = idoc.getElementById("search");
+    const btnSpawn = idoc.getElementById("btn_spawn");
+    const btnFuel = idoc.getElementById("btn_fuel");
+    const btnCancel = idoc.getElementById("btn_cancel");
+
+    let usedPct = Number(meter?.getAttribute("value") || input2.value || 78);
+    if (!Number.isFinite(usedPct)) usedPct = 78;
+    let totalBudgetM = Math.max(1, Math.round(Number(fuelRange.value) / 100000) / 10);
+    let spawnedCount = 3;
+    let paused = false;
+    const spawnExamples = ["cli", "blockchain", "ml", "tunnel"];
+
+    const updateMeter = (nextPct, note) => {
+      usedPct = Math.max(1, Math.min(100, Math.round(nextPct)));
+      if (meter) meter.value = usedPct;
+      if (meterLabel) {
+        meterLabel.textContent = note
+          ? `Live Fuel Budget Used: ${usedPct}% (${note})`
+          : `Live Fuel Budget Used: ${usedPct}%`;
+      }
+      if (field2.style.display !== "none") input2.value = String(usedPct);
+    };
+
+    const applyFilter = () => {
+      if (!list || !search) return;
+      const q = search.value.trim().toLowerCase();
+      list.querySelectorAll("li.is-empty").forEach((el) => el.remove());
+      const items = Array.from(list.querySelectorAll("li"));
+      let visible = 0;
+      items.forEach((li) => {
+        const text = (li.textContent || "").toLowerCase();
+        let match = true;
+        if (q) {
+          if (q === "status:running") {
+            match = text.includes("active") || text.includes("running");
+          } else if (q === "status:completed") {
+            match = text.includes("completed") || text.includes("verified");
+          } else if (q === "status:paused") {
+            match = text.includes("paused");
+          } else {
+            match = text.includes(q);
+          }
+        }
+        li.style.display = match ? "" : "none";
+        if (match) visible += 1;
+      });
+      if (visible === 0) {
+        const empty = idoc.createElement("li");
+        empty.className = "is-empty";
+        empty.textContent = `No sandboxed workers matching "${search.value.trim()}"`;
+        list.appendChild(empty);
+      }
+      resizeFrame();
+    };
+
+    if (search) {
+      search.addEventListener("input", () => {
+        applyFilter();
+        logUiEvent(`on-change(search) filter="${search.value.trim() || "*"}"`);
+      });
+    }
+
+    if (btnSpawn) {
+      btnSpawn.addEventListener("click", async () => {
+        const ex = spawnExamples[(spawnedCount - 3) % spawnExamples.length];
+        spawnedCount += 1;
+        const workerNum = spawnedCount;
+        const prev = btnSpawn.textContent;
+        btnSpawn.disabled = true;
+        btnSpawn.textContent = "Spawning…";
+        try {
+          const resp = await fetch("/api/playground/run", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              example: ex,
+              fuel: Number(fuelRange.value),
+              timeout_ms: Number(timeoutRange.value),
+            }),
+          });
+          const raw = await resp.text();
+          let res = {};
+          try { res = JSON.parse(raw); } catch (_) {}
+          const fuelText = typeof res.fuel_consumed === "number"
+            ? `${fmtNum(res.fuel_consumed)} fuel`
+            : "metered";
+          const msText = typeof res.elapsed_ms === "number"
+            ? `, ${res.elapsed_ms.toFixed(2)} ms`
+            : "";
+          const outcome = res.outcome || (resp.ok ? "Completed" : `HTTP ${resp.status}`);
+          if (list) {
+            list.querySelectorAll("li.is-empty").forEach((el) => el.remove());
+            const li = idoc.createElement("li");
+            li.className = "is-fresh";
+            const span = idoc.createElement("span");
+            span.className = "solid-label";
+            span.textContent = `• worker-${workerNum} (${ex}.solid) — ${outcome} (${fuelText}${msText})`;
+            li.appendChild(span);
+            list.insertBefore(li, list.firstChild);
+            setTimeout(() => li.classList.remove("is-fresh"), 1800);
+          }
+          updateMeter(usedPct + 4, `${totalBudgetM.toFixed(1)}M budget`);
+          if (search && search.value.trim() && search.value.trim().toLowerCase() !== "status:running") {
+            applyFilter();
+          }
+          resizeFrame();
+          logUiEvent(`on-click(btn_spawn) -> executed workers/${ex}.solid: ${outcome} (${fuelText}${msText})`);
+        } catch (err) {
+          logUiEvent(`on-click(btn_spawn) -> error: ${err}`);
+        } finally {
+          btnSpawn.disabled = false;
+          btnSpawn.textContent = prev;
+        }
+      });
+    }
+
+    if (btnFuel) {
+      btnFuel.addEventListener("click", () => {
+        const nextSlider = Math.min(2000000, Number(fuelRange.value) + 500000);
+        fuelRange.value = String(nextSlider);
+        fuelVal.textContent = fmtNum(nextSlider);
+        const prevBudget = totalBudgetM;
+        totalBudgetM += 1.0;
+        const scaledPct = Math.max(5, Math.round((usedPct * prevBudget) / totalBudgetM));
+        updateMeter(scaledPct, `${totalBudgetM.toFixed(1)}M budget`);
+        logUiEvent(`on-click(btn_fuel) -> +1M fuel allocated (budget ${totalBudgetM.toFixed(1)}M, used ${usedPct}%)`);
+      });
+    }
+
+    if (btnCancel) {
+      btnCancel.addEventListener("click", () => {
+        paused = !paused;
+        btnCancel.textContent = paused ? "Resume Interval" : "Pause Interval";
+        btnCancel.classList.toggle("is-paused", paused);
+        const w3 = idoc.getElementById("w3");
+        if (w3) {
+          w3.textContent = paused
+            ? "• tunnel-egress.solid — Paused (epoch interval suspended)"
+            : "• tunnel-egress.solid — Active via NetworkTunnel (0 host sockets)";
+        }
+        logUiEvent(`on-click(btn_cancel) -> ${paused ? "paused" : "resumed"} 10ms epoch ticker`);
+      });
     }
   }
 
