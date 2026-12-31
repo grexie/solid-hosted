@@ -754,11 +754,11 @@ Resources:
       TaskDefinition: !Ref SolidEgressTaskDef
       DesiredCount: 2
       CapacityProviderStrategy:
-        - CapacityProvider: FARGATE_SPOT
-          Base: 2
-          Weight: 4
         - CapacityProvider: FARGATE
+          Base: 1
           Weight: 1
+        - CapacityProvider: FARGATE_SPOT
+          Weight: 4
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: DISABLED
@@ -962,9 +962,6 @@ Resources:
       DesiredCount: 1
       CapacityProviderStrategy:
         - CapacityProvider: FARGATE_SPOT
-          Base: 1
-          Weight: 4
-        - CapacityProvider: FARGATE
           Weight: 1
       NetworkConfiguration:
         AwsvpcConfiguration:
