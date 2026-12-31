@@ -754,8 +754,10 @@ Resources:
       TaskDefinition: !Ref SolidEgressTaskDef
       DesiredCount: 2
       CapacityProviderStrategy:
-        - CapacityProvider: FARGATE
+        - CapacityProvider: FARGATE_SPOT
           Base: 2
+          Weight: 4
+        - CapacityProvider: FARGATE
           Weight: 1
       NetworkConfiguration:
         AwsvpcConfiguration:
@@ -781,7 +783,7 @@ Resources:
       RequiresCompatibilities:
         - FARGATE
       Cpu: '512'
-      Memory: '1024'
+      Memory: '2048'
       RuntimePlatform:
         CpuArchitecture: ARM64
         OperatingSystemFamily: LINUX
@@ -871,7 +873,7 @@ Resources:
       HealthCheckGracePeriodSeconds: 30
       CapacityProviderStrategy:
         - CapacityProvider: FARGATE
-          Base: 2
+          Base: 1
           Weight: 1
         - CapacityProvider: FARGATE_SPOT
           Weight: 4
@@ -957,10 +959,12 @@ Resources:
       ServiceName: solid-vnet
       Cluster: !Ref SolidCluster
       TaskDefinition: !Ref SolidVnetTaskDef
-      DesiredCount: 2
+      DesiredCount: 1
       CapacityProviderStrategy:
+        - CapacityProvider: FARGATE_SPOT
+          Base: 1
+          Weight: 4
         - CapacityProvider: FARGATE
-          Base: 2
           Weight: 1
       NetworkConfiguration:
         AwsvpcConfiguration:
