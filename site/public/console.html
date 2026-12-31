@@ -17,7 +17,7 @@
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
   <link rel="stylesheet" href="/styles.css?v=20261224" />
-  <link rel="stylesheet" href="/hosted.css?v=20261224" />
+  <link rel="stylesheet" href="/hosted.css?v=20261231a" />
   <meta name="posthog-token" content="phc_tSF2nrSdG2W2uPfxxtgde7UYxqQZSD6PSs4MvJdoETLx" />
   <meta name="posthog-host" content="https://p.grexie.com" />
   <meta name="posthog-ui-host" content="https://us.posthog.com" />
@@ -156,7 +156,7 @@
         <button class="tab-btn" data-tab="env" type="button">Env Vars &amp; Secrets</button>
         <button class="tab-btn" data-tab="team" type="button">Team &amp; RBAC</button>
         <button class="tab-btn" data-tab="mcp" type="button">MCP Server</button>
-        <button class="tab-btn" data-tab="billing" type="button">Stripe Billing</button>
+        <button class="tab-btn" data-tab="billing" type="button">Billing</button>
       </div>
 
       <!-- TAB: Apps & Deploy -->
@@ -195,13 +195,20 @@
         </div>
 
         <div class="panel">
-          <h3>Your Apps</h3>
-          <table class="table-list">
-            <thead>
-              <tr><th>App ID</th><th>Domains</th><th>Release SHA-256</th><th>Storage</th><th>Actions</th></tr>
-            </thead>
-            <tbody id="apps-tbody"></tbody>
-          </table>
+          <div class="panel-head">
+            <div class="panel-title-group">
+              <h3>Your Apps</h3>
+              <span id="apps-count" class="panel-count hidden">0</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table-list apps-table">
+              <thead>
+                <tr><th>App</th><th>Domains</th><th>Release</th><th>Storage</th><th class="col-actions">Actions</th></tr>
+              </thead>
+              <tbody id="apps-tbody"></tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -240,10 +247,11 @@
               <input id="org-env-secret" type="checkbox" /> <strong>Secret</strong> (write-only — can never be read again once saved)
             </label>
             <button id="btn-set-org-env" class="btn btn-primary btn-sm" type="button">Save Org Env Var</button>
-            <table class="table-list" style="margin-top:16px">
-              <thead><tr><th>Key</th><th>Visibility</th><th>Value</th><th></th></tr></thead>
-              <tbody id="org-env-tbody"></tbody>
-            </table>
+            <div class="kv-section-head">
+              <span>Configured Variables</span>
+              <span id="org-env-count" class="panel-count hidden">0</span>
+            </div>
+            <div id="org-env-tbody" class="kv-list"></div>
           </div>
 
           <div class="panel">
@@ -256,10 +264,11 @@
               <input id="app-env-secret" type="checkbox" /> <strong>Secret</strong> (write-only — never readable later)
             </label>
             <button id="btn-set-app-env" class="btn btn-dark btn-sm" type="button">Save App Env Var</button>
-            <table class="table-list" style="margin-top:16px">
-              <thead><tr><th>Key</th><th>Visibility</th><th>Value</th><th></th></tr></thead>
-              <tbody id="app-env-tbody"></tbody>
-            </table>
+            <div class="kv-section-head">
+              <span>Configured Variables</span>
+              <span id="app-env-count" class="panel-count hidden">0</span>
+            </div>
+            <div id="app-env-tbody" class="kv-list"></div>
           </div>
         </div>
       </div>
@@ -271,7 +280,7 @@
           <p style="font-size:13.5px;color:var(--ink-secondary);margin:0 0 14px">
             Owners &amp; Managers can invite users by username (scoped to this org) and generate a one-time Passkey signup URL.
           </p>
-          <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:12px;align-items:end">
+          <div class="invite-grid">
             <div class="field" style="margin:0"><label for="inv-username">Username</label><input id="inv-username" placeholder="alice" /></div>
             <div class="field" style="margin:0">
               <label for="inv-role">Access Level</label>
@@ -291,11 +300,18 @@
         </div>
 
         <div class="panel">
-          <h3>Organisation Users</h3>
-          <table class="table-list">
-            <thead><tr><th>Username</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead>
-            <tbody id="team-tbody"></tbody>
-          </table>
+          <div class="panel-head">
+            <div class="panel-title-group">
+              <h3>Organisation Users</h3>
+              <span id="team-count" class="panel-count hidden">0</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table-list">
+              <thead><tr><th>User</th><th>Role</th><th>Status</th><th class="col-actions">Actions</th></tr></thead>
+              <tbody id="team-tbody"></tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -314,10 +330,12 @@
           <div id="mcp-new-token-box" class="hidden" style="margin-bottom:18px">
             <pre class="code-box" id="mcp-new-token-config"></pre>
           </div>
-          <table class="table-list">
-            <thead><tr><th>Name</th><th>Scopes</th><th>Action</th></tr></thead>
-            <tbody id="mcp-tokens-tbody"></tbody>
-          </table>
+          <div class="table-wrap">
+            <table class="table-list">
+              <thead><tr><th>Name</th><th>Scopes</th><th class="col-actions">Action</th></tr></thead>
+              <tbody id="mcp-tokens-tbody"></tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -357,9 +375,9 @@
             </div>
 
             <ul class="check-list compact">
-              <li><strong>50M fuel/mo</strong>, <strong>10 MB</strong> <code>solid:db</code>, &amp; <strong>1 GiB egress/mo</strong> per app</li>
-              <li><strong>1 Cloudflare custom domain</strong> + <code>*.grexie.dev</code> three-word auto aliases</li>
-              <li><strong>BYO S3 <code>solid-storage</code></strong> writable VFS &amp; Lambda WebSockets</li>
+              <li><span><strong>50M fuel/mo</strong>, <strong>10 MB</strong> <code>solid:db</code>, &amp; <strong>1 GiB egress/mo</strong> per app</span></li>
+              <li><span><strong>1 Cloudflare custom domain</strong> + <code>*.grexie.dev</code> three-word auto aliases</span></li>
+              <li><span><strong>BYO S3 <code>solid-storage</code></strong> writable VFS &amp; Lambda WebSockets</span></li>
             </ul>
 
             <div style="margin-top:auto">
@@ -398,9 +416,9 @@
             </div>
 
             <ul class="check-list compact">
-              <li>Covers <strong>Base Package overages</strong> &amp; unlimited <strong>Pay-As-You-Go</strong> apps</li>
-              <li><strong>$0.0002</strong>/1M fuel · <strong>$0.015</strong>/MiB egress · <strong>$0.05</strong>/1k RCU</li>
-              <li><strong>Hard stop at $0</strong> (<code>402</code>) — zero surprise cloud bills</li>
+              <li><span>Covers <strong>Base Package overages</strong> &amp; unlimited <strong>Pay-As-You-Go</strong> apps</span></li>
+              <li><span><strong>$0.0002</strong>/1M fuel · <strong>$0.015</strong>/MiB egress · <strong>$0.05</strong>/1k RCU</span></li>
+              <li><span><strong>Hard stop at $0</strong> (<code>402</code>) — zero surprise cloud bills</span></li>
             </ul>
 
             <div style="margin-top:auto">
@@ -415,7 +433,7 @@
   </main>
 
   <div id="toast" class="toast hidden ph-no-capture" data-pii="true"></div>
-  <script src="/console.js?v=20261229a"></script>
+  <script src="/console.js?v=20261231a"></script>
 <script src="https://hello.grexie.com/support.js" defer></script>
 </body>
 </html>

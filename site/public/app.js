@@ -170,7 +170,13 @@
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await resp.json();
+      const rawText = await resp.text();
+      let data = {};
+      try {
+        data = JSON.parse(rawText);
+      } catch (_) {
+        data = { error: `Unexpected non-JSON response (HTTP ${resp.status})` };
+      }
       if (!resp.ok) {
         outcomeEl.textContent = "HTTP " + resp.status;
         outcomeEl.className = "metric-v err";

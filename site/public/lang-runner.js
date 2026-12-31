@@ -295,7 +295,13 @@
               headers: { "content-type": "application/json" },
               body: JSON.stringify({ language: lang, code: editor.value }),
             });
-            const data = await resp.json();
+            const rawText = await resp.text();
+            let data = {};
+            try {
+              data = JSON.parse(rawText);
+            } catch (_) {
+              data = { error: `Unexpected non-JSON response (HTTP ${resp.status})` };
+            }
             if (!resp.ok) {
               renderOutput(card, {
                 ok: false,

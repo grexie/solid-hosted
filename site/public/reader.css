@@ -223,6 +223,7 @@
   font: 12px var(--font-mono);
   background: rgba(255, 255, 255, 0.03);
 }
+.reader .tools strong { color: #e9eef8; font-weight: 600; }
 .reader .tools-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .reader .tools button {
   color: #f5f7fb;

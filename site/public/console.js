@@ -193,6 +193,32 @@
     }
   }
 
+  async function copyText(text, label) {
+    try {
+      await navigator.clipboard.writeText(String(text ?? ""));
+      toast(`Copied ${label}`);
+    } catch (_) {
+      toast(`Unable to copy ${label}`, true);
+    }
+  }
+
+  function formatAppDisplayName(appId) {
+    const m = String(appId || "").match(/^app_(.+)_[0-9a-f]{6,}$/i);
+    return m ? m[1] : String(appId || "");
+  }
+
+  function isDefaultHostedDomain(d) {
+    const host = String(d || "").toLowerCase();
+    return host.endsWith(".solid.grexie.com") || host.endsWith(".grexie.dev");
+  }
+
+  function updateCountPill(id, count) {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = String(count);
+    el.classList.toggle("hidden", !count);
+  }
+
   function renderApps() {
     const tbody = $("apps-tbody");
     const selects = [$("deploy-app-select"), $("s3-app-select"), $("env-app-select")];
@@ -209,43 +235,80 @@
         : `<option value="">No apps provisioned yet</option>`;
       if (cur && state.apps.some((a) => a.app_id === cur)) sel.value = cur;
     });
+    updateCountPill("apps-count", state.apps.length);
     if (!tbody) return;
     if (!state.apps.length) {
-      tbody.innerHTML = `<tr><td colspan="5" style="color:var(--ink-secondary)">No apps yet. Purchase Base App slots or prepaid PAYG credits in Stripe Billing, then create your first app.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" style="color:var(--ink-secondary)">No apps yet. Purchase Base App slots or prepaid PAYG credits in Billing, then create your first app.</td></tr>`;
       return;
     }
     tbody.innerHTML = state.apps
       .map((a) => {
         const safeId = escapeHtml(a.app_id);
-        const activeDomains = (a.domains || [])
+        const displayName = formatAppDisplayName(a.app_id);
+        const safeName = escapeHtml(displayName);
+        const isDeployed = Boolean(a.active_release_sha256);
+        const subIdHtml = displayName !== a.app_id
+          ? `<button class="app-id-sub" type="button" data-copy-val="${safeId}" data-copy-label="app ID" title="Click to copy ${safeId}">${safeId}</button>`
+          : "";
+        const sortedDomains = [...(a.domains || [])].sort(
+          (x, y) => Number(isDefaultHostedDomain(x)) - Number(isDefaultHostedDomain(y))
+        );
+        const activeDomains = sortedDomains
           .map((d) => {
             const safeD = escapeHtml(d);
-            return `<a href="https://${encodeURIComponent(d)}" target="_blank" rel="noopener noreferrer">${safeD}</a>`;
+            const cls = isDefaultHostedDomain(d) ? "domain-link domain-default" : "domain-link";
+            return `<a class="${cls}" href="https://${encodeURIComponent(d)}" target="_blank" rel="noopener noreferrer" title="${safeD}"><span class="domain-link-text">${safeD}</span><span class="domain-arrow" aria-hidden="true">↗</span></a>`;
           })
-          .join("<br/>");
+          .join("");
         const pendingDomains = (a.pending_domains || [])
-          .map((d) => `<span style="color:var(--ink-secondary)">${escapeHtml(d)} (pending DCV)</span>`)
-          .join("<br/>");
-        const domainsCell = [activeDomains, pendingDomains].filter(Boolean).join("<br/>") || "—";
-        const shaCell = a.active_release_sha256
-          ? `${escapeHtml(a.active_release_sha256.slice(0, 12))}…`
-          : "not deployed";
-        const mountsCell =
-          (a.storage_mounts || [])
-            .map((m) => `${escapeHtml(m.mount_path)} → ${escapeHtml(m.bucket)}`)
-            .join("<br/>") || "—";
+          .map(
+            (d) =>
+              `<div class="domain-pending"><span class="domain-link-text">${escapeHtml(d)}</span><span class="badge badge-pending">Pending DCV</span></div>`
+          )
+          .join("");
+        const domainsCell =
+          activeDomains || pendingDomains
+            ? `<div class="domain-list">${activeDomains}${pendingDomains}</div>`
+            : `<span class="cell-empty">—</span>`;
+        const shaCell = isDeployed
+          ? `<button class="sha-btn" type="button" data-copy-val="${escapeHtml(a.active_release_sha256)}" data-copy-label="release SHA-256" title="Click to copy ${escapeHtml(a.active_release_sha256)}">${escapeHtml(a.active_release_sha256.slice(0, 8))}</button>`
+          : `<span class="release-idle">Not deployed</span>`;
+        const mounts = a.storage_mounts || [];
+        const mountsCell = mounts.length
+          ? `<div class="mount-list">${mounts
+              .map((m) => {
+                const target = m.prefix ? `${m.bucket}/${m.prefix}` : m.bucket;
+                return `<div class="mount-item" title="${escapeHtml(m.mount_path)} → ${escapeHtml(target)}"><span class="mount-path">${escapeHtml(m.mount_path)}</span><span class="mount-arrow" aria-hidden="true">→</span><span class="mount-bucket">${escapeHtml(target)}</span></div>`;
+              })
+              .join("")}</div>`
+          : `<span class="cell-empty">—</span>`;
         return `<tr>
-          <td><code>${safeId}</code></td>
+          <td>
+            <div class="app-cell">
+              <div class="app-name-row">
+                <span class="status-dot ${isDeployed ? "live" : "idle"}" title="${isDeployed ? "Deployed" : "Not deployed"}"></span>
+                <span class="app-name" title="${safeId}">${safeName}</span>
+              </div>
+              ${subIdHtml}
+            </div>
+          </td>
           <td>${domainsCell}</td>
-          <td><code>${shaCell}</code></td>
+          <td>${shaCell}</td>
           <td>${mountsCell}</td>
-          <td style="display:flex;gap:6px;flex-wrap:wrap">
-            <button class="btn btn-ghost btn-sm" data-add-domain="${safeId}" type="button">+ Domain</button>
-            <button class="btn btn-danger btn-sm" data-delete-app="${safeId}" type="button">Delete</button>
+          <td class="col-actions">
+            <div class="table-actions">
+              <button class="btn btn-ghost btn-xs" data-add-domain="${safeId}" type="button">+ Domain</button>
+              <button class="btn btn-danger btn-xs" data-delete-app="${safeId}" type="button">Delete</button>
+            </div>
           </td>
         </tr>`;
       })
       .join("");
+    tbody.querySelectorAll("[data-copy-val]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        copyText(btn.getAttribute("data-copy-val"), btn.getAttribute("data-copy-label") || "value");
+      });
+    });
     tbody.querySelectorAll("[data-add-domain]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const appId = btn.getAttribute("data-add-domain");
@@ -276,30 +339,45 @@
     renderAppEnv();
   }
 
-  function renderEnvTable(tbody, vars, onDelete) {
-    if (!tbody) return;
-    if (!vars || !vars.length) {
-      tbody.innerHTML = `<tr><td colspan="4" style="color:var(--ink-secondary)">None configured.</td></tr>`;
+  function renderEnvTable(container, countId, vars, onDelete) {
+    const list = vars || [];
+    updateCountPill(countId, list.length);
+    if (!container) return;
+    if (!list.length) {
+      container.innerHTML = `<div class="kv-empty">No variables configured.</div>`;
       return;
     }
-    tbody.innerHTML = vars
+    container.innerHTML = list
       .map((v) => {
         const safeKey = escapeHtml(v.key);
-        return `<tr>
-          <td><code>${safeKey}</code></td>
-          <td><span class="badge ${v.secret ? "badge-secret" : "badge-public"}">${v.secret ? "secret (write-only)" : "public"}</span></td>
-          <td>${v.secret ? "<em style='color:var(--ink-secondary)'>•••••••• (unreadable)</em>" : `<code>${escapeHtml(v.value || "")}</code>`}</td>
-          <td><button class="btn btn-danger btn-sm" data-del-key="${safeKey}" type="button">Delete</button></td>
-        </tr>`;
+        const safeVal = escapeHtml(v.value || "");
+        const valueHtml = v.secret
+          ? `<div class="kv-secret-val"><span class="kv-dots" aria-hidden="true">••••••••••••</span><span class="kv-secret-note">Write-only · unreadable</span></div>`
+          : `<button type="button" class="kv-val-btn" data-copy-env="${safeVal}" data-copy-key="${safeKey}" title="Click to copy ${safeKey}: ${safeVal}">${safeVal || "—"}</button>`;
+        return `<div class="kv-row">
+          <div class="kv-head">
+            <div class="kv-key-wrap">
+              <code class="kv-key" title="${safeKey}">${safeKey}</code>
+              <span class="badge ${v.secret ? "badge-secret" : "badge-public"}">${v.secret ? "Secret" : "Public"}</span>
+            </div>
+            <button class="btn btn-danger btn-xs" data-del-key="${safeKey}" type="button">Delete</button>
+          </div>
+          ${valueHtml}
+        </div>`;
       })
       .join("");
-    tbody.querySelectorAll("[data-del-key]").forEach((b) => {
+    container.querySelectorAll("[data-copy-env]").forEach((b) => {
+      b.addEventListener("click", () => {
+        copyText(b.getAttribute("data-copy-env"), b.getAttribute("data-copy-key") || "value");
+      });
+    });
+    container.querySelectorAll("[data-del-key]").forEach((b) => {
       b.addEventListener("click", () => onDelete(b.getAttribute("data-del-key")));
     });
   }
 
   function renderOrgEnv() {
-    renderEnvTable($("org-env-tbody"), state.me?.org?.env_vars || [], async (key) => {
+    renderEnvTable($("org-env-tbody"), "org-env-count", state.me?.org?.env_vars || [], async (key) => {
       try {
         await api("/api/org/env", { method: "PUT", body: JSON.stringify({ key, value: null }) });
         toast(`Deleted org env var ${key}`);
@@ -311,7 +389,7 @@
   function renderAppEnv() {
     const appId = $("env-app-select")?.value;
     const app = state.apps.find((a) => a.app_id === appId);
-    renderEnvTable($("app-env-tbody"), app?.env_vars || [], async (key) => {
+    renderEnvTable($("app-env-tbody"), "app-env-count", app?.env_vars || [], async (key) => {
       try {
         await api(`/api/apps/${appId}/env`, { method: "PUT", body: JSON.stringify({ key, value: null }) });
         toast(`Deleted app env var ${key}`);
@@ -322,18 +400,27 @@
 
   function renderTeam() {
     const tbody = $("team-tbody");
+    const users = state.users || [];
+    updateCountPill("team-count", users.length);
     if (!tbody) return;
-    tbody.innerHTML = (state.users || [])
+    tbody.innerHTML = users
       .map((u) => {
         const safeUserId = escapeHtml(u.user_id);
         const safeRole = escapeHtml(u.role);
         return `<tr>
-          <td><strong>${escapeHtml(u.username)}</strong> <small style="color:var(--ink-secondary)">(${safeUserId})</small></td>
+          <td>
+            <div class="user-cell">
+              <strong>@${escapeHtml(u.username)}</strong>
+              <span class="user-id-sub">${safeUserId}</span>
+            </div>
+          </td>
           <td><span class="badge badge-${safeRole}">${safeRole}</span></td>
-          <td><span class="badge ${u.enabled ? "badge-public" : "badge-disabled"}">${u.enabled ? "enabled" : "disabled"}</span></td>
-          <td style="display:flex;gap:6px;flex-wrap:wrap">
-            <button class="btn btn-ghost btn-sm" data-reset-user="${safeUserId}" type="button">Reset Passkey</button>
-            <button class="btn ${u.enabled ? "btn-danger" : "btn-primary"} btn-sm" data-toggle-user="${safeUserId}" data-next="${!u.enabled}" type="button">${u.enabled ? "Disable" : "Enable"}</button>
+          <td><span class="badge ${u.enabled ? "badge-public" : "badge-disabled"}">${u.enabled ? "Enabled" : "Disabled"}</span></td>
+          <td class="col-actions">
+            <div class="table-actions">
+              <button class="btn btn-ghost btn-xs" data-reset-user="${safeUserId}" type="button">Reset Passkey</button>
+              <button class="btn ${u.enabled ? "btn-danger" : "btn-primary"} btn-xs" data-toggle-user="${safeUserId}" data-next="${!u.enabled}" type="button">${u.enabled ? "Disable" : "Enable"}</button>
+            </div>
           </td>
         </tr>`;
       })
@@ -375,8 +462,10 @@
       .map(
         (t) => `<tr>
           <td><strong>${escapeHtml(t.name)}</strong></td>
-          <td><code>${escapeHtml((t.scopes || []).join(", "))}</code></td>
-          <td><button class="btn btn-danger btn-sm" data-revoke-tok="${escapeHtml(t.token_id)}" type="button">Revoke</button></td>
+          <td><div class="scope-list">${(t.scopes || [])
+            .map((s) => `<span class="scope-chip">${escapeHtml(s)}</span>`)
+            .join("")}</div></td>
+          <td class="col-actions"><div class="table-actions"><button class="btn btn-danger btn-xs" data-revoke-tok="${escapeHtml(t.token_id)}" type="button">Revoke</button></div></td>
         </tr>`
       )
       .join("");

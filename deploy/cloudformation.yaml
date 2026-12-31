@@ -836,6 +836,8 @@ Resources:
               Value: !Ref CloudflareFallbackOrigin
             - Name: WEBAUTHN_ORIGINS
               Value: !Sub 'https://${CloudflareFallbackOrigin}'
+            - Name: SOLID_PLAYGROUND_ALLOWLIST
+              Value: solid-official
             - Name: POOLING_MAX_INSTANCES
               Value: '32'
           Secrets:
