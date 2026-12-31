@@ -10,7 +10,10 @@ Parameters:
     Description: Target VPC ID for the ALB, ECS services, and security groups.
   SubnetIds:
     Type: CommaDelimitedList
-    Description: Comma-separated list of at least two private NAT-backed subnet IDs across availability zones (zero public IPs).
+    Description: Comma-separated list of at least two public subnet IDs across availability zones for the internet-facing ALB.
+  PrivateSubnetIds:
+    Type: CommaDelimitedList
+    Description: Comma-separated list of at least two private NAT-backed subnet IDs across availability zones for ECS tasks (AssignPublicIp DISABLED).
   DaemonImageUri:
     Type: String
     Default: 013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-daemon@sha256:e277e43c8562db6e4b3d13b22182640484e3075f264e23bbb5f8c980e39f99b6
@@ -743,7 +746,7 @@ Resources:
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: DISABLED
-          Subnets: !Ref SubnetIds
+          Subnets: !Ref PrivateSubnetIds
           SecurityGroups:
             - !Ref SolidEgressSecurityGroup
       ServiceConnectConfiguration:
@@ -861,7 +864,7 @@ Resources:
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: DISABLED
-          Subnets: !Ref SubnetIds
+          Subnets: !Ref PrivateSubnetIds
           SecurityGroups:
             - !Ref SolidDaemonSecurityGroup
       LoadBalancers:
@@ -948,7 +951,7 @@ Resources:
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: DISABLED
-          Subnets: !Ref SubnetIds
+          Subnets: !Ref PrivateSubnetIds
           SecurityGroups:
             - !Ref SolidVnetSecurityGroup
       ServiceConnectConfiguration:

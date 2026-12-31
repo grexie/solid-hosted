@@ -16,14 +16,37 @@
 
   const URL_KEYS = new Set([
     "$current_url",
+    "$initial_current_url",
+    "$session_entry_url",
     "$referrer",
     "$initial_referrer",
+    "$session_entry_referrer",
     "$pathname",
+    "$session_entry_pathname",
     "$prev_pageview_pathname",
+    "$prev_pageview_url",
     "$prev_pageview_last_url",
+    "$last_url",
     "url",
     "referrer",
     "pathname",
+  ]);
+
+  const PRESERVED_SYSTEM_KEYS = new Set([
+    "$lib",
+    "$lib_version",
+    "$browser",
+    "$browser_version",
+    "$os",
+    "$os_version",
+    "$raw_user_agent",
+    "$session_id",
+    "$window_id",
+    "$device_id",
+    "distinct_id",
+    "$insert_id",
+    "$host",
+    "$session_entry_host",
   ]);
 
   function redactPathSegment(seg) {
@@ -113,6 +136,8 @@
     return scrubText(trimmed);
   }
 
+  let configuredProjectToken = "";
+
   function sanitizeValue(val, key, seen) {
     if (val === null || val === undefined) return val;
     if (typeof val === "string") {
@@ -130,6 +155,20 @@
     }
     const out = {};
     for (const [k, v] of Object.entries(val)) {
+      if (
+        key === "properties" &&
+        k === "token" &&
+        typeof v === "string" &&
+        configuredProjectToken &&
+        v === configuredProjectToken
+      ) {
+        out[k] = v;
+        continue;
+      }
+      if (key === "properties" && PRESERVED_SYSTEM_KEYS.has(k) && typeof v === "string") {
+        out[k] = v;
+        continue;
+      }
       if (key === "$elements" && (k === "$el_text" || k === "text" || k.startsWith("attr__"))) {
         continue;
       }
@@ -270,6 +309,7 @@
   const posthogUiHost = /^https:\/\/[^\s"'<>]+$/.test(rawUiHost) ? rawUiHost : "";
   if (typeof window !== "undefined" && window.__grexiePosthogLoaded) return;
   if (typeof window !== "undefined") window.__grexiePosthogLoaded = true;
+  configuredProjectToken = token;
   analyticsConfigured = true;
 
   function beforeSend(event) {
