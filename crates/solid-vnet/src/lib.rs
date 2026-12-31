@@ -29,8 +29,30 @@ use solid_hosted_dynamodb::ControlPlaneStore;
 use solid_hosted_egress::{collect_body_with_limit, constant_time_eq, hex_decode, hex_encode};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+
+const VNET_SAFETY_NET_SYNC_INTERVAL: Duration = Duration::from_secs(600);
+const VNET_GSI_SETTLE_DELAY: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+struct VnetSyncState {
+    initialized: bool,
+    last_stacks_version: u64,
+    last_full_sync: Instant,
+    settle_recheck_at: Option<Instant>,
+}
+
+impl Default for VnetSyncState {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            last_stacks_version: 0,
+            last_full_sync: Instant::now(),
+            settle_recheck_at: None,
+        }
+    }
+}
 
 /// Maximum recursive inter-service hops allowed inside a stack virtual network.
 pub const MAX_VNET_HOPS: u8 = 16;
@@ -323,6 +345,7 @@ pub struct StackVnetRouter {
     pub upstream_daemon_url: String,
     pub shared_secret: String,
     pub control_store: Option<ControlPlaneStore>,
+    sync_state: Arc<tokio::sync::Mutex<VnetSyncState>>,
 }
 
 impl StackVnetRouter {
@@ -337,13 +360,63 @@ impl StackVnetRouter {
             upstream_daemon_url: upstream_daemon_url.into(),
             shared_secret: shared_secret.into(),
             control_store,
+            sync_state: Arc::new(tokio::sync::Mutex::new(VnetSyncState::default())),
         }
     }
 
+    /// Synchronizes stack topology from DynamoDB when `CONTROL#VERSION.stacks_version` changed
+    /// (1 eventually-consistent `GetItem` when idle, 0 Scans, targeted `sk-pk-index` Query on change).
     pub async fn sync_from_control_plane(&self) {
-        if let Some(store) = &self.control_store {
-            if let Ok(list) = store.load_all_stacks().await {
+        let Some(store) = &self.control_store else {
+            return;
+        };
+        let mut state = self.sync_state.lock().await;
+        let remote_stacks = match store.load_control_version().await {
+            Ok(v) => Some(v.unwrap_or_default().stacks),
+            Err(e) => {
+                tracing::warn!("solid-vnet version check failed: {e:#}");
+                if state.initialized {
+                    return;
+                }
+                None
+            }
+        };
+
+        let now = Instant::now();
+        let is_full_sync = !state.initialized
+            || now.duration_since(state.last_full_sync) >= VNET_SAFETY_NET_SYNC_INTERVAL;
+        let changed = match remote_stacks {
+            Some(ver) if state.initialized => ver != state.last_stacks_version,
+            _ => false,
+        };
+        let settle_due = match state.settle_recheck_at {
+            Some(due_at) if now >= due_at => {
+                state.settle_recheck_at = None;
+                true
+            }
+            _ => false,
+        };
+
+        if !(is_full_sync || changed || settle_due) {
+            return;
+        }
+
+        match store.load_all_stacks().await {
+            Ok(list) => {
                 self.stacks.reconcile_stacks(list);
+                if let Some(ver) = remote_stacks {
+                    state.last_stacks_version = ver;
+                }
+                if is_full_sync {
+                    state.initialized = true;
+                    state.last_full_sync = now;
+                }
+                if changed {
+                    state.settle_recheck_at = Some(Instant::now() + VNET_GSI_SETTLE_DELAY);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("solid-vnet stack sync failed: {e:#}");
             }
         }
     }
@@ -537,10 +610,11 @@ impl StackVnetRouter {
             self.upstream_daemon_url
         );
 
-        // Background control-plane sync so all solid-vnet replicas stay convergent.
+        // Background version-gated control-plane sync so all solid-vnet replicas stay convergent.
         let syncer = self.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(10));
+            let period = Duration::from_secs(10);
+            let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             loop {
                 interval.tick().await;
                 syncer.sync_from_control_plane().await;

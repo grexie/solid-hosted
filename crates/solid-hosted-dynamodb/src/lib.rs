@@ -20,15 +20,141 @@ use solid_hosted_common::{
     SessionRecord, StackRecord, TenantRecord, UsageDelta,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const STORAGE_CACHE_TTL: Duration = Duration::from_secs(10);
 const STORAGE_CACHE_MAX_ENTRIES: usize = 4096;
 
+/// Inverted GSI (`HASH = sk`, `RANGE = pk`, `ProjectionType = ALL`) on `solid-hosted-control`.
+/// Every control-plane entity already stores its entity kind in `sk` (`META`, `METER`, `STACK`,
+/// `CUSTOM_HOST`, `ACCOUNT`, `USER`, `INVITE`, `CRED`, `MCPTOKEN`, `SESSION`), so querying this
+/// GSI reads ONLY items of that type and skips `USAGE#`, `DOMAIN#`, `STRIPE_EVENT#`, etc.
+pub const SK_PK_INDEX_NAME: &str = "sk-pk-index";
+/// Singleton version-counter item polled by `solid-daemon` and `solid-vnet` background sync loops.
+pub const CONTROL_VERSION_PK: &str = "CONTROL#VERSION";
+pub const CONTROL_VERSION_SK: &str = "VERSION";
+/// Retention TTL for append-only `USAGE#<tenant_id>` ledger rows (7 days).
+pub const USAGE_DELTA_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// Sliding retention TTL for `METER#<tenant_id>` cumulative rows (90 days, refreshed on updates).
+pub const METER_IDLE_TTL_SECS: u64 = 90 * 24 * 60 * 60;
+/// Retention TTL for `WS_MESH#PEERS` replica heartbeat rows (5 minutes; refreshed every 10s).
+pub const WS_MESH_PEER_TTL_SECS: u64 = 5 * 60;
+/// Fallback TTL for `SESSION#` rows if `expires_at_epoch_s` was unset (30 days).
+pub const DEFAULT_SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+/// Fallback TTL for `MCPTOKEN#` rows if `expires_at_epoch_s` was unset (90 days).
+pub const DEFAULT_MCP_TOKEN_TTL_SECS: u64 = 90 * 24 * 60 * 60;
+/// Short retention TTL for revoked `MCPTOKEN#` rows (24 hours).
+pub const REVOKED_MCP_TOKEN_TTL_SECS: u64 = 24 * 60 * 60;
+/// Backoff before re-probing `sk-pk-index` if a rolling deploy started before CFN finished creating it.
+const GSI_UNAVAILABLE_RETRY_SECS: u64 = 60;
+
+/// Monotonic per-category revision counters stored in a single `CONTROL#VERSION` item.
+/// Background sync loops issue a single eventually-consistent `GetItem` (~0.5 RCU) and
+/// reload ONLY the categories whose revision changed since the previous sync.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ControlPlaneVersion {
+    pub version: u64,
+    pub tenants: u64,
+    pub meters: u64,
+    pub stacks: u64,
+    pub custom_hostnames: u64,
+    pub accounts: u64,
+}
+
+/// Specifies which `CONTROL#VERSION` category counters a control-plane mutation should bump.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ControlVersionBump {
+    pub tenants: bool,
+    pub meters: bool,
+    pub stacks: bool,
+    pub custom_hostnames: bool,
+    pub accounts: bool,
+}
+
+impl ControlVersionBump {
+    pub fn any(self) -> bool {
+        self.tenants || self.meters || self.stacks || self.custom_hostnames || self.accounts
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.tenants |= other.tenants;
+        self.meters |= other.meters;
+        self.stacks |= other.stacks;
+        self.custom_hostnames |= other.custom_hostnames;
+        self.accounts |= other.accounts;
+    }
+
+    pub const fn tenants() -> Self {
+        Self {
+            tenants: true,
+            meters: false,
+            stacks: false,
+            custom_hostnames: false,
+            accounts: false,
+        }
+    }
+
+    pub const fn meters() -> Self {
+        Self {
+            tenants: false,
+            meters: true,
+            stacks: false,
+            custom_hostnames: false,
+            accounts: false,
+        }
+    }
+
+    pub const fn stacks() -> Self {
+        Self {
+            tenants: false,
+            meters: false,
+            stacks: true,
+            custom_hostnames: false,
+            accounts: false,
+        }
+    }
+
+    pub const fn custom_hostnames() -> Self {
+        Self {
+            tenants: false,
+            meters: false,
+            stacks: false,
+            custom_hostnames: true,
+            accounts: false,
+        }
+    }
+
+    pub const fn accounts() -> Self {
+        Self {
+            tenants: false,
+            meters: false,
+            stacks: false,
+            custom_hostnames: false,
+            accounts: true,
+        }
+    }
+}
+
 fn is_conditional_check_failed<E: std::fmt::Debug>(err: &E) -> bool {
     let dbg = format!("{err:?}");
     dbg.contains("ConditionalCheckFailed") || dbg.contains("TransactionCanceledException")
+}
+
+fn is_gsi_unavailable_error<E: std::fmt::Debug>(err: &E) -> bool {
+    let lower = format!("{err:?}").to_ascii_lowercase();
+    (lower.contains("validationexception")
+        && (lower.contains("index") || lower.contains("backfilling")))
+        || (lower.contains("resourcenotfoundexception") && lower.contains("index"))
+        || (lower.contains("accessdeniedexception") && lower.contains("index"))
+}
+
+fn parse_u64_attr(row: &HashMap<String, AttributeValue>, name: &str) -> u64 {
+    row.get(name)
+        .and_then(|v| v.as_n().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 /// Outcome of an atomic cross-replica Stripe webhook credit transaction (`SOLID-013`).
@@ -553,6 +679,7 @@ pub struct ControlPlaneStore {
     table_name: String,
     secrets_cipher: Option<Arc<SecretsCipher>>,
     stacks_only: bool,
+    gsi_retry_after_epoch_s: Arc<AtomicU64>,
 }
 
 impl ControlPlaneStore {
@@ -562,6 +689,7 @@ impl ControlPlaneStore {
             table_name: table_name.into(),
             secrets_cipher: SecretsCipher::from_env().map(Arc::new),
             stacks_only: false,
+            gsi_retry_after_epoch_s: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -573,7 +701,213 @@ impl ControlPlaneStore {
             table_name: table_name.into(),
             secrets_cipher: None,
             stacks_only: true,
+            gsi_retry_after_epoch_s: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Reads the singleton `CONTROL#VERSION` revision item using an eventually consistent `GetItem`
+    /// (~0.5 RCU). Returns `Ok(None)` if the version item has not been created yet on this table.
+    pub async fn load_control_version(&self) -> Result<Option<ControlPlaneVersion>> {
+        let out = self
+            .client
+            .get_item()
+            .table_name(&self.table_name)
+            .consistent_read(false)
+            .key("pk", AttributeValue::S(CONTROL_VERSION_PK.to_string()))
+            .key("sk", AttributeValue::S(CONTROL_VERSION_SK.to_string()))
+            .send()
+            .await
+            .context("control-plane load_control_version failed")?;
+        let Some(row) = out.item() else {
+            return Ok(None);
+        };
+        Ok(Some(ControlPlaneVersion {
+            version: parse_u64_attr(row, "control_version"),
+            tenants: parse_u64_attr(row, "tenants_version"),
+            meters: parse_u64_attr(row, "meters_version"),
+            stacks: parse_u64_attr(row, "stacks_version"),
+            custom_hostnames: parse_u64_attr(row, "custom_hostnames_version"),
+            accounts: parse_u64_attr(row, "accounts_version"),
+        }))
+    }
+
+    /// Atomically increments `control_version` and each flagged per-category counter in the
+    /// singleton `CONTROL#VERSION` item so background sync loops across all replicas notice changes
+    /// within one tick without running periodic full-table scans.
+    pub async fn bump_control_version(&self, bump: ControlVersionBump) -> Result<()> {
+        if !bump.any() {
+            return Ok(());
+        }
+        let mut add_parts = vec!["control_version :one"];
+        if bump.tenants {
+            add_parts.push("tenants_version :one");
+        }
+        if bump.meters {
+            add_parts.push("meters_version :one");
+        }
+        if bump.stacks {
+            add_parts.push("stacks_version :one");
+        }
+        if bump.custom_hostnames {
+            add_parts.push("custom_hostnames_version :one");
+        }
+        if bump.accounts {
+            add_parts.push("accounts_version :one");
+        }
+        let expr = format!("ADD {}", add_parts.join(", "));
+        self.client
+            .update_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(CONTROL_VERSION_PK.to_string()))
+            .key("sk", AttributeValue::S(CONTROL_VERSION_SK.to_string()))
+            .update_expression(expr)
+            .expression_attribute_values(":one", AttributeValue::N("1".to_string()))
+            .send()
+            .await
+            .context("control-plane bump_control_version failed")?;
+        Ok(())
+    }
+
+    async fn bump_control_version_best_effort(&self, bump: ControlVersionBump) {
+        if !bump.any() {
+            return;
+        }
+        if let Err(e) = self.bump_control_version(bump).await {
+            tracing::warn!(?bump, "failed to bump CONTROL#VERSION (safety-net sync will reconcile): {e:#}");
+        }
+    }
+
+    fn should_try_gsi(&self) -> bool {
+        let retry_after = self.gsi_retry_after_epoch_s.load(Ordering::Relaxed);
+        retry_after == 0 || now_epoch_s() >= retry_after
+    }
+
+    fn mark_gsi_unavailable(&self, reason: &impl std::fmt::Debug) {
+        let next_retry = now_epoch_s().saturating_add(GSI_UNAVAILABLE_RETRY_SECS);
+        let prev = self.gsi_retry_after_epoch_s.swap(next_retry, Ordering::Relaxed);
+        if prev == 0 || now_epoch_s() >= prev {
+            tracing::warn!(
+                index = SK_PK_INDEX_NAME,
+                retry_in_secs = GSI_UNAVAILABLE_RETRY_SECS,
+                "GSI unavailable (rolling deploy/backfill?); falling back to eventually-consistent scan: {reason:?}"
+            );
+        }
+    }
+
+    fn mark_gsi_available(&self) {
+        if self.gsi_retry_after_epoch_s.load(Ordering::Relaxed) != 0 {
+            self.gsi_retry_after_epoch_s.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Queries all items for an exact `sk` (and optional `begins_with(pk, prefix)`) via the
+    /// `sk-pk-index` GSI using eventually consistent reads.
+    /// Returns `Ok(Some(items))` on success, `Ok(None)` if the GSI is unavailable/backfilling,
+    /// or `Err` on unexpected DynamoDB errors.
+    async fn try_query_items_by_sk_via_gsi(
+        &self,
+        sk: &str,
+        pk_prefix: Option<&str>,
+    ) -> Result<Option<Vec<HashMap<String, AttributeValue>>>> {
+        if !self.should_try_gsi() {
+            return Ok(None);
+        }
+        let mut items = Vec::new();
+        let mut last_key: Option<HashMap<String, AttributeValue>> = None;
+        loop {
+            let mut req = self
+                .client
+                .query()
+                .table_name(&self.table_name)
+                .index_name(SK_PK_INDEX_NAME)
+                .consistent_read(false)
+                .expression_attribute_values(":sk", AttributeValue::S(sk.to_string()));
+            if let Some(prefix) = pk_prefix {
+                req = req
+                    .key_condition_expression("sk = :sk AND begins_with(pk, :pkp)")
+                    .expression_attribute_values(":pkp", AttributeValue::S(prefix.to_string()));
+            } else {
+                req = req.key_condition_expression("sk = :sk");
+            }
+            if let Some(lek) = last_key {
+                req = req.set_exclusive_start_key(Some(lek));
+            }
+            match req.send().await {
+                Ok(out) => {
+                    self.mark_gsi_available();
+                    items.extend(out.items().iter().cloned());
+                    match out.last_evaluated_key() {
+                        Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
+                        _ => break,
+                    }
+                }
+                Err(e) if is_gsi_unavailable_error(&e) => {
+                    self.mark_gsi_unavailable(&e);
+                    return Ok(None);
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("control-plane GSI query {SK_PK_INDEX_NAME} sk={sk} failed")
+                    });
+                }
+            }
+        }
+        Ok(Some(items))
+    }
+
+    async fn query_items_by_sk_or_scan(
+        &self,
+        sk: &str,
+        pk_prefix: Option<&str>,
+        context_label: &'static str,
+    ) -> Result<Vec<HashMap<String, AttributeValue>>> {
+        if let Some(items) = self.try_query_items_by_sk_via_gsi(sk, pk_prefix).await? {
+            return Ok(items);
+        }
+        let mut items = Vec::new();
+        let mut last_key: Option<HashMap<String, AttributeValue>> = None;
+        loop {
+            let mut req = self
+                .client
+                .scan()
+                .table_name(&self.table_name)
+                .consistent_read(false)
+                .filter_expression("sk = :sk")
+                .expression_attribute_values(":sk", AttributeValue::S(sk.to_string()));
+            if let Some(lek) = last_key {
+                req = req.set_exclusive_start_key(Some(lek));
+            }
+            let out = req.send().await.context(context_label)?;
+            for row in out.items() {
+                if let Some(prefix) = pk_prefix {
+                    let ok = row
+                        .get("pk")
+                        .and_then(|v| v.as_s().ok())
+                        .map(|s| s.starts_with(prefix))
+                        .unwrap_or(false);
+                    if !ok {
+                        continue;
+                    }
+                }
+                items.push(row.clone());
+            }
+            match out.last_evaluated_key() {
+                Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
+                _ => break,
+            }
+        }
+        Ok(items)
+    }
+
+    async fn delete_meter_best_effort(&self, tenant_id: &str) {
+        let _ = self
+            .client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(format!("METER#{tenant_id}")))
+            .key("sk", AttributeValue::S("METER".to_string()))
+            .send()
+            .await;
     }
 
     pub fn require_secrets_cipher(&self) -> Result<()> {
@@ -648,36 +982,21 @@ impl ControlPlaneStore {
             .send()
             .await
             .context("control-plane save_tenant failed")?;
+        self.bump_control_version_best_effort(ControlVersionBump::tenants())
+            .await;
         Ok(())
     }
 
     pub async fn load_all_tenants(&self) -> Result<Vec<TenantRecord>> {
-        let mut list = Vec::new();
-        let mut last_key: Option<HashMap<String, AttributeValue>> = None;
-        loop {
-            let mut req = self
-                .client
-                .scan()
-                .table_name(&self.table_name)
-                .filter_expression("sk = :meta")
-                .expression_attribute_values(":meta", AttributeValue::S("META".to_string()));
-            if let Some(lek) = last_key {
-                req = req.set_exclusive_start_key(Some(lek));
-            }
-            let out = req
-                .send()
-                .await
-                .context("control-plane load_all_tenants failed")?;
-            for row in out.items() {
-                if let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) {
-                    if let Ok(rec) = self.deserialize_tenant(json) {
-                        list.push(rec);
-                    }
+        let rows = self
+            .query_items_by_sk_or_scan("META", Some("TENANT#"), "control-plane load_all_tenants failed")
+            .await?;
+        let mut list = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) {
+                if let Ok(rec) = self.deserialize_tenant(json) {
+                    list.push(rec);
                 }
-            }
-            match out.last_evaluated_key() {
-                Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
-                _ => break,
             }
         }
         // Merge durable monotonic METER# counters (`SOLID-007`) so replica sync never resets usage.
@@ -693,24 +1012,27 @@ impl ControlPlaneStore {
         Ok(list)
     }
 
-    /// Atomically increments a tenant's durable `METER#<tenant_id>` counter (`SOLID-007`).
-    pub async fn record_meter_delta_atomic(
+    async fn record_meter_delta_atomic_inner(
         &self,
         tenant_id: &str,
         add_egress_bytes: u64,
         add_fuel: u64,
         latest_db_storage_bytes: Option<u64>,
-    ) -> Result<()> {
+        bump_version: bool,
+    ) -> Result<bool> {
         if add_egress_bytes == 0 && add_fuel == 0 && latest_db_storage_bytes.is_none() {
-            return Ok(());
+            return Ok(false);
         }
+        let ttl_epoch_s = now_epoch_s().saturating_add(METER_IDLE_TTL_SECS);
         let mut add_parts = Vec::new();
+        let mut set_parts = vec!["ttl_epoch_s = :ttl"];
         let mut req = self
             .client
             .update_item()
             .table_name(&self.table_name)
             .key("pk", AttributeValue::S(format!("METER#{tenant_id}")))
-            .key("sk", AttributeValue::S("METER".to_string()));
+            .key("sk", AttributeValue::S("METER".to_string()))
+            .expression_attribute_values(":ttl", AttributeValue::N(ttl_epoch_s.to_string()));
         if add_egress_bytes > 0 {
             add_parts.push("egress_bytes :eb");
             req = req.expression_attribute_values(":eb", AttributeValue::N(add_egress_bytes.to_string()));
@@ -719,70 +1041,87 @@ impl ControlPlaneStore {
             add_parts.push("fuel_consumed :fc");
             req = req.expression_attribute_values(":fc", AttributeValue::N(add_fuel.to_string()));
         }
+        if let Some(ds) = latest_db_storage_bytes {
+            set_parts.push("db_storage_bytes = :ds");
+            req = req.expression_attribute_values(":ds", AttributeValue::N(ds.to_string()));
+        }
         let mut expr = String::new();
         if !add_parts.is_empty() {
             expr.push_str("ADD ");
             expr.push_str(&add_parts.join(", "));
+            expr.push(' ');
         }
-        if let Some(ds) = latest_db_storage_bytes {
-            if !expr.is_empty() {
-                expr.push(' ');
-            }
-            expr.push_str("SET db_storage_bytes = :ds");
-            req = req.expression_attribute_values(":ds", AttributeValue::N(ds.to_string()));
-        }
+        expr.push_str("SET ");
+        expr.push_str(&set_parts.join(", "));
         req.update_expression(expr)
             .send()
             .await
             .with_context(|| format!("record_meter_delta_atomic failed for {tenant_id}"))?;
+        if bump_version {
+            self.bump_control_version_best_effort(ControlVersionBump::meters())
+                .await;
+        }
+        Ok(true)
+    }
+
+    /// Atomically increments a tenant's durable `METER#<tenant_id>` counter (`SOLID-007`).
+    pub async fn record_meter_delta_atomic(
+        &self,
+        tenant_id: &str,
+        add_egress_bytes: u64,
+        add_fuel: u64,
+        latest_db_storage_bytes: Option<u64>,
+    ) -> Result<()> {
+        self.record_meter_delta_atomic_inner(
+            tenant_id,
+            add_egress_bytes,
+            add_fuel,
+            latest_db_storage_bytes,
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Applies a batch of usage deltas to `METER#<tenant_id>` rows and bumps `meters_version`
+    /// at most once for the entire batch.
+    pub async fn record_meter_deltas_batch(&self, deltas: &[UsageDelta]) -> Result<()> {
+        let mut any_updated = false;
+        for d in deltas {
+            let updated = self
+                .record_meter_delta_atomic_inner(
+                    &d.tenant_id,
+                    d.egress_bytes,
+                    d.fuel_consumed,
+                    (d.db_storage_bytes > 0).then_some(d.db_storage_bytes),
+                    false,
+                )
+                .await?;
+            any_updated |= updated;
+        }
+        if any_updated {
+            self.bump_control_version_best_effort(ControlVersionBump::meters())
+                .await;
+        }
         Ok(())
     }
 
     pub async fn load_all_meters(&self) -> Result<HashMap<String, (u64, u64, u64)>> {
-        let mut map = HashMap::new();
-        let mut last_key: Option<HashMap<String, AttributeValue>> = None;
-        loop {
-            let mut req = self
-                .client
-                .scan()
-                .table_name(&self.table_name)
-                .filter_expression("sk = :m")
-                .expression_attribute_values(":m", AttributeValue::S("METER".to_string()));
-            if let Some(lek) = last_key {
-                req = req.set_exclusive_start_key(Some(lek));
-            }
-            let out = req
-                .send()
-                .await
-                .context("control-plane load_all_meters failed")?;
-            for row in out.items() {
-                let Some(Ok(pk)) = row.get("pk").map(|v| v.as_s()) else {
-                    continue;
-                };
-                let Some(tid) = pk.strip_prefix("METER#") else {
-                    continue;
-                };
-                let eb = row
-                    .get("egress_bytes")
-                    .and_then(|v| v.as_n().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let fc = row
-                    .get("fuel_consumed")
-                    .and_then(|v| v.as_n().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let ds = row
-                    .get("db_storage_bytes")
-                    .and_then(|v| v.as_n().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                map.insert(tid.to_string(), (eb, fc, ds));
-            }
-            match out.last_evaluated_key() {
-                Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
-                _ => break,
-            }
+        let rows = self
+            .query_items_by_sk_or_scan("METER", Some("METER#"), "control-plane load_all_meters failed")
+            .await?;
+        let mut map = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let Some(Ok(pk)) = row.get("pk").map(|v| v.as_s()) else {
+                continue;
+            };
+            let Some(tid) = pk.strip_prefix("METER#") else {
+                continue;
+            };
+            let eb = parse_u64_attr(&row, "egress_bytes");
+            let fc = parse_u64_attr(&row, "fuel_consumed");
+            let ds = parse_u64_attr(&row, "db_storage_bytes");
+            map.insert(tid.to_string(), (eb, fc, ds));
         }
         Ok(map)
     }
@@ -838,6 +1177,8 @@ impl ControlPlaneStore {
                 .await;
             match res {
                 Ok(_) => {
+                    self.bump_control_version_best_effort(ControlVersionBump::accounts())
+                        .await;
                     let unsealed = if let Some(c) = &self.secrets_cipher {
                         c.unseal_account_record(&updated)?
                     } else {
@@ -973,6 +1314,12 @@ impl ControlPlaneStore {
                 .await
             {
                 Ok(_) => {
+                    self.bump_control_version_best_effort(ControlVersionBump {
+                        tenants: true,
+                        accounts: true,
+                        ..ControlVersionBump::default()
+                    })
+                    .await;
                     let unsealed = if let Some(c) = &self.secrets_cipher {
                         c.unseal_account_record(&updated_acc)?
                     } else {
@@ -1003,12 +1350,14 @@ impl ControlPlaneStore {
         anyhow::bail!("create_app_atomic exceeded CAS retries for {account_id}")
     }
 
-    /// Persists a batch of usage deltas to the control-plane ledger table.
+    /// Persists a batch of usage deltas to the control-plane ledger table with a 7-day TTL
+    /// (`ttl_epoch_s`) so append-only ledger rows expire automatically instead of growing forever.
     pub async fn flush_usage_deltas(&self, deltas: &[UsageDelta]) -> Result<()> {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
+        let ttl_epoch_s = ((ts / 1000) as u64).saturating_add(USAGE_DELTA_TTL_SECS);
         for d in deltas {
             let json = serde_json::to_string(d)?;
             self.client
@@ -1017,6 +1366,7 @@ impl ControlPlaneStore {
                 .item("pk", AttributeValue::S(format!("USAGE#{}", d.tenant_id)))
                 .item("sk", AttributeValue::S(format!("TS#{ts}")))
                 .item("delta_json", AttributeValue::S(json))
+                .item("ttl_epoch_s", AttributeValue::N(ttl_epoch_s.to_string()))
                 .send()
                 .await
                 .with_context(|| format!("flush_usage_deltas failed for {}", d.tenant_id))?;
@@ -1026,7 +1376,10 @@ impl ControlPlaneStore {
 
     pub async fn save_stack(&self, stack: &StackRecord) -> Result<()> {
         self.put_meta(&format!("STACK#{}", stack.stack_id), "STACK", stack)
-            .await
+            .await?;
+        self.bump_control_version_best_effort(ControlVersionBump::stacks())
+            .await;
+        Ok(())
     }
 
     pub async fn load_stack(&self, stack_id: &str) -> Result<Option<StackRecord>> {
@@ -1043,36 +1396,21 @@ impl ControlPlaneStore {
             .send()
             .await
             .context("control-plane delete_stack failed")?;
+        self.bump_control_version_best_effort(ControlVersionBump::stacks())
+            .await;
         Ok(())
     }
 
     pub async fn load_all_stacks(&self) -> Result<Vec<StackRecord>> {
-        let mut list = Vec::new();
-        let mut last_key: Option<HashMap<String, AttributeValue>> = None;
-        loop {
-            let mut req = self
-                .client
-                .scan()
-                .table_name(&self.table_name)
-                .filter_expression("sk = :stack")
-                .expression_attribute_values(":stack", AttributeValue::S("STACK".to_string()));
-            if let Some(lek) = last_key {
-                req = req.set_exclusive_start_key(Some(lek));
-            }
-            let out = req
-                .send()
-                .await
-                .context("control-plane load_all_stacks failed")?;
-            for row in out.items() {
-                if let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) {
-                    if let Ok(rec) = serde_json::from_str::<StackRecord>(json) {
-                        list.push(rec);
-                    }
+        let rows = self
+            .query_items_by_sk_or_scan("STACK", Some("STACK#"), "control-plane load_all_stacks failed")
+            .await?;
+        let mut list = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) {
+                if let Ok(rec) = serde_json::from_str::<StackRecord>(json) {
+                    list.push(rec);
                 }
-            }
-            match out.last_evaluated_key() {
-                Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
-                _ => break,
             }
         }
         Ok(list)
@@ -1258,7 +1596,20 @@ impl ControlPlaneStore {
                     .send()
                     .await
                 {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => {
+                        for tid in tenants_to_delete {
+                            self.delete_meter_best_effort(tid).await;
+                        }
+                        self.bump_control_version_best_effort(ControlVersionBump {
+                            tenants: true,
+                            meters: !tenants_to_delete.is_empty(),
+                            stacks: true,
+                            custom_hostnames: false,
+                            accounts: true,
+                        })
+                        .await;
+                        return Ok(());
+                    }
                     Err(e) if is_conditional_check_failed(&e) && attempt + 1 < MAX_CAS_RETRIES => {
                         continue;
                     }
@@ -1280,9 +1631,18 @@ impl ControlPlaneStore {
                         .key("sk", AttributeValue::S("META".to_string()))
                         .send()
                         .await;
+                    self.delete_meter_best_effort(tid).await;
                 }
                 self.save_account(account).await?;
                 self.save_stack(stack).await?;
+                if !tenants_to_delete.is_empty() {
+                    self.bump_control_version_best_effort(ControlVersionBump {
+                        tenants: true,
+                        meters: true,
+                        ..ControlVersionBump::default()
+                    })
+                    .await;
+                }
                 return Ok(());
             }
         }
@@ -1348,6 +1708,17 @@ impl ControlPlaneStore {
                 .send()
                 .await
                 .context("control-plane delete_stack_atomic TransactWriteItems failed")?;
+            for tid in tenants_to_delete {
+                self.delete_meter_best_effort(tid).await;
+            }
+            self.bump_control_version_best_effort(ControlVersionBump {
+                tenants: true,
+                meters: !tenants_to_delete.is_empty(),
+                stacks: true,
+                custom_hostnames: false,
+                accounts: true,
+            })
+            .await;
         } else {
             for tid in tenants_to_delete {
                 let _ = self
@@ -1358,9 +1729,18 @@ impl ControlPlaneStore {
                     .key("sk", AttributeValue::S("META".to_string()))
                     .send()
                     .await;
+                self.delete_meter_best_effort(tid).await;
             }
             self.save_account(account).await?;
             self.delete_stack(stack_id).await?;
+            if !tenants_to_delete.is_empty() {
+                self.bump_control_version_best_effort(ControlVersionBump {
+                    tenants: true,
+                    meters: true,
+                    ..ControlVersionBump::default()
+                })
+                .await;
+            }
         }
         Ok(())
     }
@@ -1406,6 +1786,15 @@ impl ControlPlaneStore {
             .send()
             .await
             .context("control-plane delete_tenant_atomic TransactWriteItems failed")?;
+        self.delete_meter_best_effort(tenant_id).await;
+        self.bump_control_version_best_effort(ControlVersionBump {
+            tenants: true,
+            meters: true,
+            stacks: false,
+            custom_hostnames: false,
+            accounts: true,
+        })
+        .await;
         Ok(())
     }
 
@@ -1420,6 +1809,8 @@ impl ControlPlaneStore {
             .send()
             .await
             .context("control-plane save_account failed")?;
+        self.bump_control_version_best_effort(ControlVersionBump::accounts())
+            .await;
         Ok(())
     }
 
@@ -1439,7 +1830,11 @@ impl ControlPlaneStore {
     }
 
     pub async fn save_user(&self, user: &OrgUser) -> Result<()> {
-        self.put_meta(&format!("USER#{}", user.user_id), "USER", user).await
+        self.put_meta(&format!("USER#{}", user.user_id), "USER", user)
+            .await?;
+        self.bump_control_version_best_effort(ControlVersionBump::accounts())
+            .await;
+        Ok(())
     }
 
     /// O(1) direct `GetItem` lookup for an `OrgUser`.
@@ -1455,7 +1850,10 @@ impl ControlPlaneStore {
             inv,
             inv.expires_at_epoch_s,
         )
-        .await
+        .await?;
+        self.bump_control_version_best_effort(ControlVersionBump::accounts())
+            .await;
+        Ok(())
     }
 
     /// Atomically consumes a Passkey invite token via optimistic CAS in DynamoDB (`SOLID-005`).
@@ -1506,7 +1904,11 @@ impl ControlPlaneStore {
                 .send()
                 .await;
             match res {
-                Ok(_) => return Ok(Some(inv)),
+                Ok(_) => {
+                    self.bump_control_version_best_effort(ControlVersionBump::accounts())
+                        .await;
+                    return Ok(Some(inv));
+                }
                 Err(e) if is_conditional_check_failed(&e) && attempt + 1 < MAX_CAS_RETRIES => {
                     continue;
                 }
@@ -1568,43 +1970,37 @@ impl ControlPlaneStore {
     pub async fn save_custom_hostname(&self, rec: &CustomHostnameRecord) -> Result<()> {
         let clean = rec.hostname.trim().trim_end_matches('.').to_ascii_lowercase();
         self.put_meta(&format!("CUSTOM_HOST#{clean}"), "CUSTOM_HOST", rec)
-            .await
+            .await?;
+        self.bump_control_version_best_effort(ControlVersionBump::custom_hostnames())
+            .await;
+        Ok(())
     }
 
     pub async fn load_all_custom_hostnames(&self) -> Result<Vec<CustomHostnameRecord>> {
-        let mut list = Vec::new();
-        let mut last_key: Option<HashMap<String, AttributeValue>> = None;
-        loop {
-            let mut req = self
-                .client
-                .scan()
-                .table_name(&self.table_name)
-                .filter_expression("sk = :ch")
-                .expression_attribute_values(":ch", AttributeValue::S("CUSTOM_HOST".to_string()));
-            if let Some(lek) = last_key {
-                req = req.set_exclusive_start_key(Some(lek));
-            }
-            let out = req
-                .send()
-                .await
-                .context("control-plane load_all_custom_hostnames failed")?;
-            for row in out.items() {
-                if let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) {
-                    if let Ok(rec) = serde_json::from_str::<CustomHostnameRecord>(json) {
-                        list.push(rec);
-                    }
+        let rows = self
+            .query_items_by_sk_or_scan(
+                "CUSTOM_HOST",
+                Some("CUSTOM_HOST#"),
+                "control-plane load_all_custom_hostnames failed",
+            )
+            .await?;
+        let mut list = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) {
+                if let Ok(rec) = serde_json::from_str::<CustomHostnameRecord>(json) {
+                    list.push(rec);
                 }
-            }
-            match out.last_evaluated_key() {
-                Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
-                _ => break,
             }
         }
         Ok(list)
     }
 
     pub async fn save_credential(&self, cred: &PasskeyCredential) -> Result<()> {
-        self.put_meta(&format!("CRED#{}", cred.credential_id), "CRED", cred).await
+        self.put_meta(&format!("CRED#{}", cred.credential_id), "CRED", cred)
+            .await?;
+        self.bump_control_version_best_effort(ControlVersionBump::accounts())
+            .await;
+        Ok(())
     }
 
     /// Conditionally inserts a brand-new Passkey credential (`attribute_not_exists(pk)`) (SOLID-012).
@@ -1621,7 +2017,11 @@ impl ControlPlaneStore {
             .send()
             .await;
         match res {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                self.bump_control_version_best_effort(ControlVersionBump::accounts())
+                    .await;
+                Ok(true)
+            }
             Err(e) if is_conditional_check_failed(&e) => Ok(false),
             Err(e) => Err(e).context("control-plane save_credential_unique failed"),
         }
@@ -1760,6 +2160,8 @@ impl ControlPlaneStore {
                 .await
             {
                 Ok(_) => {
+                    self.bump_control_version_best_effort(ControlVersionBump::accounts())
+                        .await;
                     let unsealed = if let Some(c) = &self.secrets_cipher {
                         c.unseal_account_record(&updated)?
                     } else {
@@ -1878,6 +2280,8 @@ impl ControlPlaneStore {
                 .await
             {
                 Ok(_) => {
+                    self.bump_control_version_best_effort(ControlVersionBump::accounts())
+                        .await;
                     let unsealed = if let Some(c) = &self.secrets_cipher {
                         c.unseal_account_record(&updated)?
                     } else {
@@ -1991,6 +2395,8 @@ impl ControlPlaneStore {
                 .await
             {
                 Ok(_) => {
+                    self.bump_control_version_best_effort(ControlVersionBump::accounts())
+                        .await;
                     let unsealed = if let Some(c) = &self.secrets_cipher {
                         c.unseal_account_record(&updated)?
                     } else {
@@ -2089,67 +2495,47 @@ impl ControlPlaneStore {
             .key("sk", AttributeValue::S("CRED".to_string()))
             .send()
             .await;
+        self.bump_control_version_best_effort(ControlVersionBump::accounts())
+            .await;
         Ok(())
     }
 
     pub async fn save_mcp_token(&self, tok: &McpTokenRecord) -> Result<()> {
         let pk = format!("MCPTOKEN#{}", tok.token_sha256);
-        if tok.expires_at_epoch_s > 0 {
-            self.save_json_item_with_ttl(&pk, "MCPTOKEN", tok, tok.expires_at_epoch_s)
-                .await
+        let ttl = if tok.revoked {
+            let short_ttl = now_epoch_s().saturating_add(REVOKED_MCP_TOKEN_TTL_SECS);
+            if tok.expires_at_epoch_s > 0 {
+                tok.expires_at_epoch_s.min(short_ttl)
+            } else {
+                short_ttl
+            }
+        } else if tok.expires_at_epoch_s > 0 {
+            tok.expires_at_epoch_s
         } else {
-            self.put_meta(&pk, "MCPTOKEN", tok).await
-        }
+            now_epoch_s().saturating_add(DEFAULT_MCP_TOKEN_TTL_SECS)
+        };
+        self.save_json_item_with_ttl(&pk, "MCPTOKEN", tok, ttl)
+            .await?;
+        self.bump_control_version_best_effort(ControlVersionBump::accounts())
+            .await;
+        Ok(())
     }
 
     pub async fn save_session(&self, sess: &SessionRecord) -> Result<()> {
         let pk = format!("SESSION#{}", sess.token_sha256);
-        if sess.expires_at_epoch_s > 0 {
-            self.save_json_item_with_ttl(&pk, "SESSION", sess, sess.expires_at_epoch_s)
-                .await
+        let ttl = if sess.expires_at_epoch_s > 0 {
+            sess.expires_at_epoch_s
         } else {
-            self.put_meta(&pk, "SESSION", sess).await
-        }
+            now_epoch_s().saturating_add(DEFAULT_SESSION_TTL_SECS)
+        };
+        self.save_json_item_with_ttl(&pk, "SESSION", sess, ttl)
+            .await?;
+        self.bump_control_version_best_effort(ControlVersionBump::accounts())
+            .await;
+        Ok(())
     }
 
-    /// Deletes all DynamoDB `SESSION#` records belonging to `user_id` (`SOLID-005`).
-    pub async fn delete_sessions_for_user(&self, user_id: &str) -> Result<usize> {
-        let mut deleted = 0usize;
-        let mut last_key: Option<HashMap<String, AttributeValue>> = None;
-        loop {
-            let mut req = self
-                .client
-                .scan()
-                .table_name(&self.table_name)
-                .filter_expression("sk = :s")
-                .expression_attribute_values(":s", AttributeValue::S("SESSION".to_string()));
-            if let Some(lek) = last_key {
-                req = req.set_exclusive_start_key(Some(lek));
-            }
-            let out = req
-                .send()
-                .await
-                .context("control-plane scan sessions for revocation failed")?;
-            for row in out.items() {
-                let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) else {
-                    continue;
-                };
-                if let Ok(sess) = serde_json::from_str::<SessionRecord>(json) {
-                    if sess.user_id == user_id {
-                        self.delete_session(&sess.token_sha256).await?;
-                        deleted += 1;
-                    }
-                }
-            }
-            match out.last_evaluated_key() {
-                Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
-                _ => break,
-            }
-        }
-        Ok(deleted)
-    }
-
-    pub async fn delete_session(&self, token_sha256: &str) -> Result<()> {
+    async fn delete_session_no_bump(&self, token_sha256: &str) -> Result<()> {
         let _ = self
             .client
             .delete_item()
@@ -2157,6 +2543,41 @@ impl ControlPlaneStore {
             .key("pk", AttributeValue::S(format!("SESSION#{token_sha256}")))
             .key("sk", AttributeValue::S("SESSION".to_string()))
             .send()
+            .await;
+        Ok(())
+    }
+
+    /// Deletes all DynamoDB `SESSION#` records belonging to `user_id` (`SOLID-005`).
+    pub async fn delete_sessions_for_user(&self, user_id: &str) -> Result<usize> {
+        let rows = self
+            .query_items_by_sk_or_scan(
+                "SESSION",
+                Some("SESSION#"),
+                "control-plane scan sessions for revocation failed",
+            )
+            .await?;
+        let mut deleted = 0usize;
+        for row in rows {
+            let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) else {
+                continue;
+            };
+            if let Ok(sess) = serde_json::from_str::<SessionRecord>(json) {
+                if sess.user_id == user_id {
+                    self.delete_session_no_bump(&sess.token_sha256).await?;
+                    deleted += 1;
+                }
+            }
+        }
+        if deleted > 0 {
+            self.bump_control_version_best_effort(ControlVersionBump::accounts())
+                .await;
+        }
+        Ok(deleted)
+    }
+
+    pub async fn delete_session(&self, token_sha256: &str) -> Result<()> {
+        self.delete_session_no_bump(token_sha256).await?;
+        self.bump_control_version_best_effort(ControlVersionBump::accounts())
             .await;
         Ok(())
     }
@@ -2322,15 +2743,95 @@ impl ControlPlaneStore {
         Ok(true)
     }
 
+    fn apply_hydrated_account_row(
+        &self,
+        store: &AccountStore,
+        row: &HashMap<String, AttributeValue>,
+    ) {
+        let sk = row.get("sk").and_then(|v| v.as_s().ok()).map(|s| s.as_str());
+        let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) else {
+            return;
+        };
+        match sk {
+            Some("ACCOUNT") => {
+                if let Ok(rec) = self.deserialize_account(json) {
+                    store.upsert_account(rec);
+                }
+            }
+            Some("USER") => {
+                if let Ok(rec) = serde_json::from_str::<OrgUser>(json) {
+                    store.upsert_user(rec);
+                }
+            }
+            Some("INVITE") => {
+                if let Ok(rec) = serde_json::from_str::<PasskeyInvite>(json) {
+                    store.upsert_invite(rec);
+                }
+            }
+            Some("CRED") => {
+                if let Ok(rec) = serde_json::from_str::<PasskeyCredential>(json) {
+                    store.upsert_credential(rec);
+                }
+            }
+            Some("MCPTOKEN") => {
+                if let Ok(rec) = serde_json::from_str::<McpTokenRecord>(json) {
+                    let now = now_epoch_s();
+                    if rec.expires_at_epoch_s > now {
+                        store.upsert_mcp_token(rec);
+                    }
+                }
+            }
+            Some("SESSION") => {
+                if let Ok(rec) = serde_json::from_str::<SessionRecord>(json) {
+                    if rec.expires_at_epoch_s > now_epoch_s() {
+                        store.insert_session(rec);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Loads all Organisations, Users, Invites, Passkey Credentials, Sessions, and MCP tokens
-    /// across all DynamoDB scan pages (paginating via `LastEvaluatedKey`).
+    /// via targeted eventually-consistent `sk-pk-index` GSI queries (reading zero `USAGE#`,
+    /// `DOMAIN#`, `STRIPE_EVENT#`, or other unrelated rows). Falls back to a single eventually-
+    /// consistent filtered `Scan` only if `sk-pk-index` is not yet provisioned/active.
     pub async fn hydrate_account_store(&self, store: &AccountStore) -> Result<()> {
+        const ACCOUNT_PARTITIONS: [(&str, &str); 6] = [
+            ("ACCOUNT", "ACCOUNT#"),
+            ("USER", "USER#"),
+            ("INVITE", "INVITE#"),
+            ("CRED", "CRED#"),
+            ("MCPTOKEN", "MCPTOKEN#"),
+            ("SESSION", "SESSION#"),
+        ];
+
+        let mut gsi_rows: Vec<HashMap<String, AttributeValue>> = Vec::new();
+        let mut used_gsi = true;
+        for (sk, pk_prefix) in ACCOUNT_PARTITIONS {
+            match self.try_query_items_by_sk_via_gsi(sk, Some(pk_prefix)).await? {
+                Some(rows) => gsi_rows.extend(rows),
+                None => {
+                    used_gsi = false;
+                    break;
+                }
+            }
+        }
+        if used_gsi {
+            for row in &gsi_rows {
+                self.apply_hydrated_account_row(store, row);
+            }
+            return Ok(());
+        }
+
+        // Fallback when `sk-pk-index` is not yet active: use a single eventually-consistent scan.
         let mut last_key: Option<HashMap<String, AttributeValue>> = None;
         loop {
             let mut req = self
                 .client
                 .scan()
                 .table_name(&self.table_name)
+                .consistent_read(false)
                 .filter_expression("sk IN (:a, :u, :i, :c, :m, :s)")
                 .expression_attribute_values(":a", AttributeValue::S("ACCOUNT".to_string()))
                 .expression_attribute_values(":u", AttributeValue::S("USER".to_string()))
@@ -2346,48 +2847,7 @@ impl ControlPlaneStore {
                 .await
                 .context("control-plane hydrate_account_store failed")?;
             for row in out.items() {
-                let sk = row.get("sk").and_then(|v| v.as_s().ok()).map(|s| s.as_str());
-                let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) else {
-                    continue;
-                };
-                match sk {
-                    Some("ACCOUNT") => {
-                        if let Ok(rec) = self.deserialize_account(json) {
-                            store.upsert_account(rec);
-                        }
-                    }
-                    Some("USER") => {
-                        if let Ok(rec) = serde_json::from_str::<OrgUser>(json) {
-                            store.upsert_user(rec);
-                        }
-                    }
-                    Some("INVITE") => {
-                        if let Ok(rec) = serde_json::from_str::<PasskeyInvite>(json) {
-                            store.upsert_invite(rec);
-                        }
-                    }
-                    Some("CRED") => {
-                        if let Ok(rec) = serde_json::from_str::<PasskeyCredential>(json) {
-                            store.upsert_credential(rec);
-                        }
-                    }
-                    Some("MCPTOKEN") => {
-                        if let Ok(rec) = serde_json::from_str::<McpTokenRecord>(json) {
-                            let now = now_epoch_s();
-                            if !rec.revoked && rec.expires_at_epoch_s > now {
-                                store.upsert_mcp_token(rec);
-                            }
-                        }
-                    }
-                    Some("SESSION") => {
-                        if let Ok(rec) = serde_json::from_str::<SessionRecord>(json) {
-                            if rec.expires_at_epoch_s > now_epoch_s() {
-                                store.insert_session(rec);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                self.apply_hydrated_account_row(store, row);
             }
             match out.last_evaluated_key() {
                 Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
@@ -2398,13 +2858,15 @@ impl ControlPlaneStore {
     }
 
     /// Registers or refreshes a `solid-daemon` ECS replica's private VPC URL in the
-    /// cross-replica WebSocket mesh registry (`pk = "WS_MESH#PEERS"`, `sk = replica_id`).
+    /// cross-replica WebSocket mesh registry (`pk = "WS_MESH#PEERS"`, `sk = replica_id`)
+    /// with a 5-minute TTL so dead Spot tasks are reaped automatically.
     pub async fn upsert_ws_mesh_peer(
         &self,
         replica_id: &str,
         peer_url: &str,
         updated_at_ms: u64,
     ) -> Result<()> {
+        let ttl_epoch_s = (updated_at_ms / 1000).saturating_add(WS_MESH_PEER_TTL_SECS);
         self.client
             .put_item()
             .table_name(&self.table_name)
@@ -2412,6 +2874,7 @@ impl ControlPlaneStore {
             .item("sk", AttributeValue::S(replica_id.to_string()))
             .item("peer_url", AttributeValue::S(peer_url.to_string()))
             .item("updated_at_ms", AttributeValue::N(updated_at_ms.to_string()))
+            .item("ttl_epoch_s", AttributeValue::N(ttl_epoch_s.to_string()))
             .send()
             .await
             .context("control-plane upsert_ws_mesh_peer failed")?;
@@ -2441,6 +2904,7 @@ impl ControlPlaneStore {
             .client
             .query()
             .table_name(&self.table_name)
+            .consistent_read(false)
             .key_condition_expression("pk = :pk")
             .expression_attribute_values(":pk", AttributeValue::S("WS_MESH#PEERS".to_string()))
             .send()

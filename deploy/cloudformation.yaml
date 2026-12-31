@@ -16,10 +16,10 @@ Parameters:
     Description: Comma-separated list of at least two private NAT-backed subnet IDs across availability zones for ECS tasks (AssignPublicIp DISABLED).
   DaemonImageUri:
     Type: String
-    Default: 013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-daemon@sha256:e277e43c8562db6e4b3d13b22182640484e3075f264e23bbb5f8c980e39f99b6
+    Default: 013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-daemon@sha256:1f215096484c9a2a0dd82a5a15372651b62b9a653c7838c9be9597a1a788abe8
     AllowedPattern: '^.+@sha256:[0-9a-f]{64}$'
     ConstraintDescription: Must be a digest-qualified container image URI (<repo>@sha256:<64-hex>).
-    Description: Digest-qualified container image URI for solid-daemon (ARM64, v0.9.0).
+    Description: Digest-qualified container image URI for solid-daemon (ARM64).
   EgressImageUri:
     Type: String
     Default: 013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-egress@sha256:6ea17c8ef86fe706b583067d18e81ac57674bd4147c452780d57483a23513c0a
@@ -28,10 +28,10 @@ Parameters:
     Description: Digest-qualified container image URI for solid-egress (ARM64, v0.9.0).
   VnetImageUri:
     Type: String
-    Default: 013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-vnet@sha256:ae95ac23cf42b39616867d2dc8714e1f63bcf6f1ad2f27b9b07f34f96858abc7
+    Default: 013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-vnet@sha256:16e173b2d15d6758f3cca71a464fae89f79e685f8a4e0d6da8514d74ab103eb1
     AllowedPattern: '^.+@sha256:[0-9a-f]{64}$'
     ConstraintDescription: Must be a digest-qualified container image URI (<repo>@sha256:<64-hex>).
-    Description: Digest-qualified container image URI for solid-vnet (ARM64, v0.9.0).
+    Description: Digest-qualified container image URI for solid-vnet (ARM64).
   AdminApiToken:
     Type: String
     NoEcho: true
@@ -203,6 +203,18 @@ Resources:
           KeyType: HASH
         - AttributeName: sk
           KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: sk-pk-index
+          KeySchema:
+            - AttributeName: sk
+              KeyType: HASH
+            - AttributeName: pk
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+          OnDemandThroughput:
+            MaxReadRequestUnits: 2000
+            MaxWriteRequestUnits: 500
 
   SolidBucketStarterTable:
     Type: AWS::DynamoDB::Table
@@ -334,6 +346,7 @@ Resources:
                   - dynamodb:TransactWriteItems
                 Resource:
                   - !GetAtt SolidControlTable.Arn
+                  - !Sub '${SolidControlTable.Arn}/index/*'
                   - !GetAtt SolidBucketStarterTable.Arn
                   - !GetAtt SolidBucketBuilderTable.Arn
                   - !GetAtt SolidBucketProTable.Arn
@@ -361,6 +374,7 @@ Resources:
                   - dynamodb:Query
                 Resource:
                   - !GetAtt SolidControlTable.Arn
+                  - !Sub '${SolidControlTable.Arn}/index/*'
 
   SolidEgressTaskRole:
     Type: AWS::IAM::Role

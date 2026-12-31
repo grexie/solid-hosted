@@ -36,7 +36,9 @@ use solid_hosted_common::{
     CloudflareSaasError, CloudflareSaasState, CustomHostnameRecord, DcvValidationMethod,
     StackRegistry, SubscriptionTier, TenantRecord, TenantRegistry, TierQuotas, UsageDelta,
 };
-use solid_hosted_dynamodb::{ControlPlaneStore, DynamoDbBucketProvider};
+use solid_hosted_dynamodb::{
+    ControlPlaneStore, ControlPlaneVersion, ControlVersionBump, DynamoDbBucketProvider,
+};
 use solid_hosted_egress::{constant_time_eq, BastionEgressTunnel};
 use solid_hosted_s3::{
     current_target_triple, release_dir_prefix, release_object_key, ArtifactRepository,
@@ -331,20 +333,39 @@ pub trait LedgerSink: Send + Sync + 'static {
 
 pub struct ControlPlaneLedgerSink(pub ControlPlaneStore);
 
+/// Safety-net full control-plane sync interval (10 minutes) guarding against rolling-deploy
+/// overlap with older replicas or out-of-band DynamoDB edits.
+const CONTROL_SAFETY_NET_SYNC_INTERVAL: Duration = Duration::from_secs(600);
+/// One-shot settle delay after a version bump so rare DynamoDB GSI propagation lag never leaves
+/// a replica stale beyond one background tick (zero reads when idle).
+const CONTROL_GSI_SETTLE_DELAY: Duration = Duration::from_secs(10);
+/// Per-replica ceiling on miss-triggered control-plane version checks from external unknown hosts.
+const DOMAIN_MISS_SYNC_MAX_PER_SEC: usize = 20;
+
+#[derive(Debug)]
+struct ControlSyncState {
+    initialized: bool,
+    last_version: ControlPlaneVersion,
+    last_full_sync: Instant,
+    settle_recheck: Option<(ControlVersionBump, Instant)>,
+}
+
+impl Default for ControlSyncState {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            last_version: ControlPlaneVersion::default(),
+            last_full_sync: Instant::now(),
+            settle_recheck: None,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl LedgerSink for ControlPlaneLedgerSink {
     async fn flush(&self, deltas: &[UsageDelta]) -> Result<()> {
         self.0.flush_usage_deltas(deltas).await?;
-        for d in deltas {
-            self.0
-                .record_meter_delta_atomic(
-                    &d.tenant_id,
-                    d.egress_bytes,
-                    d.fuel_consumed,
-                    (d.db_storage_bytes > 0).then_some(d.db_storage_bytes),
-                )
-                .await?;
-        }
+        self.0.record_meter_deltas_batch(deltas).await?;
         Ok(())
     }
 }
@@ -413,6 +434,8 @@ pub struct SolidDaemon {
     delete_challenges: Arc<Mutex<HashMap<String, passkey::DeleteAppChallenge>>>,
     auth_miss_cache: Arc<Mutex<HashMap<String, Instant>>>,
     auth_ddb_window: Arc<Mutex<VecDeque<Instant>>>,
+    domain_miss_sync_window: Arc<Mutex<VecDeque<Instant>>>,
+    control_sync_state: Arc<tokio::sync::Mutex<ControlSyncState>>,
     pub(crate) stack_txs: Arc<Mutex<HashMap<String, stacks::StackDeployTx>>>,
     pub(crate) stack_commit_lock: Arc<tokio::sync::Mutex<()>>,
     draining: Arc<AtomicBool>,
@@ -487,6 +510,8 @@ impl SolidDaemon {
             delete_challenges: Arc::new(Mutex::new(HashMap::new())),
             auth_miss_cache: Arc::new(Mutex::new(HashMap::new())),
             auth_ddb_window: Arc::new(Mutex::new(VecDeque::new())),
+            domain_miss_sync_window: Arc::new(Mutex::new(VecDeque::new())),
+            control_sync_state: Arc::new(tokio::sync::Mutex::new(ControlSyncState::default())),
             stack_txs: Arc::new(Mutex::new(HashMap::new())),
             stack_commit_lock: Arc::new(tokio::sync::Mutex::new(())),
             draining: Arc::new(AtomicBool::new(false)),
@@ -603,6 +628,23 @@ impl SolidDaemon {
             }
         }
         if win.len() >= AUTH_DDB_LOOKUP_MAX_PER_SEC {
+            return false;
+        }
+        win.push_back(now);
+        true
+    }
+
+    pub(crate) fn allow_domain_miss_sync(&self) -> bool {
+        let now = Instant::now();
+        let mut win = self.domain_miss_sync_window.lock().unwrap();
+        while let Some(&front) = win.front() {
+            if now.duration_since(front) >= Duration::from_secs(1) {
+                win.pop_front();
+            } else {
+                break;
+            }
+        }
+        if win.len() >= DOMAIN_MISS_SYNC_MAX_PER_SEC {
             return false;
         }
         win.push_back(now);
@@ -1446,7 +1488,7 @@ impl SolidDaemon {
             );
         }
         let mut rec_opt = self.registry.resolve_domain(host);
-        if rec_opt.is_none() && self.control_store.is_some() {
+        if rec_opt.is_none() && self.control_store.is_some() && self.allow_domain_miss_sync() {
             self.sync_tenants_from_control_plane().await;
             rec_opt = self.registry.resolve_domain(host);
         }
@@ -1932,20 +1974,155 @@ impl SolidDaemon {
         backfilled
     }
 
+    /// Synchronizes tenants, meters, stacks, custom hostnames, and account state from DynamoDB.
+    /// Reads only the singleton `CONTROL#VERSION` item (~0.5 RCU eventually consistent) and skips
+    /// all category queries when nothing changed, falling back to a low-frequency 10-minute
+    /// safety-net sync for rolling deploys and out-of-band edits.
     pub async fn sync_tenants_from_control_plane(&self) {
-        if let Some(store) = &self.control_store {
-            if let Ok(tenants) = store.load_all_tenants().await {
-                self.registry.reconcile_tenants(tenants);
+        let Some(store) = &self.control_store else {
+            return;
+        };
+        let mut state = self.control_sync_state.lock().await;
+        let remote_opt = match store.load_control_version().await {
+            Ok(v) => Some(v.unwrap_or_default()),
+            Err(e) => {
+                tracing::warn!("control-plane version check failed: {e:#}");
+                if state.initialized {
+                    return;
+                }
+                None
             }
-            if let Ok(stacks) = store.load_all_stacks().await {
-                self.stacks.reconcile_stacks(stacks);
+        };
+
+        let now = Instant::now();
+        let is_full_sync = !state.initialized
+            || now.duration_since(state.last_full_sync) >= CONTROL_SAFETY_NET_SYNC_INTERVAL;
+
+        let mut changed = ControlVersionBump::default();
+        if let Some(remote) = remote_opt {
+            if state.initialized {
+                changed.tenants = remote.tenants != state.last_version.tenants;
+                changed.meters = remote.meters != state.last_version.meters;
+                changed.stacks = remote.stacks != state.last_version.stacks;
+                changed.custom_hostnames =
+                    remote.custom_hostnames != state.last_version.custom_hostnames;
+                changed.accounts = remote.accounts != state.last_version.accounts;
             }
-            if let Ok(hostnames) = store.load_all_custom_hostnames().await {
-                for ch in hostnames {
-                    self.cloudflare_saas.upsert_record(ch);
+        }
+
+        let mut due_settle = ControlVersionBump::default();
+        if let Some((pending, due_at)) = state.settle_recheck {
+            if now >= due_at {
+                due_settle = pending;
+                state.settle_recheck = None;
+            }
+        }
+
+        let need_tenants = is_full_sync || changed.tenants || due_settle.tenants;
+        let need_meters = is_full_sync || changed.meters || due_settle.meters;
+        let need_stacks = is_full_sync || changed.stacks || due_settle.stacks;
+        let need_custom_hostnames =
+            is_full_sync || changed.custom_hostnames || due_settle.custom_hostnames;
+        let need_accounts = is_full_sync || changed.accounts || due_settle.accounts;
+
+        if !(need_tenants
+            || need_meters
+            || need_stacks
+            || need_custom_hostnames
+            || need_accounts)
+        {
+            return;
+        }
+
+        let mut all_ok = true;
+        if need_tenants {
+            match store.load_all_tenants().await {
+                Ok(tenants) => {
+                    self.registry.reconcile_tenants(tenants);
+                    if let Some(remote) = remote_opt {
+                        state.last_version.tenants = remote.tenants;
+                        state.last_version.meters = remote.meters;
+                    }
+                }
+                Err(e) => {
+                    all_ok = false;
+                    tracing::warn!("control-plane tenant sync failed: {e:#}");
                 }
             }
-            let _ = store.hydrate_account_store(&self.accounts).await;
+        } else if need_meters {
+            match store.load_all_meters().await {
+                Ok(meters) => {
+                    self.registry.merge_meters(&meters);
+                    if let Some(remote) = remote_opt {
+                        state.last_version.meters = remote.meters;
+                    }
+                }
+                Err(e) => {
+                    all_ok = false;
+                    tracing::warn!("control-plane meter sync failed: {e:#}");
+                }
+            }
+        }
+
+        if need_stacks {
+            match store.load_all_stacks().await {
+                Ok(stacks) => {
+                    self.stacks.reconcile_stacks(stacks);
+                    if let Some(remote) = remote_opt {
+                        state.last_version.stacks = remote.stacks;
+                    }
+                }
+                Err(e) => {
+                    all_ok = false;
+                    tracing::warn!("control-plane stack sync failed: {e:#}");
+                }
+            }
+        }
+
+        if need_custom_hostnames {
+            match store.load_all_custom_hostnames().await {
+                Ok(hostnames) => {
+                    for ch in hostnames {
+                        self.cloudflare_saas.upsert_record(ch);
+                    }
+                    if let Some(remote) = remote_opt {
+                        state.last_version.custom_hostnames = remote.custom_hostnames;
+                    }
+                }
+                Err(e) => {
+                    all_ok = false;
+                    tracing::warn!("control-plane custom hostname sync failed: {e:#}");
+                }
+            }
+        }
+
+        if need_accounts {
+            match store.hydrate_account_store(&self.accounts).await {
+                Ok(()) => {
+                    if let Some(remote) = remote_opt {
+                        state.last_version.accounts = remote.accounts;
+                    }
+                }
+                Err(e) => {
+                    all_ok = false;
+                    tracing::warn!("control-plane account store sync failed: {e:#}");
+                }
+            }
+        }
+
+        if let Some(remote) = remote_opt {
+            if all_ok {
+                state.last_version.version = remote.version;
+            }
+        }
+        if is_full_sync && all_ok {
+            state.initialized = true;
+            state.last_full_sync = now;
+        }
+        if changed.any() {
+            let mut merged = state.settle_recheck.map(|(b, _)| b).unwrap_or_default();
+            merged.merge(changed);
+            state.settle_recheck = Some((merged, Instant::now() + CONTROL_GSI_SETTLE_DELAY));
         }
     }
 
@@ -2406,11 +2583,15 @@ impl SolidDaemon {
         }
         rec.cancelled = true;
         if let Some(store) = &self.control_store {
+            let ttl_epoch_s = rec
+                .expires_at_epoch_s
+                .max(solid_hosted_common::now_epoch_s().saturating_add(3600));
             let _ = store
-                .save_json_item(
+                .save_json_item_with_ttl(
                     &format!("DELETE_APPROVAL#{}", rec.approval_id),
                     "APPROVAL",
                     &rec,
+                    ttl_epoch_s,
                 )
                 .await;
         }
@@ -2486,7 +2667,7 @@ impl SolidDaemon {
         }
 
         let mut rec_opt = self.registry.resolve_domain(host);
-        if rec_opt.is_none() && self.control_store.is_some() {
+        if rec_opt.is_none() && self.control_store.is_some() && self.allow_domain_miss_sync() {
             self.sync_tenants_from_control_plane().await;
             rec_opt = self.registry.resolve_domain(host);
         }
@@ -2873,11 +3054,12 @@ impl SolidDaemon {
         );
         self.sync_ws_mesh_peers(self_mesh_url.as_deref()).await;
 
-        // Periodic usage delta flusher + DynamoDB tenant & WS mesh peer sync for auto-scaling ECS Fargate replicas.
+        // Periodic usage delta flusher + version-gated DynamoDB control-plane & WS mesh peer sync.
         let daemon_flush = self.clone();
         let mesh_url_bg = self_mesh_url.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(10));
+            let period = Duration::from_secs(10);
+            let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             loop {
                 interval.tick().await;
                 if daemon_flush.is_draining() {

@@ -37,21 +37,16 @@ async fn main() -> Result<()> {
     let control_store = if let Some(ctrl_table) = ctrl_table_env {
         let aws_cfg = aws_config::load_from_env().await;
         let ddb = aws_sdk_dynamodb::Client::new(&aws_cfg);
-        let store = ControlPlaneStore::new_for_stacks_only(ddb, ctrl_table);
-        match store.load_all_stacks().await {
-            Ok(list) => {
-                tracing::info!(count = list.len(), "loaded stacks from DynamoDB control plane");
-                for s in list {
-                    stacks.upsert_stack(s);
-                }
-            }
-            Err(e) => tracing::warn!("failed to load stacks on startup: {e:#}"),
-        }
-        Some(store)
+        Some(ControlPlaneStore::new_for_stacks_only(ddb, ctrl_table))
     } else {
         None
     };
 
     let router = StackVnetRouter::new(stacks, upstream_daemon_url, shared_secret, control_store);
+    router.sync_from_control_plane().await;
+    tracing::info!(
+        count = router.stacks.list_all().len(),
+        "loaded stacks from DynamoDB control plane"
+    );
     router.serve(bind).await
 }

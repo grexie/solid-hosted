@@ -1422,6 +1422,14 @@ struct MockDynamoState {
     inject_account_cas_bump: Option<(String, u64)>,
     /// If true, fails the next `TransactWriteItems` targeting a `STACK#` item with HTTP 500.
     fail_next_stack_tx: bool,
+    /// If true, `Query` against `sk-pk-index` returns `ValidationException` (simulating a
+    /// pre-migration table or backfilling GSI during a zero-downtime rolling deploy).
+    disable_sk_pk_index: bool,
+    get_item_count: usize,
+    query_count: usize,
+    scan_count: usize,
+    consistent_read_count: usize,
+    last_queried_sks: Vec<String>,
 }
 
 async fn spawn_mock_dynamodb() -> (
@@ -1615,6 +1623,10 @@ fn handle_mock_ddb_op(
 ) -> (u16, serde_json::Value) {
     let mut guard = state.lock().unwrap();
     if target.ends_with(".GetItem") {
+        guard.get_item_count += 1;
+        if payload["ConsistentRead"].as_bool() == Some(true) {
+            guard.consistent_read_count += 1;
+        }
         let key = ddb_key(&payload["Key"]);
         if let Some(ref hide_id) = guard.hide_cred_on_get {
             if key.0 == format!("CRED#{hide_id}") {
@@ -1674,7 +1686,50 @@ fn handle_mock_ddb_op(
         }
         return (200, serde_json::json!({}));
     }
+    if target.ends_with(".Query") {
+        guard.query_count += 1;
+        if payload["ConsistentRead"].as_bool() == Some(true) {
+            guard.consistent_read_count += 1;
+        }
+        let idx = payload["IndexName"].as_str().unwrap_or("");
+        let eav = payload.get("ExpressionAttributeValues");
+        if idx == solid_hosted_dynamodb::SK_PK_INDEX_NAME {
+            if guard.disable_sk_pk_index {
+                return (
+                    400,
+                    serde_json::json!({
+                        "__type": "com.amazonaws.dynamodb.v20120810#ValidationException",
+                        "message": "The table does not have the specified index: sk-pk-index"
+                    }),
+                );
+            }
+            let want_sk = eav.and_then(|m| m[":sk"]["S"].as_str()).unwrap_or("");
+            let want_pkp = eav.and_then(|m| m[":pkp"]["S"].as_str());
+            guard.last_queried_sks.push(want_sk.to_string());
+            let mut out = Vec::new();
+            for row in guard.items.values() {
+                let sk = row["sk"]["S"].as_str().unwrap_or("");
+                let pk = row["pk"]["S"].as_str().unwrap_or("");
+                if sk == want_sk && want_pkp.map(|p| pk.starts_with(p)).unwrap_or(true) {
+                    out.push(row.clone());
+                }
+            }
+            return (200, serde_json::json!({ "Items": out }));
+        }
+        let want_pk = eav.and_then(|m| m[":pk"]["S"].as_str()).unwrap_or("");
+        let mut out = Vec::new();
+        for row in guard.items.values() {
+            if row["pk"]["S"].as_str() == Some(want_pk) {
+                out.push(row.clone());
+            }
+        }
+        return (200, serde_json::json!({ "Items": out }));
+    }
     if target.ends_with(".Scan") {
+        guard.scan_count += 1;
+        if payload["ConsistentRead"].as_bool() == Some(true) {
+            guard.consistent_read_count += 1;
+        }
         let filter = payload["FilterExpression"].as_str().unwrap_or("");
         let eav = payload.get("ExpressionAttributeValues");
         let mut out = Vec::new();
@@ -3371,6 +3426,8 @@ services:
         .next()
         .unwrap();
     assert!(!vnet_role_block.contains("dynamodb:Scan"));
+    assert!(vnet_role_block.contains("${SolidControlTable.Arn}/index/*"));
+    assert!(cfn.contains("IndexName: sk-pk-index"));
     assert!(cfn.contains("DeletionProtectionEnabled: true"));
     assert!(cfn.contains("AttributeName: ttl_epoch_s"));
     assert!(cfn.contains("routing.http.drop_invalid_header_fields.enabled"));
@@ -3379,10 +3436,10 @@ services:
     assert!(cfn.contains("CWASM_HMAC_SECRET"));
     assert!(cfn.contains("@sha256:[0-9a-f]{64}"));
     assert!(cfn.contains(
-        "013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-daemon@sha256:e277e43c8562db6e4b3d13b22182640484e3075f264e23bbb5f8c980e39f99b6"
+        "013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-daemon@sha256:1f215096484c9a2a0dd82a5a15372651b62b9a653c7838c9be9597a1a788abe8"
     ));
     assert!(cfn.contains(
-        "013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-vnet@sha256:ae95ac23cf42b39616867d2dc8714e1f63bcf6f1ad2f27b9b07f34f96858abc7"
+        "013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-vnet@sha256:16e173b2d15d6758f3cca71a464fae89f79e685f8a4e0d6da8514d74ab103eb1"
     ));
     assert!(cfn.contains(
         "013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-egress@sha256:6ea17c8ef86fe706b583067d18e81ac57674bd4147c452780d57483a23513c0a"
@@ -3390,5 +3447,300 @@ services:
     assert_eq!(cfn.matches("ReadonlyRootFilesystem: true").count(), 3);
     assert_eq!(cfn.matches("User: '10001:10001'").count(), 3);
     assert_eq!(cfn.matches("ContainerPath: /tmp").count(), 3);
+    ddb_srv.abort();
+}
+
+#[tokio::test]
+async fn control_plane_sync_uses_version_gating_gsi_queries_eventual_reads_and_ttls() {
+    use solid_daemon::LedgerSink as _;
+    use solid_hosted_common::{
+        AccountRecord, BillingMode, CustomHostnameRecord, CustomHostnameStatus,
+        DcvValidationMethod, McpTokenRecord, OrgRole, OrgUser, SessionRecord, SubscriptionTier,
+        TenantRecord, UsageDelta,
+    };
+
+    let (store, ddb_state, ddb_srv) = spawn_mock_dynamodb().await;
+    let replica = new_cluster_replica(store.clone(), None);
+    let vnet = solid_vnet::StackVnetRouter::new(
+        solid_hosted_common::StackRegistry::new(),
+        "http://127.0.0.1:8080",
+        "secret",
+        Some(store.clone()),
+    );
+
+    // Seed initial tenant + org + user + session + custom hostname + usage ledger rows + ws peer.
+    let now_s = solid_hosted_common::now_epoch_s();
+    let org = AccountRecord {
+        account_id: "org_ctrl_opt".into(),
+        handle: "opt-org".into(),
+        billing_mode: BillingMode::BaseApps,
+        paid_app_slots: 2,
+        prepaid_microcents: 0,
+        owned_tenants: vec!["t_opt_1".into()],
+        env_vars: BTreeMap::new(),
+        stripe_customer_id: None,
+        created_at_epoch_s: now_s,
+    };
+    store.save_account(&org).await.unwrap();
+    let user = OrgUser {
+        user_id: "usr_opt_1".into(),
+        org_id: "org_ctrl_opt".into(),
+        username: "alice".into(),
+        role: OrgRole::Owner,
+        enabled: true,
+        auth_epoch: 0,
+        created_at_epoch_s: now_s,
+    };
+    store.save_user(&user).await.unwrap();
+
+    // Session & revoked MCP token MUST always receive `ttl_epoch_s` (even if expires_at_epoch_s == 0).
+    let sess_no_exp = SessionRecord {
+        token_sha256: "sess_hash_opt_1".into(),
+        user_id: user.user_id.clone(),
+        org_id: org.account_id.clone(),
+        auth_epoch: 0,
+        expires_at_epoch_s: 0,
+    };
+    store.save_session(&sess_no_exp).await.unwrap();
+    let revoked_tok = McpTokenRecord {
+        token_id: "tok_opt_1".into(),
+        token_sha256: "tok_hash_opt_1".into(),
+        account_id: org.account_id.clone(),
+        user_id: user.user_id.clone(),
+        name: "revoked".into(),
+        scopes: vec!["apps:read".into()],
+        auth_epoch: 0,
+        created_at_epoch_s: now_s,
+        expires_at_epoch_s: now_s + 365 * 86_400,
+        revoked: true,
+    };
+    store.save_mcp_token(&revoked_tok).await.unwrap();
+
+    let tenant = TenantRecord {
+        tenant_id: "t_opt_1".into(),
+        tier: SubscriptionTier::Starter,
+        subscription_active: true,
+        domains: vec!["opt1.grexie.dev".into()],
+        owner_account_id: Some(org.account_id.clone()),
+        ..TenantRecord::default()
+    };
+    store.save_tenant(&tenant).await.unwrap();
+
+    let ch = CustomHostnameRecord {
+        id: "ch_opt_1".into(),
+        tenant_id: "t_opt_1".into(),
+        hostname: "app.opt.example.com".into(),
+        validation_method: DcvValidationMethod::Txt,
+        status: CustomHostnameStatus::Active,
+        ssl_status: Some("active".into()),
+        fallback_origin: "solid.grexie.com".into(),
+        dcv_delegation_cname: None,
+        txt_name: None,
+        txt_value: None,
+        created_at_epoch_s: now_s,
+        last_polled_epoch_s: now_s,
+    };
+    store.save_custom_hostname(&ch).await.unwrap();
+
+    // Flush usage deltas + meter counters + ws mesh peer heartbeat -> verify TTL attributes!
+    let sink = solid_daemon::ControlPlaneLedgerSink(store.clone());
+    sink.flush(&[UsageDelta {
+        tenant_id: "t_opt_1".into(),
+        requests: 5,
+        fuel_consumed: 9001,
+        egress_bytes: 4096,
+        rcu_consumed: 1.0,
+        wcu_consumed: 1.0,
+        db_storage_bytes: 2048,
+        db_storage_mb: 1.0,
+        ..UsageDelta::default()
+    }])
+    .await
+    .unwrap();
+    store
+        .upsert_ws_mesh_peer("rep_opt_1", "http://10.0.0.5:8080", now_s * 1000)
+        .await
+        .unwrap();
+
+    {
+        let st = ddb_state.lock().unwrap();
+        // Verify TTLs on USAGE#, METER#, SESSION#, MCPTOKEN#, WS_MESH#PEERS:
+        let usage_row = st
+            .items
+            .iter()
+            .find(|((pk, _), _)| pk == "USAGE#t_opt_1")
+            .expect("USAGE# row present")
+            .1;
+        assert!(usage_row["ttl_epoch_s"]["N"].as_str().is_some());
+        let meter_row = st
+            .items
+            .get(&("METER#t_opt_1".into(), "METER".into()))
+            .expect("METER# row present");
+        assert!(meter_row["ttl_epoch_s"]["N"].as_str().is_some());
+        let sess_row = st
+            .items
+            .get(&("SESSION#sess_hash_opt_1".into(), "SESSION".into()))
+            .expect("SESSION# row present");
+        assert!(sess_row["ttl_epoch_s"]["N"].as_str().is_some());
+        let tok_row = st
+            .items
+            .get(&("MCPTOKEN#tok_hash_opt_1".into(), "MCPTOKEN".into()))
+            .expect("MCPTOKEN# row present");
+        let tok_ttl: u64 = tok_row["ttl_epoch_s"]["N"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(tok_ttl <= now_s + solid_hosted_dynamodb::REVOKED_MCP_TOKEN_TTL_SECS + 5);
+        let peer_row = st
+            .items
+            .get(&("WS_MESH#PEERS".into(), "rep_opt_1".into()))
+            .expect("WS_MESH#PEERS row present");
+        assert!(peer_row["ttl_epoch_s"]["N"].as_str().is_some());
+    }
+
+    // 1. Initial sync uses ONLY `sk-pk-index` Queries (0 Scans, 0 strongly consistent reads)!
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.get_item_count = 0;
+        st.query_count = 0;
+        st.scan_count = 0;
+        st.consistent_read_count = 0;
+        st.last_queried_sks.clear();
+    }
+    replica.sync_tenants_from_control_plane().await;
+    vnet.sync_from_control_plane().await;
+    {
+        let st = ddb_state.lock().unwrap();
+        assert_eq!(st.scan_count, 0, "initial sync must use sk-pk-index Query, never Scan");
+        assert_eq!(st.consistent_read_count, 0, "background sync reads must be eventually consistent");
+        assert!(st.query_count >= 10, "expected targeted GSI queries on initial hydration");
+    }
+    assert_eq!(
+        replica.registry.get_tenant("t_opt_1").unwrap().period_egress_bytes,
+        4096
+    );
+    assert!(replica.cloudflare_saas.get_record("app.opt.example.com").is_some());
+
+    // 2. Idle background ticks: 0 Scans, 0 Queries, ONLY 1 eventually-consistent GetItem per replica!
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.get_item_count = 0;
+        st.query_count = 0;
+        st.scan_count = 0;
+        st.consistent_read_count = 0;
+        st.last_queried_sks.clear();
+    }
+    replica.sync_tenants_from_control_plane().await;
+    replica.sync_tenants_from_control_plane().await;
+    vnet.sync_from_control_plane().await;
+    {
+        let st = ddb_state.lock().unwrap();
+        assert_eq!(st.scan_count, 0, "idle ticks must perform 0 scans");
+        assert_eq!(st.query_count, 0, "idle ticks must perform 0 queries when control_version unchanged");
+        assert_eq!(st.get_item_count, 3, "each idle tick performs exactly 1 GetItem on CONTROL#VERSION");
+        assert_eq!(st.consistent_read_count, 0, "version poll must be eventually consistent");
+    }
+
+    // 3. Meter-only update reloads ONLY `METER` via GSI (never tenants/stacks/accounts/hostnames)!
+    sink.flush(&[UsageDelta {
+        tenant_id: "t_opt_1".into(),
+        requests: 1,
+        fuel_consumed: 100,
+        egress_bytes: 1024,
+        db_storage_bytes: 4096,
+        db_storage_mb: 1.0,
+        ..UsageDelta::default()
+    }])
+    .await
+    .unwrap();
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.get_item_count = 0;
+        st.query_count = 0;
+        st.scan_count = 0;
+        st.consistent_read_count = 0;
+        st.last_queried_sks.clear();
+    }
+    replica.sync_tenants_from_control_plane().await;
+    vnet.sync_from_control_plane().await;
+    {
+        let st = ddb_state.lock().unwrap();
+        assert_eq!(st.scan_count, 0);
+        assert_eq!(st.consistent_read_count, 0);
+        assert_eq!(st.last_queried_sks, vec!["METER".to_string()], "meter update must ONLY query METER partition");
+    }
+    let updated_t = replica.registry.get_tenant("t_opt_1").unwrap();
+    assert_eq!(updated_t.period_egress_bytes, 5120);
+    assert_eq!(updated_t.db_storage_bytes, 4096);
+
+    // 4. Deleting a tenant cleans up `METER#<tid>` and updates replica via targeted queries!
+    let mut updated_org = org.clone();
+    updated_org.owned_tenants.clear();
+    store.delete_tenant_atomic("t_opt_1", &updated_org).await.unwrap();
+    assert!(
+        !ddb_state
+            .lock()
+            .unwrap()
+            .items
+            .contains_key(&("METER#t_opt_1".into(), "METER".into())),
+        "deleting tenant must clean up its METER# row"
+    );
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.scan_count = 0;
+        st.last_queried_sks.clear();
+    }
+    replica.sync_tenants_from_control_plane().await;
+    assert!(replica.registry.get_tenant("t_opt_1").is_none());
+    {
+        let st = ddb_state.lock().unwrap();
+        assert_eq!(st.scan_count, 0);
+        assert!(!st.last_queried_sks.contains(&"STACK".to_string()));
+        assert!(!st.last_queried_sks.contains(&"CUSTOM_HOST".to_string()));
+    }
+
+    // 5. Rolling-deploy fallback: when `sk-pk-index` is absent/backfilling, falls back cleanly
+    //    to eventually-consistent Scan without failing!
+    let t2 = TenantRecord {
+        tenant_id: "t_opt_2".into(),
+        tier: SubscriptionTier::Starter,
+        subscription_active: true,
+        domains: vec!["opt2.grexie.dev".into()],
+        owner_account_id: Some(org.account_id.clone()),
+        ..TenantRecord::default()
+    };
+    store.save_tenant(&t2).await.unwrap();
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.disable_sk_pk_index = true;
+        st.scan_count = 0;
+        st.consistent_read_count = 0;
+    }
+    let loaded_fallback = store.load_all_tenants().await.unwrap();
+    assert_eq!(loaded_fallback.len(), 1);
+    assert_eq!(loaded_fallback[0].tenant_id, "t_opt_2");
+    {
+        let st = ddb_state.lock().unwrap();
+        assert!(st.scan_count >= 1, "should fall back to scan when GSI unavailable");
+        assert_eq!(st.consistent_read_count, 0, "fallback scan must be eventually consistent");
+    }
+
+    // Also verify `hydrate_account_store` falls back to a SINGLE scan (not 6 scans) when GSI unavailable:
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.scan_count = 0;
+    }
+    let fresh_accounts = solid_hosted_common::AccountStore::new();
+    store.hydrate_account_store(&fresh_accounts).await.unwrap();
+    assert!(fresh_accounts.get_account("org_ctrl_opt").is_some());
+    assert_eq!(
+        ddb_state.lock().unwrap().scan_count,
+        1,
+        "hydrate_account_store fallback must use a single scan, not 6"
+    );
+
+    // Silence unused BillingMode import warning if unused in future refactors.
+    let _ = BillingMode::BaseApps;
     ddb_srv.abort();
 }

@@ -484,6 +484,7 @@ impl TenantRegistry {
                     record.period_egress_bytes.max(prev.period_egress_bytes);
                 record.period_fuel_consumed =
                     record.period_fuel_consumed.max(prev.period_fuel_consumed);
+                record.db_storage_bytes = record.db_storage_bytes.max(prev.db_storage_bytes);
                 if record.owner_account_id.is_none() {
                     record.prepaid_microcents =
                         record.prepaid_microcents.min(prev.prepaid_microcents);
@@ -500,6 +501,22 @@ impl TenantRegistry {
                 }
             }
             tmap.insert(record.tenant_id.clone(), record);
+        }
+    }
+
+    /// Merges durable monotonic `METER#<tenant_id>` counters (`egress_bytes`, `fuel_consumed`,
+    /// `db_storage_bytes`) into existing in-memory tenants without reloading full `TENANT#` records.
+    pub fn merge_meters(&self, meters: &HashMap<String, (u64, u64, u64)>) {
+        if meters.is_empty() {
+            return;
+        }
+        let mut tmap = self.tenants.write().unwrap();
+        for (tenant_id, (egress, fuel, db_bytes)) in meters {
+            if let Some(rec) = tmap.get_mut(tenant_id) {
+                rec.period_egress_bytes = rec.period_egress_bytes.max(*egress);
+                rec.period_fuel_consumed = rec.period_fuel_consumed.max(*fuel);
+                rec.db_storage_bytes = rec.db_storage_bytes.max(*db_bytes);
+            }
         }
     }
 
