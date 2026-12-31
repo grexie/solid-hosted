@@ -18,6 +18,12 @@
   <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
   <link rel="stylesheet" href="/styles.css?v=20261224" />
   <link rel="stylesheet" href="/hosted.css?v=20261224" />
+  <meta name="posthog-token" content="phc_tSF2nrSdG2W2uPfxxtgde7UYxqQZSD6PSs4MvJdoETLx" />
+  <meta name="posthog-host" content="https://p.grexie.com" />
+  <meta name="posthog-ui-host" content="https://us.posthog.com" />
+  <meta name="posthog-app" content="solid-hosted" />
+  <script src="/console-guard.js"></script>
+  <script src="/posthog.js" defer></script>
 </head>
 <body>
   <header class="nav">
@@ -57,13 +63,13 @@
       </div>
 
       <!-- Invite / Reset Link Banner (auto-shown when ?invite=inv_... is present) -->
-      <div id="invite-panel" class="panel hidden" style="max-width:520px;margin:0 auto 28px;border:1.5px solid var(--accent)">
+      <div id="invite-panel" class="panel hidden ph-no-capture" data-pii="true" style="max-width:520px;margin:0 auto 28px;border:1.5px solid var(--accent)">
         <span class="bento-tag">Secure One-Time Passkey Invite</span>
         <h2 id="invite-title" style="margin-top:6px">Join Organisation</h2>
-        <p id="invite-desc" style="color:var(--ink-secondary);font-size:14px;margin:0 0 18px"></p>
+        <p id="invite-desc" class="ph-no-capture" data-pii="true" style="color:var(--ink-secondary);font-size:14px;margin:0 0 18px"></p>
         <div class="field">
           <label for="invite-label">Passkey Device Label (optional)</label>
-          <input id="invite-label" type="text" placeholder="e.g. MacBook Touch ID" />
+          <input id="invite-label" class="ph-no-capture" data-pii="true" type="text" placeholder="e.g. MacBook Touch ID" />
         </div>
         <button id="btn-accept-invite" class="btn btn-primary" style="width:100%" type="button">
           Register Passkey &amp; Activate Account
@@ -88,11 +94,11 @@
           <p style="color:var(--ink-secondary);font-size:14px;margin:0 0 16px">
             You become the Organisation <strong>Owner</strong> and can invite teammates with their own usernames &amp; Passkeys.
           </p>
-          <div class="field">
+          <div class="field ph-no-capture" data-pii="true">
             <label for="reg-org-name">Organisation Name</label>
             <input id="reg-org-name" type="text" placeholder="e.g. Grexie Labs" />
           </div>
-          <div class="field">
+          <div class="field ph-no-capture" data-pii="true">
             <label for="reg-username">Your Username (scoped to this org)</label>
             <input id="reg-username" type="text" placeholder="e.g. tim" />
           </div>
@@ -108,10 +114,10 @@
       <div style="display:flex;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:16px">
         <div>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-            <h1 id="org-title" style="margin:0;font-size:32px;letter-spacing:-0.03em">Organisation</h1>
+            <h1 id="org-title" class="ph-no-capture" data-pii="true" style="margin:0;font-size:32px;letter-spacing:-0.03em">Organisation</h1>
             <span id="user-role-badge" class="badge badge-owner">owner</span>
           </div>
-          <p id="user-subtitle" style="margin:4px 0 0;color:var(--ink-secondary);font-size:14px"></p>
+          <p id="user-subtitle" class="ph-no-capture" data-pii="true" style="margin:4px 0 0;color:var(--ink-secondary);font-size:14px"></p>
         </div>
         <div style="display:flex;gap:12px;flex-wrap:wrap">
           <div class="metric-chip" style="padding:12px 16px">
@@ -200,7 +206,7 @@
       </div>
 
       <!-- TAB: solid-storage (BYO S3/R2) -->
-      <div class="tab-pane hidden" id="tab-storage">
+      <div class="tab-pane hidden ph-no-capture" data-pii="true" id="tab-storage">
         <div class="panel" style="max-width:680px">
           <span class="bento-tag">solid-storage · Writable VFS</span>
           <h3>Mount Bring-Your-Own S3 / R2 / MinIO Bucket</h3>
@@ -223,7 +229,7 @@
       </div>
 
       <!-- TAB: Org & App Env Vars (Public + Write-Only Secrets) -->
-      <div class="tab-pane hidden" id="tab-env">
+      <div class="tab-pane hidden ph-no-capture" data-pii="true" id="tab-env">
         <div class="auth-grid" style="max-width:none;margin:0">
           <div class="panel">
             <span class="bento-tag">Inherited By All Org Apps</span>
@@ -259,7 +265,7 @@
       </div>
 
       <!-- TAB: Multi-User Team & RBAC -->
-      <div class="tab-pane hidden" id="tab-team">
+      <div class="tab-pane hidden ph-no-capture" data-pii="true" id="tab-team">
         <div class="panel" style="margin-bottom:20px">
           <h3>Invite User with Unique Passkey Link</h3>
           <p style="font-size:13.5px;color:var(--ink-secondary);margin:0 0 14px">
@@ -294,7 +300,7 @@
       </div>
 
       <!-- TAB: Personal Passkey -> MCP Server Connection -->
-      <div class="tab-pane hidden" id="tab-mcp">
+      <div class="tab-pane hidden ph-no-capture" data-pii="true" id="tab-mcp">
         <div class="panel" style="max-width:760px">
           <span class="bento-tag">Per-User Passkey MCP Access</span>
           <h3>Connect Your AI Agent to <code>https://solid.grexie.com/mcp</code></h3>
@@ -408,7 +414,7 @@
     </section>
   </main>
 
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden ph-no-capture" data-pii="true"></div>
   <script src="/console.js?v=20261229a"></script>
 <script src="https://hello.grexie.com/support.js" defer></script>
 </body>

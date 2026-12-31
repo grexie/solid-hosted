@@ -13,6 +13,9 @@
   }
 
   function toast(msg, isErr = false) {
+    if (isErr) {
+      console.error("[solid:console] ui error notice", { reason: String(msg || "unknown") });
+    }
     const el = $("toast");
     if (!el) return;
     el.textContent = msg;
@@ -48,7 +51,16 @@
     const text = await resp.text();
     let json = {};
     try { json = JSON.parse(text); } catch (_) { json = { error: text }; }
-    if (!resp.ok) throw new Error(json.error || `HTTP ${resp.status}`);
+    if (!resp.ok) {
+      const reason = json.error || `HTTP ${resp.status}`;
+      console.error("[solid:api] request failed", {
+        method: opts.method || "GET",
+        path,
+        status: resp.status,
+        reason,
+      });
+      throw new Error(reason);
+    }
     return json;
   }
 
