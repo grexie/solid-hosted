@@ -2628,7 +2628,26 @@ async fn custom_domains_auto_provision_poll_and_promote_when_cloudflare_active()
         200
     );
 
-    // 5. Once all pending domains are promoted, subsequent poll ticks make ZERO Cloudflare API calls!
+    // 5. Once all pending domains are promoted, even an orphaned pending `CUSTOM_HOST#` record for an
+    //    already-active domain makes ZERO Cloudflare API calls on subsequent poll ticks!
+    daemon.cloudflare_saas.upsert_record(solid_hosted_common::CustomHostnameRecord {
+        id: "cf-ch-orphaned-hello".into(),
+        cloudflare_id: None,
+        tenant_id: "app_cf_main".into(),
+        hostname: "cf-main.grexie.dev".into(),
+        validation_method: DcvValidationMethod::Http,
+        status: CustomHostnameStatus::PendingValidation,
+        ssl_status: Some("pending_validation".into()),
+        fallback_origin: "solid.grexie.com".into(),
+        dcv_delegation_cname: None,
+        txt_name: None,
+        txt_value: None,
+        ssl_txt_name: None,
+        ssl_txt_value: None,
+        verification_errors: Vec::new(),
+        created_at_epoch_s: now_s,
+        last_polled_epoch_s: now_s,
+    });
     let gets_before = mock_cf.get_calls.lock().unwrap().len();
     let polled_4 = daemon.poll_pending_custom_hostnames_once(now_s + 120).await;
     assert_eq!(polled_4, 0);

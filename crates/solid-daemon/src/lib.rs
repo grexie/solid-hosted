@@ -2826,7 +2826,25 @@ impl SolidDaemon {
 
         for rec in self.cloudflare_saas.list_pending() {
             let clean = solid_hosted_common::normalize_domain_key(&rec.hostname);
-            if !clean.is_empty() && seen.insert(clean.clone()) {
+            if clean.is_empty() {
+                continue;
+            }
+            // Skip orphaned `CUSTOM_HOST#` records whose tenant no longer exists or already
+            // routes the hostname as active in `domains` (not in `pending_domains`).
+            let still_pending_on_tenant = self
+                .registry
+                .get_tenant(&rec.tenant_id)
+                .map(|t| {
+                    t.pending_domains
+                        .iter()
+                        .any(|d| solid_hosted_common::normalize_domain_key(d) == clean)
+                        || !t
+                            .domains
+                            .iter()
+                            .any(|d| solid_hosted_common::normalize_domain_key(d) == clean)
+                })
+                .unwrap_or(false);
+            if still_pending_on_tenant && seen.insert(clean.clone()) {
                 candidates.push(clean);
             }
         }
