@@ -373,10 +373,13 @@ async fn execute_tool(
                     rec.env_vars.remove(&key);
                 }
             }
-            daemon.registry.upsert_tenant(rec.clone());
             if let Some(store) = &daemon.control_store {
-                let _ = store.save_tenant(&rec).await;
+                store
+                    .save_tenant(&rec)
+                    .await
+                    .map_err(|e| format!("temporary control-plane store error: {e}"))?;
             }
+            daemon.registry.upsert_tenant(rec.clone());
             Ok(serde_json::json!({
                 "app_id": app_id,
                 "env_vars": render_env_views(&rec.env_vars)
@@ -397,13 +400,20 @@ async fn execute_tool(
                     secret,
                     value_sealed: Some(false),
                 });
-            let org = daemon
-                .accounts
-                .set_org_env(&ctx.org.account_id, key, entry)
-                .ok_or("organisation not found")?;
-            if let Some(store) = &daemon.control_store {
-                let _ = store.save_account(&org).await;
-            }
+            let org = if let Some(store) = &daemon.control_store {
+                let updated = store
+                    .update_account_env_atomic(&ctx.org.account_id, &key, entry)
+                    .await
+                    .map_err(|e| format!("temporary control-plane store error: {e}"))?
+                    .ok_or("organisation not found")?;
+                daemon.accounts.upsert_account(updated.clone());
+                updated
+            } else {
+                daemon
+                    .accounts
+                    .set_org_env(&ctx.org.account_id, key, entry)
+                    .ok_or("organisation not found")?
+            };
             Ok(serde_json::json!({
                 "org_id": org.account_id,
                 "org_env_vars": render_env_views(&org.env_vars)
@@ -446,10 +456,13 @@ async fn execute_tool(
             rec.storage_mounts.retain(|m| m.mount_path != mount.mount_path);
             let view = mount.public_view();
             rec.storage_mounts.push(mount);
-            daemon.registry.upsert_tenant(rec.clone());
             if let Some(store) = &daemon.control_store {
-                let _ = store.save_tenant(&rec).await;
+                store
+                    .save_tenant(&rec)
+                    .await
+                    .map_err(|e| format!("temporary control-plane store error: {e}"))?;
             }
+            daemon.registry.upsert_tenant(rec.clone());
             Ok(serde_json::json!({
                 "app_id": app_id,
                 "mounted": view
@@ -495,12 +508,20 @@ async fn execute_tool(
                     }
                     let (user, inv, url) = daemon
                         .passkey
-                        .invite_user(&ctx.org.account_id, username, role, &daemon.accounts)
+                        .prepare_invite_user(&ctx.org.account_id, username, role, &daemon.accounts)
                         .map_err(|e| e.to_string())?;
                     if let Some(store) = &daemon.control_store {
-                        let _ = store.save_user(&user).await;
-                        let _ = store.save_invite(&inv).await;
+                        store
+                            .save_user(&user)
+                            .await
+                            .map_err(|e| format!("temporary auth store error: {e}"))?;
+                        store
+                            .save_invite(&inv)
+                            .await
+                            .map_err(|e| format!("temporary auth store error: {e}"))?;
                     }
+                    daemon.accounts.upsert_user(user.clone());
+                    daemon.accounts.upsert_invite(inv.clone());
                     Ok(serde_json::json!({
                         "user": user,
                         "passkey_signup_url": url,
@@ -517,21 +538,48 @@ async fn execute_tool(
                     if !ctx.user.role.can_manage_target_role(target.role) {
                         return Err("forbidden: insufficient role to reset this user".into());
                     }
-                    let (removed_creds, revoked_tokens, updated_user, inv, url) =
-                        daemon.passkey.reset_user_passkey(&target, &daemon.accounts);
+                    let (removed_creds, revoked_tokens, updated_user, inv, url) = daemon
+                        .passkey
+                        .prepare_reset_user_passkey(&target, &daemon.accounts);
                     if let Some(store) = &daemon.control_store {
                         if let Some(ref u) = updated_user {
-                            let _ = store.save_user(u).await;
+                            store
+                                .save_user(u)
+                                .await
+                                .map_err(|e| format!("temporary auth store error: {e}"))?;
                         }
-                        let _ = store.delete_sessions_for_user(&target.user_id).await;
+                        store
+                            .delete_sessions_for_user(&target.user_id)
+                            .await
+                            .map_err(|e| format!("temporary auth store error: {e}"))?;
                         for cid in &removed_creds {
-                            let _ = store.delete_credential(cid).await;
+                            store
+                                .delete_credential(cid)
+                                .await
+                                .map_err(|e| format!("temporary auth store error: {e}"))?;
                         }
                         for tok in &revoked_tokens {
-                            let _ = store.save_mcp_token(tok).await;
+                            store
+                                .save_mcp_token(tok)
+                                .await
+                                .map_err(|e| format!("temporary auth store error: {e}"))?;
                         }
-                        let _ = store.save_invite(&inv).await;
+                        store
+                            .save_invite(&inv)
+                            .await
+                            .map_err(|e| format!("temporary auth store error: {e}"))?;
                     }
+                    for cid in &removed_creds {
+                        daemon.accounts.remove_credential(cid);
+                    }
+                    daemon.accounts.remove_sessions_for_user(&target.user_id);
+                    for tok in &revoked_tokens {
+                        daemon.accounts.upsert_mcp_token(tok.clone());
+                    }
+                    if let Some(u) = updated_user {
+                        daemon.accounts.upsert_user(u);
+                    }
+                    daemon.accounts.upsert_invite(inv);
                     Ok(serde_json::json!({
                         "user_id": target.user_id,
                         "username": target.username,
@@ -566,12 +614,21 @@ async fn execute_tool(
                         }
                         target.role = new_role;
                     }
-                    daemon.accounts.upsert_user(target.clone());
                     if let Some(store) = &daemon.control_store {
-                        let _ = store.save_user(&target).await;
+                        store
+                            .save_user(&target)
+                            .await
+                            .map_err(|e| format!("temporary auth store error: {e}"))?;
                         if !target.enabled {
-                            let _ = store.delete_sessions_for_user(&target.user_id).await;
+                            store
+                                .delete_sessions_for_user(&target.user_id)
+                                .await
+                                .map_err(|e| format!("temporary auth store error: {e}"))?;
                         }
+                    }
+                    daemon.accounts.upsert_user(target.clone());
+                    if !target.enabled {
+                        daemon.accounts.remove_sessions_for_user(&target.user_id);
                     }
                     Ok(serde_json::json!({ "user": target }))
                 }

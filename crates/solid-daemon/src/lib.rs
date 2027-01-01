@@ -24,7 +24,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use lru::LruCache;
 use solid_core::{
     CapabilityCeiling, DebugHub, EmbeddedFs, FsPolicy, MeteringConfig, MountEntry, NetPolicy,
@@ -1099,8 +1099,10 @@ impl SolidDaemon {
 
     /// Records exact Wasmtime `fuel_consumed` (plus `solid:db` RCU/WCU and I/O byte costs) and
     /// MB/month storage usage after a worker invocation.
-    /// Storage above the 10 MB included allocation is drawn atomically out of the organisation's
-    /// shared prepaid overage credits (`SOLID-013`).
+    /// Storage and compute/DB overages above included plan allocations are drawn atomically from
+    /// the organisation's shared prepaid credits (`SOLID-005`, `SOLID-013`).
+    /// Fails closed with `(402, msg)` on `BillingError::PaymentRequired` or `(503, msg)` on
+    /// transient billing persistence errors — NEVER silently ignores overage failures!
     async fn record_db_metering(
         &self,
         rec: &TenantRecord,
@@ -1108,7 +1110,7 @@ impl SolidDaemon {
         wasm_fuel: u64,
         io_bytes: usize,
         quotas: &TierQuotas,
-    ) {
+    ) -> std::result::Result<(), (u16, String)> {
         let db_delta = rt.db.take_usage_delta().await;
         // SOLID-013: Meter exact Wasmtime `fuel_consumed` returned by `invoke_http_request` /
         // `run_component` (no fixed 50k placeholder or wall-time heuristic), plus DB RCU/WCU & I/O!
@@ -1126,65 +1128,194 @@ impl SolidDaemon {
             db_delta.wcu_consumed,
             false,
         );
-        if let Ok(compute_cost) = self.registry.authorize_and_charge_compute_with_org(
-            &rec.tenant_id,
-            effective_fuel,
-            db_delta.rcu_consumed,
-            db_delta.wcu_consumed,
-            Some(&self.accounts),
-        ) {
-            if compute_cost > 0 {
-                if let Some(store) = &self.control_store {
-                    if let Some(org_id) = &rec.owner_account_id {
-                        match store
-                            .debit_account_overage_atomic(org_id, compute_cost)
-                            .await
-                        {
-                            Ok(Some(updated_org)) => {
-                                self.accounts.upsert_account(updated_org);
-                            }
-                            Ok(None) | Err(_) => {}
+
+        let compute_cost = self
+            .registry
+            .authorize_and_charge_compute_with_org(
+                &rec.tenant_id,
+                effective_fuel,
+                db_delta.rcu_consumed,
+                db_delta.wcu_consumed,
+                Some(&self.accounts),
+            )
+            .map_err(|e| (402, e.to_string()))?;
+
+        if compute_cost > 0 {
+            if let Some(store) = &self.control_store {
+                if let Some(org_id) = &rec.owner_account_id {
+                    match store
+                        .debit_account_overage_atomic(org_id, compute_cost)
+                        .await
+                    {
+                        Ok(Some(updated_org)) => {
+                            self.accounts.upsert_account(updated_org);
                         }
-                    } else if let Some(updated_tenant) = self.registry.get_tenant(&rec.tenant_id) {
-                        let _ = store.save_tenant(&updated_tenant).await;
+                        Ok(None) => {
+                            self.accounts.refund_org_overage(org_id, compute_cost);
+                            return Err((
+                                402,
+                                format!(
+                                    "payment required: organisation '{org_id}' not found for compute overage debit"
+                                ),
+                            ));
+                        }
+                        Err(e) => {
+                            self.accounts.refund_org_overage(org_id, compute_cost);
+                            let msg = e.to_string();
+                            if msg.contains("insufficient") {
+                                if let Ok(Some(fresh)) = store.load_account_consistent(org_id).await
+                                {
+                                    self.accounts.upsert_account(fresh);
+                                }
+                                return Err((402, format!("payment required: {msg}")));
+                            }
+                            tracing::error!(
+                                tenant = %rec.tenant_id,
+                                org = %org_id,
+                                "durable compute overage debit failed: {e:#}"
+                            );
+                            return Err((503, "temporary billing persistence error".to_string()));
+                        }
+                    }
+                } else {
+                    match store
+                        .debit_tenant_overage_atomic(&rec.tenant_id, compute_cost, None)
+                        .await
+                    {
+                        Ok(Some(updated_tenant)) => {
+                            self.registry.upsert_tenant(updated_tenant);
+                        }
+                        Ok(None) => {
+                            return Err((
+                                402,
+                                format!(
+                                    "payment required: tenant '{}' not found for overage debit",
+                                    rec.tenant_id
+                                ),
+                            ));
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if msg.contains("insufficient") {
+                                return Err((402, format!("payment required: {msg}")));
+                            }
+                            tracing::error!(
+                                tenant = %rec.tenant_id,
+                                "durable standalone tenant compute overage debit failed: {e:#}"
+                            );
+                            return Err((503, "temporary billing persistence error".to_string()));
+                        }
                     }
                 }
             }
         }
+
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        match self.registry.record_db_storage_usage_with_org(
-            &rec.tenant_id,
-            db_delta.storage_bytes,
-            now,
-            Some(&self.accounts),
-        ) {
-            Ok(charged) if charged > 0 => {
-                if let Some(org_id) = &rec.owner_account_id {
-                    if let Some(updated_org) = self.accounts.get_account(org_id) {
-                        if let Some(store) = &self.control_store {
-                            let _ = store.save_account(&updated_org).await;
-                        }
-                    }
-                }
-                if let (Some(store), Some(updated_tenant)) = (
-                    &self.control_store,
-                    self.registry.get_tenant(&rec.tenant_id),
-                ) {
-                    let _ = store.save_tenant(&updated_tenant).await;
-                }
-            }
-            Err(e) => {
+        let storage_cost = self
+            .registry
+            .record_db_storage_usage_with_org(
+                &rec.tenant_id,
+                db_delta.storage_bytes,
+                now,
+                Some(&self.accounts),
+            )
+            .map_err(|e| {
                 tracing::warn!(
                     tenant = %rec.tenant_id,
                     storage_bytes = db_delta.storage_bytes,
-                    "solid:db storage overage metering warning: {e}"
+                    "solid:db storage overage metering rejected (402): {e}"
                 );
+                (402, e.to_string())
+            })?;
+
+        if storage_cost > 0 {
+            if let Some(store) = &self.control_store {
+                if let Some(org_id) = &rec.owner_account_id {
+                    // SOLID-005: Debit DB storage overage atomically via CAS (never non-CAS `save_account`).
+                    match store
+                        .debit_account_overage_atomic(org_id, storage_cost)
+                        .await
+                    {
+                        Ok(Some(updated_org)) => {
+                            self.accounts.upsert_account(updated_org);
+                        }
+                        Ok(None) => {
+                            self.accounts.refund_org_overage(org_id, storage_cost);
+                            return Err((
+                                402,
+                                format!(
+                                    "payment required: organisation '{org_id}' not found for storage overage debit"
+                                ),
+                            ));
+                        }
+                        Err(e) => {
+                            self.accounts.refund_org_overage(org_id, storage_cost);
+                            let msg = e.to_string();
+                            if msg.contains("insufficient") {
+                                if let Ok(Some(fresh)) = store.load_account_consistent(org_id).await
+                                {
+                                    self.accounts.upsert_account(fresh);
+                                }
+                                return Err((402, format!("payment required: {msg}")));
+                            }
+                            tracing::error!(
+                                tenant = %rec.tenant_id,
+                                org = %org_id,
+                                "durable storage overage debit failed: {e:#}"
+                            );
+                            return Err((503, "temporary billing persistence error".to_string()));
+                        }
+                    }
+                    if let Some(updated_tenant) = self.registry.get_tenant(&rec.tenant_id) {
+                        let _ = store
+                            .debit_tenant_overage_atomic(
+                                &rec.tenant_id,
+                                0,
+                                Some((
+                                    updated_tenant.db_storage_billing_month,
+                                    updated_tenant.db_storage_mb_billed,
+                                    updated_tenant.db_storage_bytes,
+                                )),
+                            )
+                            .await;
+                    }
+                } else if let Some(updated_tenant) = self.registry.get_tenant(&rec.tenant_id) {
+                    match store
+                        .debit_tenant_overage_atomic(
+                            &rec.tenant_id,
+                            storage_cost,
+                            Some((
+                                updated_tenant.db_storage_billing_month,
+                                updated_tenant.db_storage_mb_billed,
+                                updated_tenant.db_storage_bytes,
+                            )),
+                        )
+                        .await
+                    {
+                        Ok(Some(t)) => {
+                            self.registry.upsert_tenant(t);
+                        }
+                        Ok(None) => {
+                            return Err((
+                                402,
+                                format!("payment required: tenant '{}' not found", rec.tenant_id),
+                            ));
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if msg.contains("insufficient") {
+                                return Err((402, format!("payment required: {msg}")));
+                            }
+                            return Err((503, "temporary billing persistence error".to_string()));
+                        }
+                    }
+                }
             }
-            _ => {}
         }
+        Ok(())
     }
 
     /// Deploy / ingest a portable `.solid` artifact or multi-VFS `.solid` bundle for `tenant_id`:
@@ -1573,8 +1704,12 @@ impl SolidDaemon {
         match invoke_res {
             Ok(mut guest_resp) => {
                 let io_bytes = body.len().saturating_add(guest_resp.body.len());
-                self.record_db_metering(rec, rt, guest_resp.fuel_consumed, io_bytes, quotas)
-                    .await;
+                if let Err((status, msg)) = self
+                    .record_db_metering(rec, rt, guest_resp.fuel_consumed, io_bytes, quotas)
+                    .await
+                {
+                    return json_resp(status, &serde_json::json!({"error": msg}).to_string());
+                }
                 if is_head {
                     let body_len = guest_resp.body.len();
                     guest_resp.body.clear();
@@ -1618,12 +1753,12 @@ impl SolidDaemon {
                 if let Some(idx) = guest_csp_idx {
                     if enforce_platform_csp_directives {
                         let (_, val) = &mut guest_resp.forwarded_headers[idx];
-                        *val = ensure_platform_csp_directives(val);
+                        *val = harden_platform_csp(val, path_and_query);
                     }
                 } else {
                     let raw_csp = app_csp.filter(|s| !s.is_empty()).unwrap_or(default_csp);
                     let final_csp = if enforce_platform_csp_directives {
-                        ensure_platform_csp_directives(raw_csp)
+                        harden_platform_csp(raw_csp, path_and_query)
                     } else {
                         raw_csp.to_string()
                     };
@@ -2430,21 +2565,30 @@ impl SolidDaemon {
             other => anyhow::bail!("delete approval is no longer pending (status: {other})"),
         }
 
-        // Keyed O(1) credential lookup across replicas before signature verification (no table Scan!).
-        if self.accounts.get_credential(&req.id).is_none() {
-            if let Some(store) = &self.control_store {
-                let _ = store.load_credential_into_store(&req.id, &self.accounts).await;
+        // SOLID-003: ALWAYS perform a strongly consistent (`consistent_read(true)`) DynamoDB
+        // lookup of `CRED#` and `USER#` before step-up verification — never trust stale RAM!
+        if let Some(store) = &self.control_store {
+            if !store
+                .load_credential_into_store(&req.id, &self.accounts)
+                .await?
+            {
+                anyhow::bail!("unknown or revoked passkey credential");
             }
         }
-        let (approver, updated_cred) = self.passkey.verify_step_up_assertion(
+        let (approver, updated_cred) = self.passkey.verify_step_up_assertion_without_commit(
             req,
             &ctx.org.account_id,
             &ctx.user.user_id,
             &self.accounts,
         )?;
         if let Some(store) = &self.control_store {
-            let _ = store.save_credential(&updated_cred).await;
+            if !store.save_credential(&updated_cred).await? {
+                self.accounts
+                    .remove_credential(&updated_cred.credential_id);
+                anyhow::bail!("unknown or revoked passkey credential");
+            }
         }
+        self.accounts.upsert_credential(updated_cred);
 
         // Handle Passkey-confirmed stack deletion (SOLID-013) without deadlocking `stack_commit_lock`.
         if approval.is_stack {
@@ -2845,15 +2989,17 @@ impl SolidDaemon {
         let egress_fallback: Option<Arc<dyn solid_core::NetworkTunnel>> = if rec.allow_egress_tunnel
         {
             self.config.bastion_egress_url.as_ref().map(|url| {
-                Arc::new(
-                    BastionEgressTunnel::new(
-                        rec.tenant_id.clone(),
-                        url.clone(),
-                        self.config.bastion_egress_secret.clone(),
-                        self.registry.clone(),
-                    )
-                    .with_accounts(self.accounts.clone()),
-                ) as Arc<dyn solid_core::NetworkTunnel>
+                let mut tunnel = BastionEgressTunnel::new(
+                    rec.tenant_id.clone(),
+                    url.clone(),
+                    self.config.bastion_egress_secret.clone(),
+                    self.registry.clone(),
+                )
+                .with_accounts(self.accounts.clone());
+                if let Some(store) = &self.control_store {
+                    tunnel = tunnel.with_overage_debitor(Arc::new(store.clone()));
+                }
+                Arc::new(tunnel) as Arc<dyn solid_core::NetworkTunnel>
             })
         } else {
             None
@@ -2930,6 +3076,9 @@ impl SolidDaemon {
             tenant_id: rec.tenant_id.clone(),
             registry: Arc::new(self.registry.clone()),
             accounts: Arc::new(self.accounts.clone()),
+            overage_debitor: self.control_store.as_ref().map(|s| {
+                Arc::new(s.clone()) as Arc<dyn solid_hosted_common::OverageDebitor>
+            }),
         };
         for s3_cfg in &rec.storage_mounts {
             match solid_storage::build_s3_mount_entry_with_egress_and_metering(
@@ -3017,8 +3166,12 @@ impl SolidDaemon {
                 Ok(report) => {
                     let fuel = report.fuel_consumed.unwrap_or(0);
                     let io_bytes = body.len().saturating_add(report.stdout.len());
-                    self.record_db_metering(&rec, &rt, fuel, io_bytes, &quotas)
-                        .await;
+                    if let Err((status, msg)) = self
+                        .record_db_metering(&rec, &rt, fuel, io_bytes, &quotas)
+                        .await
+                    {
+                        return json_resp(status, &serde_json::json!({"error": msg}).to_string());
+                    }
                     rt.debug_hub.emit(
                         0,
                         "worker.run",
@@ -3095,6 +3248,13 @@ impl SolidDaemon {
         };
         tokio::pin!(shutdown_fut);
 
+        let max_conns = std::env::var("SOLID_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(2048);
+        let conn_sem = Arc::new(Semaphore::new(max_conns));
+
         loop {
             tokio::select! {
                 _ = &mut shutdown_fut => {
@@ -3106,9 +3266,15 @@ impl SolidDaemon {
                         Ok(v) => v,
                         Err(_) => continue,
                     };
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                        tracing::warn!(max_conns, "solid-daemon connection cap reached; rejecting connection");
+                        drop(stream);
+                        continue;
+                    };
                     let peer_ip = peer_addr.ip();
                     let d = self.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let svc = service_fn(move |req| {
                             let d = d.clone();
                             async move {
@@ -3119,6 +3285,9 @@ impl SolidDaemon {
                         });
                         let _ = http1::Builder::new()
                             .keep_alive(true)
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(15))
+                            .max_headers(100)
                             .serve_connection(TokioIo::new(stream), svc)
                             .with_upgrades()
                             .await;
@@ -3856,6 +4025,87 @@ impl SolidDaemon {
         .map_err(|e| anyhow::anyhow!("playground compile task panicked: {e}"))??;
         Ok(Some(Arc::new(host)))
     }
+}
+
+fn is_sensitive_console_or_oauth_path(path_and_query: &str) -> bool {
+    let path = path_and_query
+        .split('?')
+        .next()
+        .unwrap_or(path_and_query)
+        .trim_end_matches('/');
+    path.eq_ignore_ascii_case("/console")
+        || path.eq_ignore_ascii_case("/console.html")
+        || path.to_ascii_lowercase().starts_with("/console/")
+        || path.eq_ignore_ascii_case("/oauth/authorize")
+}
+
+/// Hardens the `Content-Security-Policy` header served on platform hosts (`solid.grexie.com`):
+/// - Always guarantees `frame-ancestors 'none'` and `form-action 'self'`.
+/// - On `/console.html`, `/console/*`, and `/oauth/authorize` (`SOLID-009`), enforces strict
+///   `script-src 'self'` (stripping ALL third-origin script allowances including
+///   `https://hello.grexie.com` and `https://p.grexie.com`, removing any `script-src-elem`,
+///   and keeping `connect-src 'self'` clean with zero third-origin telemetry/support scripts).
+pub fn harden_platform_csp(raw_csp: &str, path_and_query: &str) -> String {
+    if !is_sensitive_console_or_oauth_path(path_and_query) {
+        return ensure_platform_csp_directives(raw_csp);
+    }
+
+    let mut directives: Vec<(String, String)> = Vec::new();
+    for raw_part in raw_csp.split(';') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let mut iter = part.splitn(2, char::is_whitespace);
+        let name = iter.next().unwrap_or("").trim().to_ascii_lowercase();
+        let val = iter.next().unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        if name == "script-src" || name == "script-src-elem" || name == "script-src-attr" {
+            continue;
+        }
+        if name == "connect-src" {
+            let filtered: Vec<&str> = val
+                .split_whitespace()
+                .filter(|tok| {
+                    let lower = tok.to_ascii_lowercase();
+                    !lower.contains("p.grexie.com") && !lower.contains("hello.grexie.com")
+                })
+                .collect();
+            let clean_val = if filtered.is_empty() {
+                "'self'".to_string()
+            } else {
+                filtered.join(" ")
+            };
+            directives.push((name, clean_val));
+            continue;
+        }
+        directives.push((name, val));
+    }
+
+    directives.push(("script-src".to_string(), "'self'".to_string()));
+    if !directives.iter().any(|(k, _)| k == "connect-src") {
+        directives.push(("connect-src".to_string(), "'self'".to_string()));
+    }
+    if !directives.iter().any(|(k, _)| k == "object-src") {
+        directives.push(("object-src".to_string(), "'none'".to_string()));
+    }
+    if !directives.iter().any(|(k, _)| k == "base-uri") {
+        directives.push(("base-uri".to_string(), "'none'".to_string()));
+    }
+    if !directives.iter().any(|(k, _)| k == "frame-ancestors") {
+        directives.push(("frame-ancestors".to_string(), "'none'".to_string()));
+    }
+    if !directives.iter().any(|(k, _)| k == "form-action") {
+        directives.push(("form-action".to_string(), "'self'".to_string()));
+    }
+
+    directives
+        .into_iter()
+        .map(|(k, v)| if v.is_empty() { k } else { format!("{k} {v}") })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn ensure_platform_csp_directives(raw_csp: &str) -> String {

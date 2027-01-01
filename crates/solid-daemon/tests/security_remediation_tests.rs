@@ -1425,9 +1425,16 @@ struct MockDynamoState {
     /// If true, `Query` against `sk-pk-index` returns `ValidationException` (simulating a
     /// pre-migration table or backfilling GSI during a zero-downtime rolling deploy).
     disable_sk_pk_index: bool,
+    /// If true, all write operations (`PutItem`, `UpdateItem`, `DeleteItem`, `TransactWriteItems`)
+    /// fail with HTTP 500 `InternalServerError` (`SOLID-006`).
+    fail_all_writes: bool,
+    /// If set, adds `delta` bytes to `STORAGE#<prefix>` right before evaluating a
+    /// `TransactWriteItems` containing a `STORAGE#` update (`SOLID-008` race test).
+    inject_storage_add_before_tx: Option<(String, i64)>,
     get_item_count: usize,
     query_count: usize,
     scan_count: usize,
+    transact_write_count: usize,
     consistent_read_count: usize,
     last_queried_sks: Vec<String>,
 }
@@ -1528,6 +1535,39 @@ fn eval_ddb_condition(
                 let want = eav.and_then(|m| m[":expected_size"]["N"].as_str());
                 row["size_bytes"]["N"].as_str() == want
             }
+        },
+        "attribute_exists(pk) AND attribute_not_exists(size_bytes)" => match existing {
+            None => false,
+            Some(row) => row.get("size_bytes").is_none(),
+        },
+        "attribute_exists(pk) AND bytes >= :abs_delta" => match existing {
+            None => false,
+            Some(row) => {
+                let cur: i64 = row
+                    .get("bytes")
+                    .and_then(|v| v["N"].as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let need: i64 = eav
+                    .and_then(|m| m[":abs_delta"]["N"].as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                cur >= need
+            }
+        },
+        "attribute_not_exists(bytes) OR bytes <= :abs_delta" => match existing {
+            None => true,
+            Some(row) => match row.get("bytes").and_then(|v| v["N"].as_str()) {
+                None => true,
+                Some(s) => {
+                    let cur: i64 = s.parse().unwrap_or(0);
+                    let max_b: i64 = eav
+                        .and_then(|m| m[":abs_delta"]["N"].as_str())
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    cur <= max_b
+                }
+            },
         },
         "attribute_not_exists(pk) OR tenant_id = :tid" => match existing {
             None => true,
@@ -1639,6 +1679,15 @@ fn handle_mock_ddb_op(
         };
     }
     if target.ends_with(".PutItem") {
+        if guard.fail_all_writes {
+            return (
+                500,
+                serde_json::json!({
+                    "__type": "com.amazonaws.dynamodb.v20120810#InternalServerError",
+                    "message": "simulated DynamoDB PutItem outage"
+                }),
+            );
+        }
         let item = payload["Item"].clone();
         let key = ddb_key(&item);
         let cond = payload["ConditionExpression"].as_str();
@@ -1656,6 +1705,15 @@ fn handle_mock_ddb_op(
         return (200, serde_json::json!({}));
     }
     if target.ends_with(".DeleteItem") {
+        if guard.fail_all_writes {
+            return (
+                500,
+                serde_json::json!({
+                    "__type": "com.amazonaws.dynamodb.v20120810#InternalServerError",
+                    "message": "simulated DynamoDB DeleteItem outage"
+                }),
+            );
+        }
         let key = ddb_key(&payload["Key"]);
         let cond = payload["ConditionExpression"].as_str();
         let eav = payload.get("ExpressionAttributeValues");
@@ -1677,9 +1735,28 @@ fn handle_mock_ddb_op(
         return (200, serde_json::json!({}));
     }
     if target.ends_with(".UpdateItem") {
+        if guard.fail_all_writes {
+            return (
+                500,
+                serde_json::json!({
+                    "__type": "com.amazonaws.dynamodb.v20120810#InternalServerError",
+                    "message": "simulated DynamoDB UpdateItem outage"
+                }),
+            );
+        }
         let key = ddb_key(&payload["Key"]);
+        let cond = payload["ConditionExpression"].as_str();
         let expr = payload["UpdateExpression"].as_str().unwrap_or("");
         let eav = payload.get("ExpressionAttributeValues");
+        if !eval_ddb_condition(guard.items.get(&key), cond, eav) {
+            return (
+                400,
+                serde_json::json!({
+                    "__type": "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException",
+                    "message": "The conditional request failed"
+                }),
+            );
+        }
         let new_row = apply_mock_update(&mut guard.items, key, expr, eav);
         if payload["ReturnValues"].as_str() == Some("ALL_NEW") {
             return (200, serde_json::json!({ "Attributes": new_row }));
@@ -1754,6 +1831,16 @@ fn handle_mock_ddb_op(
         return (200, serde_json::json!({ "Items": out }));
     }
     if target.ends_with(".TransactWriteItems") {
+        guard.transact_write_count += 1;
+        if guard.fail_all_writes {
+            return (
+                500,
+                serde_json::json!({
+                    "__type": "com.amazonaws.dynamodb.v20120810#InternalServerError",
+                    "message": "simulated DynamoDB TransactWriteItems outage"
+                }),
+            );
+        }
         let Some(tx_items) = payload["TransactItems"].as_array() else {
             return (400, serde_json::json!({ "message": "missing TransactItems" }));
         };
@@ -1786,6 +1873,11 @@ fn handle_mock_ddb_op(
                 }
             }
         }
+        if let Some((storage_prefix, add_bytes)) = guard.inject_storage_add_before_tx.take() {
+            let key = (format!("STORAGE#{storage_prefix}"), "BYTES".to_string());
+            let eav = serde_json::json!({ ":d": { "N": add_bytes.to_string() } });
+            apply_mock_update(&mut guard.items, key, "ADD bytes :d", Some(&eav));
+        }
 
         let mut reasons = Vec::with_capacity(tx_items.len());
         let mut any_failed = false;
@@ -1809,6 +1901,19 @@ fn handle_mock_ddb_op(
                     guard.items.get(&key),
                     del["ConditionExpression"].as_str(),
                     del.get("ExpressionAttributeValues"),
+                );
+                if !ok {
+                    any_failed = true;
+                    reasons.push(serde_json::json!({ "Code": "ConditionalCheckFailed" }));
+                } else {
+                    reasons.push(serde_json::json!({ "Code": "None" }));
+                }
+            } else if let Some(upd) = ti.get("Update") {
+                let key = ddb_key(&upd["Key"]);
+                let ok = eval_ddb_condition(
+                    guard.items.get(&key),
+                    upd["ConditionExpression"].as_str(),
+                    upd.get("ExpressionAttributeValues"),
                 );
                 if !ok {
                     any_failed = true;
@@ -1961,7 +2066,7 @@ async fn pass1_solid_012_cross_replica_challenge_replay_and_zero_premature_sessi
     };
     store.save_account(&org).await.unwrap();
     store.save_user(&user).await.unwrap();
-    store.save_credential(&cred).await.unwrap();
+    assert!(store.create_credential(&cred).await.unwrap());
 
     // (a) Replica A generates login challenge -> cleared from Replica A RAM, stored in DynamoDB.
     //     Replica B consumes it (200). Replaying the exact same challenge on Replica A MUST fail with 401!
@@ -2316,6 +2421,12 @@ async fn pass1_solid_002_redirect_uri_userinfo_bypass_and_cold_replica_oauth_tok
     let (ctx_a, tok_a, _, _) = setup_org_with_owner(&replica_a, "org_oa_cold", "usr_oa_cold", "tim", 1, 0);
     store.save_account(&ctx_a.org).await.unwrap();
     store.save_user(&ctx_a.user).await.unwrap();
+    for tok_rec in replica_a
+        .accounts
+        .list_mcp_tokens_for_user(&ctx_a.user.user_id)
+    {
+        store.save_mcp_token(&tok_rec).await.unwrap();
+    }
 
     let ip: IpAddr = "198.51.100.44".parse().unwrap();
 
@@ -3743,4 +3854,1336 @@ async fn control_plane_sync_uses_version_gating_gsi_queries_eventual_reads_and_t
     // Silence unused BillingMode import warning if unused in future refactors.
     let _ = BillingMode::BaseApps;
     ddb_srv.abort();
+}
+
+// ============================================================================
+// Fortitude v0.9.2 Audit Regression Tests (SOLID-003..009, AWS-002..003)
+// ============================================================================
+
+#[tokio::test]
+async fn audit_v092_solid_003_two_replica_revoked_passkey_logout_and_no_resurrection() {
+    use p256::ecdsa::signature::Signer as _;
+    use p256::ecdsa::SigningKey;
+
+    let (store, ddb_state, ddb_srv) = spawn_mock_dynamodb().await;
+    let replica_a = new_cluster_replica(store.clone(), None);
+    let replica_b = new_cluster_replica(store.clone(), None);
+
+    let sk_dev = SigningKey::from_slice(&[77u8; 32]).unwrap();
+    let pub_hex = hex::encode(sk_dev.verifying_key().to_encoded_point(false).as_bytes());
+    let dev_cred_id = B64U.encode(b"solid-003-dev-cred");
+    let now_s = solid_hosted_common::now_epoch_s();
+
+    let org = AccountRecord {
+        account_id: "org_s003".into(),
+        handle: "S003 Org".into(),
+        billing_mode: BillingMode::BaseApps,
+        paid_app_slots: 2,
+        prepaid_microcents: 0,
+        owned_tenants: vec![],
+        env_vars: BTreeMap::new(),
+        stripe_customer_id: None,
+        created_at_epoch_s: now_s,
+    };
+    let owner = OrgUser {
+        user_id: "usr_s003_own".into(),
+        org_id: "org_s003".into(),
+        username: "owner".into(),
+        role: OrgRole::Owner,
+        enabled: true,
+        created_at_epoch_s: now_s,
+        auth_epoch: 1,
+    };
+    let dev = OrgUser {
+        user_id: "usr_s003_dev".into(),
+        org_id: "org_s003".into(),
+        username: "dev".into(),
+        role: OrgRole::Developer,
+        enabled: true,
+        created_at_epoch_s: now_s,
+        auth_epoch: 1,
+    };
+    let dev_cred = PasskeyCredential {
+        credential_id: dev_cred_id.clone(),
+        account_id: "org_s003".into(),
+        user_id: "usr_s003_dev".into(),
+        alg: -7,
+        public_key_hex: pub_hex,
+        sign_count: 1,
+        label: "Dev Key".into(),
+        created_at_epoch_s: now_s,
+    };
+    let owner_sess_tok = "ss_s003_owner_tok";
+    let dev_sess_tok = "ss_s003_dev_tok";
+    let owner_sess = SessionRecord {
+        token_sha256: PasskeyAuth::sha256_hex(owner_sess_tok),
+        org_id: "org_s003".into(),
+        user_id: "usr_s003_own".into(),
+        auth_epoch: 1,
+        expires_at_epoch_s: now_s + 3600,
+    };
+    let dev_sess = SessionRecord {
+        token_sha256: PasskeyAuth::sha256_hex(dev_sess_tok),
+        org_id: "org_s003".into(),
+        user_id: "usr_s003_dev".into(),
+        auth_epoch: 1,
+        expires_at_epoch_s: now_s + 3600,
+    };
+
+    store.save_account(&org).await.unwrap();
+    store.save_user(&owner).await.unwrap();
+    store.save_user(&dev).await.unwrap();
+    assert!(store.create_credential(&dev_cred).await.unwrap());
+    store.save_session(&owner_sess).await.unwrap();
+    store.save_session(&dev_sess).await.unwrap();
+    let (dev_mcp_raw, dev_mcp_rec) = replica_a.passkey.build_mcp_token_with_scopes(
+        "org_s003",
+        &dev,
+        "dev-cli".into(),
+        None,
+    );
+    store.save_mcp_token(&dev_mcp_rec).await.unwrap();
+
+    // Hydrate BOTH replicas so Replica B holds warm RAM caches of CRED#, SESSION#, MCPTOKEN#, USER#.
+    replica_a.sync_tenants_from_control_plane().await;
+    replica_b.sync_tenants_from_control_plane().await;
+    assert!(replica_b.accounts.get_credential(&dev_cred_id).is_some());
+    assert!(replica_b.accounts.has_session(&dev_sess.token_sha256));
+    assert!(replica_b.accounts.has_mcp_token(&dev_mcp_rec.token_sha256));
+
+    // (1) Zombie Logout Session: Dev logs out on Replica A -> IMMEDIATELY rejected with 401 on Replica B
+    //     (BEFORE any background sync!) and evicted from Replica B RAM!
+    let mut dev_cookie_hdrs = hyper::HeaderMap::new();
+    dev_cookie_hdrs.insert(
+        "cookie",
+        HeaderValue::from_str(&format!("solid_session={dev_sess_tok}")).unwrap(),
+    );
+    dev_cookie_hdrs.insert("origin", HeaderValue::from_static("https://solid.grexie.com"));
+    dev_cookie_hdrs.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+    dev_cookie_hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+
+    let logout_resp = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::POST,
+        "/api/auth/logout",
+        &dev_cookie_hdrs,
+        Bytes::from_static(b"{}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(logout_resp.status(), 200);
+
+    // NO sync called on Replica B! Replica B MUST reject immediately with 401 via strongly consistent GetItem!
+    let zombie_resp = api::maybe_handle_platform_route(
+        &replica_b,
+        &hyper::Method::GET,
+        "/api/auth/me",
+        &dev_cookie_hdrs,
+        Bytes::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        zombie_resp.status(),
+        401,
+        "logged-out session MUST be rejected immediately on Replica B"
+    );
+    assert!(
+        !replica_b.accounts.has_session(&dev_sess.token_sha256),
+        "stale session MUST be evicted from Replica B RAM"
+    );
+
+    // (2) Revoked Passkey Login & Zero Resurrection:
+    //     Owner resets Dev's passkey on Replica A -> deletes CRED# in DDB while Replica B still has
+    //     `dev_cred` cached in local RAM!
+    let mut owner_hdrs = hyper::HeaderMap::new();
+    owner_hdrs.insert(
+        "cookie",
+        HeaderValue::from_str(&format!("solid_session={owner_sess_tok}")).unwrap(),
+    );
+    owner_hdrs.insert("origin", HeaderValue::from_static("https://solid.grexie.com"));
+    owner_hdrs.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+    owner_hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+
+    let reset_resp = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::POST,
+        "/api/org/users/usr_s003_dev/reset",
+        &owner_hdrs,
+        Bytes::from_static(b"{}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reset_resp.status(), 200);
+
+    // Confirm Replica B STILL had the revoked credential & MCP token in RAM prior to request:
+    assert!(replica_b.accounts.get_credential(&dev_cred_id).is_some());
+
+    // Immediately verify Dev's revoked MCP token is rejected with 401 on Replica B (no sync needed!):
+    let mut dev_bearer = hyper::HeaderMap::new();
+    dev_bearer.insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {dev_mcp_raw}")).unwrap(),
+    );
+    let mcp_after_reset = api::maybe_handle_platform_route(
+        &replica_b,
+        &hyper::Method::GET,
+        "/api/auth/me",
+        &dev_bearer,
+        Bytes::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp_after_reset.status(), 401);
+
+    // Now attempt Passkey login on Replica B using the revoked credential!
+    let opts_resp = api::maybe_handle_platform_route(
+        &replica_b,
+        &hyper::Method::POST,
+        "/api/auth/login/options",
+        &hyper::HeaderMap::new(),
+        Bytes::from_static(b"{}"),
+    )
+    .await
+    .unwrap();
+    let opts_json: serde_json::Value =
+        serde_json::from_slice(&opts_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let challenge = opts_json["challenge"].as_str().unwrap().to_string();
+
+    let client_data = serde_json::json!({
+        "type": "webauthn.get",
+        "challenge": challenge,
+        "origin": "https://solid.grexie.com"
+    })
+    .to_string();
+    let mut auth_data = Sha256::digest(replica_b.passkey.rp_id().as_bytes()).to_vec();
+    auth_data.push(0x05); // UP | UV
+    auth_data.extend_from_slice(&2u32.to_be_bytes());
+    let mut signed = auth_data.clone();
+    signed.extend_from_slice(&Sha256::digest(client_data.as_bytes()));
+    let sig: p256::ecdsa::DerSignature = sk_dev.sign(&signed);
+    let login_payload = serde_json::json!({
+        "challenge": challenge,
+        "id": dev_cred_id,
+        "client_data_json": B64U.encode(client_data.as_bytes()),
+        "authenticator_data": B64U.encode(&auth_data),
+        "signature": B64U.encode(sig.as_bytes()),
+    })
+    .to_string();
+
+    let login_resp = api::maybe_handle_platform_route(
+        &replica_b,
+        &hyper::Method::POST,
+        "/api/auth/login/verify",
+        &hyper::HeaderMap::new(),
+        Bytes::from(login_payload),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        login_resp.status(),
+        401,
+        "revoked passkey MUST be rejected with 401 on Replica B"
+    );
+    assert!(
+        replica_b.accounts.get_credential(&dev_cred_id).is_none(),
+        "revoked passkey MUST be evicted from Replica B RAM"
+    );
+    assert!(
+        !ddb_state
+            .lock()
+            .unwrap()
+            .items
+            .contains_key(&(format!("CRED#{dev_cred_id}"), "CRED".into())),
+        "revoked passkey MUST NEVER be resurrected in DynamoDB"
+    );
+
+    // (3) Direct conditional `save_credential` MUST refuse to resurrect a deleted credential!
+    let mut bumped_cred = dev_cred.clone();
+    bumped_cred.sign_count = 99;
+    assert!(
+        !store.save_credential(&bumped_cred).await.unwrap(),
+        "save_credential(attribute_exists(pk)) must return Ok(false) on deleted cred"
+    );
+    assert!(
+        !ddb_state
+            .lock()
+            .unwrap()
+            .items
+            .contains_key(&(format!("CRED#{dev_cred_id}"), "CRED".into())),
+        "save_credential MUST NOT resurrect deleted credential"
+    );
+
+    // (4) `hydrate_account_store` performs atomic snapshot reconciliation that EVICTS deleted
+    //     CRED#, SESSION#, MCPTOKEN#, and USER# items from a stale AccountStore!
+    let stale = solid_hosted_common::AccountStore::new();
+    stale.upsert_account(org.clone());
+    stale.upsert_user(OrgUser {
+        user_id: "usr_deleted_ghost".into(),
+        org_id: "org_s003".into(),
+        username: "ghost".into(),
+        role: OrgRole::Viewer,
+        enabled: true,
+        created_at_epoch_s: now_s,
+        auth_epoch: 1,
+    });
+    stale.upsert_credential(dev_cred.clone());
+    stale.insert_session(dev_sess.clone());
+    stale.upsert_mcp_token(solid_hosted_common::McpTokenRecord {
+        token_id: "tok_ghost".into(),
+        token_sha256: "ghost_hash".into(),
+        account_id: "org_s003".into(),
+        user_id: "usr_deleted_ghost".into(),
+        name: "ghost".into(),
+        scopes: vec!["apps:read".into()],
+        created_at_epoch_s: now_s,
+        revoked: false,
+        auth_epoch: 1,
+        expires_at_epoch_s: now_s + 3600,
+    });
+    store.hydrate_account_store(&stale).await.unwrap();
+    assert!(stale.get_user("usr_deleted_ghost").is_none());
+    assert!(stale.get_credential(&dev_cred_id).is_none());
+    assert!(!stale.has_session(&dev_sess.token_sha256));
+    assert!(!stale.has_mcp_token("ghost_hash"));
+    assert!(stale.get_user("usr_s003_own").is_some());
+
+    ddb_srv.abort();
+}
+
+#[test]
+fn audit_v092_solid_004_playground_marker_panic_and_opaque_sandbox() {
+    use solid_daemon::playground::extract_playground_dom_markers;
+
+    // 1. Reversed markers MUST NOT panic and MUST return None!
+    let reversed = "prefix __SOLID_DOM_END__ middle __SOLID_DOM_START__ suffix";
+    let (out, dom) = extract_playground_dom_markers(reversed);
+    assert_eq!(out, reversed);
+    assert!(dom.is_none());
+
+    // 2. End marker before start marker PLUS real end marker after start -> extracts clean HTML!
+    let dup_end = "__SOLID_DOM_END__ pre __SOLID_DOM_START__<div>ok</div>__SOLID_DOM_END__ tail";
+    let (out2, dom2) = extract_playground_dom_markers(dup_end);
+    assert_eq!(out2, "__SOLID_DOM_END__ pre");
+    assert_eq!(dom2.as_deref(), Some("<div>ok</div>"));
+
+    // 3. Unclosed start marker + multi-byte UTF-8 -> clean None, zero panic!
+    let unclosed = "hello 🚀 __SOLID_DOM_START__ <div>unclosed 🔥";
+    let (out3, dom3) = extract_playground_dom_markers(unclosed);
+    assert_eq!(out3, unclosed);
+    assert!(dom3.is_none());
+
+    // 4. Normal well-formed markers!
+    let normal = "log line\n__SOLID_DOM_START__\n<p>hello</p>\n__SOLID_DOM_END__";
+    let (out4, dom4) = extract_playground_dom_markers(normal);
+    assert_eq!(out4, "log line");
+    assert_eq!(dom4.as_deref(), Some("<p>hello</p>"));
+
+    // 5. `runtime.html` & `app.js` MUST enforce opaque `sandbox=""` with ZERO `allow-same-origin`
+    //    and ZERO `contentDocument` cross-boundary DOM access!
+    let site_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../site/public");
+    let runtime_html = std::fs::read_to_string(site_dir.join("runtime.html")).unwrap();
+    let app_js = std::fs::read_to_string(site_dir.join("app.js")).unwrap();
+    assert!(
+        runtime_html.contains(r#"id="dom-preview-frame" sandbox="""#),
+        "runtime.html iframe must restore opaque sandbox=\"\""
+    );
+    assert!(
+        !runtime_html.contains("allow-same-origin"),
+        "runtime.html must NOT contain allow-same-origin"
+    );
+    assert!(
+        app_js.contains(r#"domFrame.setAttribute("sandbox", "")"#),
+        "app.js must enforce sandbox=\"\""
+    );
+    assert!(
+        !app_js.contains("contentDocument"),
+        "app.js must NOT access iframe.contentDocument"
+    );
+    assert!(
+        !app_js.contains("allow-same-origin"),
+        "app.js must NOT reference allow-same-origin"
+    );
+}
+
+#[tokio::test]
+async fn audit_v092_solid_005_billing_revocation_fail_closed_metering_and_overage_debit() {
+    use hmac::{Hmac, Mac};
+    use solid_core::{NetworkTunnel, TunnelHttpRequest};
+    use solid_hosted_egress::{hex_encode, BastionEgressReply, BastionEgressTunnel};
+
+    let (store, ddb_state, ddb_srv) = spawn_mock_dynamodb().await;
+    let wh_secret = "whsec_solid_005";
+    let replica_a = new_cluster_replica(store.clone(), Some(wh_secret));
+    let replica_b = new_cluster_replica(store.clone(), Some(wh_secret));
+
+    let org = AccountRecord {
+        account_id: "org_s005_bill".into(),
+        handle: "Billing Org".into(),
+        billing_mode: BillingMode::BaseApps,
+        paid_app_slots: 1,
+        prepaid_microcents: 0,
+        owned_tenants: vec!["app_s005_1".into()],
+        env_vars: BTreeMap::new(),
+        stripe_customer_id: Some("cus_s005".into()),
+        created_at_epoch_s: 1,
+    };
+    let tenant = TenantRecord {
+        tenant_id: "app_s005_1".into(),
+        tier: SubscriptionTier::Starter,
+        subscription_active: true,
+        prepaid_microcents: 0,
+        domains: vec!["bill005.grexie.dev".into()],
+        owner_account_id: Some("org_s005_bill".into()),
+        ..TenantRecord::default()
+    };
+    store.save_account(&org).await.unwrap();
+    store.save_tenant(&tenant).await.unwrap();
+    replica_a.accounts.upsert_account(org.clone());
+    replica_a.registry.upsert_tenant(tenant.clone());
+
+    let solid_bytes = build_test_solid(r#"(module (func (export "run") (nop)))"#, "bill");
+    replica_a
+        .deploy_release("app_s005_1", solid_bytes.clone())
+        .await
+        .unwrap();
+
+    // Baseline execution succeeds (200).
+    let ok_resp = replica_a
+        .execute_tenant_http("bill005.grexie.dev", "GET", "/")
+        .await;
+    assert_eq!(ok_resp.status(), 200);
+
+    let sign_wh = |payload: &str| {
+        let ts = solid_hosted_common::now_epoch_s();
+        let mut mac = Hmac::<Sha256>::new_from_slice(wh_secret.as_bytes()).unwrap();
+        mac.update(format!("{ts}.{payload}").as_bytes());
+        let sig = hex::encode(mac.finalize().into_bytes());
+        let mut hdr = hyper::HeaderMap::new();
+        hdr.insert(
+            "stripe-signature",
+            HeaderValue::from_str(&format!("t={ts},v1={sig}")).unwrap(),
+        );
+        hdr
+    };
+
+    // (1) `customer.subscription.deleted` MUST clear `subscription_active = false` in DynamoDB AND local registry!
+    let cancel_payload = serde_json::json!({
+        "id": "evt_s005_cancel",
+        "type": "customer.subscription.deleted",
+        "data": { "object": { "customer": "cus_s005", "metadata": { "account_id": "org_s005_bill", "app_count": "1" } } }
+    })
+    .to_string();
+    let wh_resp = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::POST,
+        "/api/billing/webhook",
+        &sign_wh(&cancel_payload),
+        Bytes::from(cancel_payload),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wh_resp.status(), 200);
+
+    // Local Replica A immediately rejects with 402 Payment Required!
+    let suspended_a = replica_a
+        .execute_tenant_http("bill005.grexie.dev", "GET", "/")
+        .await;
+    assert_eq!(
+        suspended_a.status(),
+        402,
+        "cancelled subscription MUST immediately block execution with 402"
+    );
+
+    // Replica B syncs from DynamoDB -> persisted `subscription_active == false` -> ALSO 402!
+    replica_b.sync_tenants_from_control_plane().await;
+    assert!(
+        !replica_b
+            .registry
+            .get_tenant("app_s005_1")
+            .unwrap()
+            .subscription_active,
+        "subscription_active = false MUST be persisted to DynamoDB"
+    );
+    let suspended_b = replica_b
+        .execute_tenant_http("bill005.grexie.dev", "GET", "/")
+        .await;
+    assert_eq!(suspended_b.status(), 402);
+
+    // Re-activating via `checkout.session.completed` restores `subscription_active = true`,
+    // and `invoice.payment_failed` clears `subscription_active = false` again!
+    let renew_payload = serde_json::json!({
+        "id": "evt_s005_renew",
+        "type": "checkout.session.completed",
+        "data": {
+            "object": {
+                "payment_status": "paid",
+                "currency": "usd",
+                "customer": "cus_s005",
+                "amount_total": 1000,
+                "metadata": { "account_id": "org_s005_bill", "kind": "base_apps", "app_count": "1" }
+            }
+        }
+    })
+    .to_string();
+    let renew_resp = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::POST,
+        "/api/billing/webhook",
+        &sign_wh(&renew_payload),
+        Bytes::from(renew_payload),
+    )
+    .await
+    .unwrap();
+    assert_eq!(renew_resp.status(), 200);
+    assert!(replica_a.registry.get_tenant("app_s005_1").unwrap().subscription_active);
+
+    let fail_payload = serde_json::json!({
+        "id": "evt_s005_inv_fail",
+        "type": "invoice.payment_failed",
+        "data": { "object": { "customer": "cus_s005", "metadata": { "account_id": "org_s005_bill" } } }
+    })
+    .to_string();
+    let fail_resp = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::POST,
+        "/api/billing/webhook",
+        &sign_wh(&fail_payload),
+        Bytes::from(fail_payload),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fail_resp.status(), 200);
+    assert!(!replica_a.registry.get_tenant("app_s005_1").unwrap().subscription_active);
+    replica_b.sync_tenants_from_control_plane().await;
+    assert!(!replica_b.registry.get_tenant("app_s005_1").unwrap().subscription_active);
+
+    // (2) `record_db_metering` MUST fail closed with 402 Payment Required when compute overage
+    //     cannot be paid (NEVER silently swallow `Err(PaymentRequired)` and return 200!).
+    let mut exhausted_t = replica_a.registry.get_tenant("app_s005_1").unwrap();
+    exhausted_t.subscription_active = true;
+    exhausted_t.period_fuel_consumed = 50_000_000; // included 50M fuel already exhausted, prepaid_microcents == 0!
+    replica_a.registry.upsert_tenant(exhausted_t.clone());
+    let overage_resp = replica_a
+        .execute_tenant_http("bill005.grexie.dev", "GET", "/")
+        .await;
+    assert_eq!(
+        overage_resp.status(),
+        402,
+        "record_db_metering MUST fail closed with 402 on PaymentRequired!"
+    );
+
+    // (3) Egress overage atomically debits `ACCOUNT#.prepaid_microcents` in DynamoDB via CAS!
+    let mut funded_org = store.load_account_consistent("org_s005_bill").await.unwrap().unwrap();
+    funded_org.prepaid_microcents = 5_000; // 3 MiB egress costs 3 * 1500 = 4500 microcents
+    store.save_account(&funded_org).await.unwrap();
+    replica_a.accounts.upsert_account(funded_org.clone());
+
+    let mut egress_t = replica_a.registry.get_tenant("app_s005_1").unwrap();
+    egress_t.period_egress_bytes = SubscriptionTier::Starter.quotas().included_egress_bytes;
+    replica_a.registry.upsert_tenant(egress_t);
+
+    // Spawn mock egress proxy returning 16 bytes.
+    let egress_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let egress_addr = egress_listener.local_addr().unwrap();
+    let egress_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = egress_listener.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|_req: hyper::Request<hyper::body::Incoming>| async move {
+                    let reply = BastionEgressReply {
+                        status: 200,
+                        headers: vec![],
+                        body_b64: hex_encode(b"0123456789abcdef"),
+                    };
+                    Ok::<_, std::convert::Infallible>(
+                        hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(serde_json::to_vec(&reply).unwrap())))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let tunnel = BastionEgressTunnel::new(
+        "app_s005_1",
+        format!("http://{egress_addr}/egress"),
+        "egress-secret-1234",
+        replica_a.registry.clone(),
+    )
+    .with_accounts(replica_a.accounts.clone())
+    .with_overage_debitor(Arc::new(store.clone()));
+
+    let res = tunnel
+        .send_http(TunnelHttpRequest {
+            method: "GET".into(),
+            uri: "https://example.com/ping".into(),
+            headers: vec![],
+            body: Bytes::from_static(b"hello"),
+        })
+        .await;
+    assert!(res.is_ok(), "first overage egress should succeed: {res:?}");
+    // 1 MiB unit for outbound (1500) + 1 MiB unit for inbound (1500) = 3000 microcents debited atomically in DDB!
+    let after_debit = store
+        .load_account_consistent("org_s005_bill")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_debit.prepaid_microcents, 2_000,
+        "egress overage MUST atomically debit ACCOUNT#.prepaid_microcents in DynamoDB"
+    );
+
+    // Next request needs 3000 microcents (1500 out + 1500 in), only 2000 remains -> fails closed!
+    let res2 = tunnel
+        .send_http(TunnelHttpRequest {
+            method: "GET".into(),
+            uri: "https://example.com/ping2".into(),
+            headers: vec![],
+            body: Bytes::from_static(b"hello"),
+        })
+        .await;
+    assert!(
+        res2.is_err(),
+        "exhausted prepaid_microcents MUST reject subsequent egress overage"
+    );
+
+    // (4) CAS account mutations (`update_account_env_atomic`, `delete_tenant_atomic`) preserve
+    //     concurrent Stripe credits via CAS retries instead of clobbering `prepaid_microcents`!
+    ddb_state.lock().unwrap().inject_account_cas_bump = Some(("org_s005_bill".into(), 99_000));
+    let before_del_bal = store
+        .load_account_consistent("org_s005_bill")
+        .await
+        .unwrap()
+        .unwrap()
+        .prepaid_microcents;
+    let stale_acc = funded_org.clone();
+    store
+        .delete_tenant_atomic("app_s005_1", &stale_acc)
+        .await
+        .unwrap();
+    let after_del = store
+        .load_account_consistent("org_s005_bill")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_del.prepaid_microcents,
+        before_del_bal + 99_000,
+        "delete_tenant_atomic CAS MUST preserve concurrent prepaid_microcents credit"
+    );
+    assert!(!after_del.owned_tenants.iter().any(|t| t == "app_s005_1"));
+
+    egress_srv.abort();
+    ddb_srv.abort();
+}
+
+#[tokio::test]
+async fn audit_v092_solid_006_stack_tx_sealed_secrets_and_ddb_write_failure_503() {
+    let (store, ddb_state, ddb_srv) = spawn_mock_dynamodb().await;
+    let replica_a = new_cluster_replica(store.clone(), None);
+    let replica_b = new_cluster_replica(store.clone(), None);
+
+    let now_s = solid_hosted_common::now_epoch_s();
+    let org = AccountRecord {
+        account_id: "org_s006".into(),
+        handle: "S006 Org".into(),
+        billing_mode: BillingMode::BaseApps,
+        paid_app_slots: 4,
+        prepaid_microcents: 0,
+        owned_tenants: vec!["app_s006_1".into()],
+        env_vars: BTreeMap::new(),
+        stripe_customer_id: None,
+        created_at_epoch_s: now_s,
+    };
+    let owner = OrgUser {
+        user_id: "usr_s006_own".into(),
+        org_id: "org_s006".into(),
+        username: "owner".into(),
+        role: OrgRole::Owner,
+        enabled: true,
+        created_at_epoch_s: now_s,
+        auth_epoch: 1,
+    };
+    let dev = OrgUser {
+        user_id: "usr_s006_dev".into(),
+        org_id: "org_s006".into(),
+        username: "dev".into(),
+        role: OrgRole::Developer,
+        enabled: true,
+        created_at_epoch_s: now_s,
+        auth_epoch: 1,
+    };
+    let owner_sess_tok = "ss_s006_owner";
+    let owner_sess = SessionRecord {
+        token_sha256: PasskeyAuth::sha256_hex(owner_sess_tok),
+        org_id: "org_s006".into(),
+        user_id: "usr_s006_own".into(),
+        auth_epoch: 1,
+        expires_at_epoch_s: now_s + 3600,
+    };
+    let (existing_tok_raw, existing_tok_rec) = replica_a.passkey.build_mcp_token_with_scopes(
+        "org_s006",
+        &owner,
+        "existing".into(),
+        None,
+    );
+    let _ = existing_tok_raw;
+    let app = TenantRecord {
+        tenant_id: "app_s006_1".into(),
+        tier: SubscriptionTier::Starter,
+        subscription_active: true,
+        domains: vec!["s006.grexie.dev".into()],
+        owner_account_id: Some("org_s006".into()),
+        storage_mounts: vec![S3MountConfig {
+            mount_path: "/data".into(),
+            bucket: "bkt".into(),
+            prefix: "".into(),
+            endpoint_url: None,
+            region: "eu-west-1".into(),
+            access_key_id: "AKIAEXAMPLE123456".into(),
+            secret_access_key: "super-secret-s3-key".into(),
+            secret_access_key_sealed: Some(false),
+            force_path_style: false,
+            readonly: false,
+        }],
+        ..TenantRecord::default()
+    };
+
+    store.save_account(&org).await.unwrap();
+    store.save_user(&owner).await.unwrap();
+    store.save_user(&dev).await.unwrap();
+    store.save_session(&owner_sess).await.unwrap();
+    store.save_mcp_token(&existing_tok_rec).await.unwrap();
+    store.save_tenant(&app).await.unwrap();
+    replica_a.sync_tenants_from_control_plane().await;
+
+    // (1) `STACK_TX#` MUST encrypt all secret env vars BEFORE writing to DynamoDB (never plaintext!)
+    //     and strip raw YAML environment values from persisted manifest!
+    let secret_plaintext = "super-secret-stack-token-999";
+    let stack_yaml = format!(
+        r#"
+name: secret-stack
+services:
+  api:
+    solid: ./api.solid
+    secrets:
+      - API_SECRET
+    environment:
+      PUBLIC_VAR: visible-ok
+      API_SECRET: {secret_plaintext}
+"#
+    );
+    let ctx = AuthContext {
+        org: org.clone(),
+        user: owner.clone(),
+        scopes: None,
+    };
+    let (tx_id, _) = stacks::prepare_stack_deploy(
+        &replica_a,
+        &ctx,
+        stacks::StackDeployRequest {
+            stack_yaml: stack_yaml.clone(),
+            name: None,
+            resolved_envs: HashMap::new(),
+            services_artifacts: HashMap::new(),
+            create_upload_urls: true,
+            ttl_seconds: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Inspect raw DynamoDB `STACK_TX#<tx_id>` item: MUST NOT contain plaintext secret!
+    {
+        let st = ddb_state.lock().unwrap();
+        let row = st
+            .items
+            .get(&(format!("STACK_TX#{tx_id}"), "STACK_TX".into()))
+            .expect("STACK_TX# row persisted");
+        let raw_json = row["record_json"]["S"].as_str().unwrap();
+        assert!(
+            !raw_json.contains(secret_plaintext),
+            "STACK_TX# MUST NEVER store plaintext secret in DynamoDB! got: {raw_json}"
+        );
+        assert!(
+            raw_json.contains("enc:v1:"),
+            "STACK_TX# secret must be AES-256-GCM sealed with enc:v1:"
+        );
+        assert!(
+            raw_json.contains("visible-ok"),
+            "non-secret env var should remain intact"
+        );
+    }
+
+    // Stage & commit on Replica B (empty RAM) -> unseals STACK_TX# cleanly and seals TENANT#!
+    let solid_bytes = build_test_solid(r#"(module (func (export "run") (nop)))"#, "api");
+    stacks::stage_stack_service_binary(&replica_b, &tx_id, "api", solid_bytes)
+        .await
+        .unwrap();
+    let summary = stacks::commit_stack_tx(&replica_b, "org_s006", &tx_id)
+        .await
+        .unwrap();
+    let api_tid = summary.services["api"].app_id.clone();
+    let committed_t = replica_b.registry.get_tenant(&api_tid).unwrap();
+    assert_eq!(committed_t.env_vars["API_SECRET"].value, secret_plaintext);
+    // And in DynamoDB, TENANT# is sealed with tenant AAD (zero plaintext!).
+    {
+        let st = ddb_state.lock().unwrap();
+        let row = st
+            .items
+            .get(&(format!("TENANT#{api_tid}"), "META".into()))
+            .unwrap();
+        assert!(!row["record_json"]["S"].as_str().unwrap().contains(secret_plaintext));
+    }
+
+    // Without SecretsCipher, `prepare_stack_deploy` MUST fail closed and write ZERO items!
+    let store_no_cipher = store.clone().with_secrets_cipher(None);
+    let replica_no_cipher = new_cluster_replica(store_no_cipher, None);
+    replica_no_cipher.accounts.upsert_account(org.clone());
+    let no_cipher_res = stacks::prepare_stack_deploy(
+        &replica_no_cipher,
+        &ctx,
+        stacks::StackDeployRequest {
+            stack_yaml,
+            name: Some("no-cipher-stack".into()),
+            resolved_envs: HashMap::new(),
+            services_artifacts: HashMap::new(),
+            create_upload_urls: true,
+            ttl_seconds: None,
+        },
+    )
+    .await;
+    assert!(
+        no_cipher_res.is_err(),
+        "STACK_TX# persistence without SecretsCipher MUST fail closed"
+    );
+
+    // (2) Mock DynamoDB write failures MUST return HTTP 503 WITHOUT mutating in-memory state!
+    ddb_state.lock().unwrap().fail_all_writes = true;
+
+    let mut hdrs = hyper::HeaderMap::new();
+    hdrs.insert(
+        "cookie",
+        HeaderValue::from_str(&format!("solid_session={owner_sess_tok}")).unwrap(),
+    );
+    hdrs.insert("origin", HeaderValue::from_static("https://solid.grexie.com"));
+    hdrs.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+    hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+
+    // POST /api/auth/mcp-tokens -> 503, token NOT added to RAM
+    let pre_toks = replica_a.accounts.list_mcp_tokens_for_user("usr_s006_own").len();
+    let r_mint = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::POST,
+        "/api/auth/mcp-tokens",
+        &hdrs,
+        Bytes::from_static(br#"{"name":"should-fail"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_mint.status(), 503);
+    assert_eq!(
+        replica_a.accounts.list_mcp_tokens_for_user("usr_s006_own").len(),
+        pre_toks
+    );
+
+    // DELETE /api/auth/mcp-tokens/:id -> 503, existing token NOT revoked in RAM
+    let r_rev = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::DELETE,
+        &format!("/api/auth/mcp-tokens/{}", existing_tok_rec.token_id),
+        &hdrs,
+        Bytes::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_rev.status(), 503);
+    assert_eq!(
+        replica_a.accounts.list_mcp_tokens_for_user("usr_s006_own").len(),
+        pre_toks
+    );
+
+    // POST /api/org/users/invite -> 503, invited user NOT added to RAM
+    let r_inv = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::POST,
+        "/api/org/users/invite",
+        &hdrs,
+        Bytes::from_static(br#"{"username":"newbie","role":"viewer"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_inv.status(), 503);
+    assert!(!replica_a.accounts.username_exists_in_org("org_s006", "newbie"));
+
+    // POST /api/org/users/:uid/reset -> 503, target user auth_epoch NOT bumped in RAM
+    let r_rst = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::POST,
+        "/api/org/users/usr_s006_dev/reset",
+        &hdrs,
+        Bytes::from_static(b"{}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_rst.status(), 503);
+    assert_eq!(replica_a.accounts.get_user("usr_s006_dev").unwrap().auth_epoch, 1);
+
+    // PATCH /api/org/users/:uid -> 503, target user NOT disabled in RAM
+    let r_patch = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::PATCH,
+        "/api/org/users/usr_s006_dev",
+        &hdrs,
+        Bytes::from_static(br#"{"enabled":false}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_patch.status(), 503);
+    assert!(replica_a.accounts.get_user("usr_s006_dev").unwrap().enabled);
+
+    // PUT /api/org/env -> 503, org env NOT mutated in RAM
+    let r_oenv = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::PUT,
+        "/api/org/env",
+        &hdrs,
+        Bytes::from_static(br#"{"key":"NEW_ORG_KEY","value":"v","secret":false}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_oenv.status(), 503);
+    assert!(!replica_a
+        .accounts
+        .get_account("org_s006")
+        .unwrap()
+        .env_vars
+        .contains_key("NEW_ORG_KEY"));
+
+    // PUT /api/apps/:id/env -> 503, app env NOT mutated in RAM
+    let r_aenv = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::PUT,
+        "/api/apps/app_s006_1/env",
+        &hdrs,
+        Bytes::from_static(br#"{"key":"NEW_APP_KEY","value":"v","secret":false}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_aenv.status(), 503);
+    assert!(!replica_a
+        .registry
+        .get_tenant("app_s006_1")
+        .unwrap()
+        .env_vars
+        .contains_key("NEW_APP_KEY"));
+
+    // DELETE /api/apps/:id/storage -> 503, storage mount NOT removed in RAM
+    let r_sdel = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::DELETE,
+        "/api/apps/app_s006_1/storage",
+        &hdrs,
+        Bytes::from_static(br#"{"mount_path":"/data"}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_sdel.status(), 503);
+    assert_eq!(
+        replica_a
+            .registry
+            .get_tenant("app_s006_1")
+            .unwrap()
+            .storage_mounts
+            .len(),
+        1
+    );
+
+    // POST /api/auth/logout -> 503, session NOT falsely removed in RAM
+    let r_lo = api::maybe_handle_platform_route(
+        &replica_a,
+        &hyper::Method::POST,
+        "/api/auth/logout",
+        &hdrs,
+        Bytes::from_static(b"{}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_lo.status(), 503);
+    assert!(replica_a.accounts.has_session(&owner_sess.token_sha256));
+
+    ddb_srv.abort();
+}
+
+#[tokio::test]
+async fn audit_v092_solid_008_bucket_transact_quota_conditional_zero_clamp() {
+    use solid_db::{DbProvider, Item, KeyValue};
+
+    let state = Arc::new(std::sync::Mutex::new(MockDynamoState::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state_srv = state.clone();
+    let bucket_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let st = state_srv.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let st = st.clone();
+                    async move {
+                        let target = req
+                            .headers()
+                            .get("x-amz-target")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let payload: serde_json::Value =
+                            serde_json::from_slice(&body).unwrap_or(serde_json::json!({}));
+                        let (status, resp_json) = handle_mock_ddb_op(&st, &target, &payload);
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(status)
+                                .header("content-type", "application/x-amz-json-1.0")
+                                .body(Full::new(Bytes::from(resp_json.to_string())))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let creds = aws_sdk_dynamodb::config::Credentials::new("t", "t", None, None, "t");
+    let cfg = aws_sdk_dynamodb::config::Builder::new()
+        .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+        .region(aws_sdk_dynamodb::config::Region::new("eu-west-1"))
+        .credentials_provider(creds)
+        .endpoint_url(format!("http://{addr}"))
+        .build();
+    let bucket = solid_hosted_dynamodb::DynamoDbBucketProvider::new(
+        aws_sdk_dynamodb::Client::from_conf(cfg),
+        "solid-bucket-starter",
+    );
+
+    let scoped = "app_s008::_::items";
+    let prefix = "app_s008::_::";
+    let item = Item {
+        pk: "k1".into(),
+        sk: None,
+        attributes_json: format!(r#"{{"payload":"{}"}}"#, "x".repeat(180)),
+    };
+    let item_size = item.byte_size() as u64;
+
+    // 1. `put_item` MUST combine item write + quota ADD atomically inside `TransactWriteItems`!
+    bucket.put_item(scoped, &item).await.unwrap();
+    assert_eq!(state.lock().unwrap().transact_write_count, 1);
+    assert_eq!(bucket.storage_bytes(prefix).await.unwrap(), item_size);
+
+    // 2. Simulate legacy low counter (`bytes = 10` < `item_size`) + concurrent positive `+5000` ADD
+    //    arriving right before the delete's `TransactWriteItems`!
+    //    Conditional zero-clamp (`bytes <= :abs_delta`) MUST fail when concurrent `+5000` pushes
+    //    `bytes` to `5010`, retry as `ADD bytes -item_size`, and preserve `5010 - item_size`
+    //    (NEVER wiping concurrent positive `ADD` to 0!).
+    {
+        let mut st = state.lock().unwrap();
+        st.items.insert(
+            (format!("STORAGE#{prefix}"), "BYTES".into()),
+            serde_json::json!({
+                "pk": { "S": format!("STORAGE#{prefix}") },
+                "sk": { "S": "BYTES" },
+                "bytes": { "N": "10" }
+            }),
+        );
+        st.inject_storage_add_before_tx = Some((prefix.to_string(), 5_000));
+    }
+    bucket
+        .delete_item(scoped, &KeyValue { pk: "k1".into(), sk: None })
+        .await
+        .unwrap();
+    assert_eq!(
+        bucket.storage_bytes(prefix).await.unwrap(),
+        5_010 - item_size,
+        "concurrent positive ADD must NEVER be wiped by zero-clamp!"
+    );
+
+    // 3. Without a concurrent positive ADD, deleting a legacy item exceeding counter clamps cleanly to 0!
+    let item2 = Item {
+        pk: "k2".into(),
+        sk: None,
+        attributes_json: format!(r#"{{"payload":"{}"}}"#, "y".repeat(180)),
+    };
+    bucket.put_item(scoped, &item2).await.unwrap();
+    {
+        let mut st = state.lock().unwrap();
+        st.items.insert(
+            (format!("STORAGE#{prefix}"), "BYTES".into()),
+            serde_json::json!({
+                "pk": { "S": format!("STORAGE#{prefix}") },
+                "sk": { "S": "BYTES" },
+                "bytes": { "N": "5" }
+            }),
+        );
+    }
+    bucket
+        .delete_item(scoped, &KeyValue { pk: "k2".into(), sk: None })
+        .await
+        .unwrap();
+    assert_eq!(bucket.storage_bytes(prefix).await.unwrap(), 0);
+
+    bucket_srv.abort();
+}
+
+#[tokio::test]
+async fn audit_v092_solid_009_console_and_oauth_strict_csp_and_no_third_origin_scripts() {
+    // 1. Static asset assertions on `site/public/console.html` & `site/public/posthog.js`:
+    let site_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../site/public");
+    let console_html = std::fs::read_to_string(site_dir.join("console.html")).unwrap();
+    let posthog_js = std::fs::read_to_string(site_dir.join("posthog.js")).unwrap();
+
+    assert!(
+        !console_html.contains("hello.grexie.com/support.js"),
+        "console.html MUST NOT load hello.grexie.com/support.js"
+    );
+    assert!(
+        !console_html.contains("p.grexie.com"),
+        "console.html MUST NOT reference p.grexie.com"
+    );
+    assert!(
+        !console_html.contains("/posthog.js"),
+        "console.html MUST NOT load /posthog.js"
+    );
+    assert!(
+        !console_html.contains("__grexieSupportReplay"),
+        "console.html MUST NOT define or reference __grexieSupportReplay"
+    );
+    // Zero third-origin `<script src="http...">` tags on console.html!
+    assert!(
+        !console_html.contains("<script src=\"https://")
+            && !console_html.contains("<script src=\"http://"),
+        "console.html must have ZERO third-origin <script> tags"
+    );
+    // Plain external support link preserved!
+    assert!(
+        console_html.contains(
+            r#"<a href="https://hello.grexie.com" target="_blank" rel="noopener noreferrer">"#
+        ),
+        "console.html should provide plain external support link"
+    );
+    // PostHog script disables session recording & external array.js loading & bails on /console + /oauth!
+    assert!(posthog_js.contains("disable_session_recording = true"));
+    assert!(!posthog_js.contains("startSessionRecording"));
+    assert!(!posthog_js.contains("/static/array.js"));
+    assert!(!posthog_js.contains("__grexieSupportReplay"));
+
+    // 2. Unit check on `harden_platform_csp`: strips hello.grexie.com & p.grexie.com on /console.html & /oauth/authorize!
+    let permissive = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://hello.grexie.com https://p.grexie.com; connect-src 'self' https://hello.grexie.com https://p.grexie.com";
+    for sensitive in ["/console.html", "/console", "/console/", "/oauth/authorize"] {
+        let hardened = solid_daemon::harden_platform_csp(permissive, sensitive);
+        assert!(
+            hardened.contains("script-src 'self'"),
+            "missing strict script-src 'self' on {sensitive}: {hardened}"
+        );
+        assert!(
+            !hardened.contains("hello.grexie.com"),
+            "hello.grexie.com must be stripped on {sensitive}: {hardened}"
+        );
+        assert!(
+            !hardened.contains("p.grexie.com"),
+            "p.grexie.com must be stripped on {sensitive}: {hardened}"
+        );
+        assert!(hardened.contains("frame-ancestors 'none'"));
+    }
+
+    // 3. End-to-end daemon HTTP response check on BOTH `solid.grexie.com/console.html` AND `/oauth/authorize`!
+    let (daemon, _, _) = new_test_daemon("adm-s009");
+    let mut env_vars = BTreeMap::new();
+    env_vars.insert(
+        "CONTENT_SECURITY_POLICY".to_string(),
+        solid_hosted_common::EnvVarEntry {
+            value: permissive.to_string(),
+            secret: false,
+            value_sealed: Some(false),
+        },
+    );
+    daemon.registry.upsert_tenant(TenantRecord {
+        tenant_id: "solid-official".into(),
+        tier: SubscriptionTier::Pro,
+        subscription_active: true,
+        domains: vec!["solid.grexie.com".into()],
+        env_vars,
+        ..TenantRecord::default()
+    });
+    let tmp_dir = std::env::temp_dir().join(format!("solid_s009_{}", PasskeyAuth::random_hex(6)));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(tmp_dir.join("console.html"), &console_html).unwrap();
+    let out_solid = tmp_dir.join("site.solid");
+    solid_compiler::pages::build_pages_bundle(
+        &tmp_dir,
+        Some(out_solid.clone()),
+        Some("solid-official"),
+        false,
+        None,
+    )
+    .unwrap();
+    let bundle = Bytes::from(std::fs::read(&out_solid).unwrap());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    daemon.deploy_release("solid-official", bundle).await.unwrap();
+
+    // Check BOTH `/console.html` (canonical 308 redirect or 200) AND `/console/` (200 HTML)
+    // serve strict `script-src 'self'` with zero third-origin scripts!
+    let console_html_resp = daemon
+        .execute_tenant_http("solid.grexie.com", "GET", "/console.html")
+        .await;
+    assert!(matches!(console_html_resp.status().as_u16(), 200 | 308));
+    let console_html_csp = console_html_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(console_html_csp.contains("script-src 'self'"), "got: {console_html_csp}");
+    assert!(!console_html_csp.contains("hello.grexie.com"), "got: {console_html_csp}");
+    assert!(!console_html_csp.contains("p.grexie.com"), "got: {console_html_csp}");
+
+    let console_resp = daemon
+        .execute_tenant_http("solid.grexie.com", "GET", "/console/")
+        .await;
+    assert_eq!(console_resp.status(), 200);
+    let console_csp = console_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(console_csp.contains("script-src 'self'"), "got: {console_csp}");
+    assert!(!console_csp.contains("hello.grexie.com"), "got: {console_csp}");
+    assert!(!console_csp.contains("p.grexie.com"), "got: {console_csp}");
+    let console_body = String::from_utf8(
+        console_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!console_body.contains("hello.grexie.com/support.js"));
+    assert!(!console_body.contains("p.grexie.com"));
+
+    // Check `/oauth/authorize` serves strict `script-src 'self'` with ZERO third-origin `<script>` tags!
+    let reg_resp = oauth::maybe_handle_oauth_route_with_ip(
+        &daemon,
+        &hyper::Method::POST,
+        "/oauth/register",
+        "",
+        &hyper::HeaderMap::new(),
+        Bytes::from_static(
+            br#"{"client_name":"CSP Test","redirect_uris":["http://127.0.0.1:9999/cb"]}"#,
+        ),
+        "127.0.0.1".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reg_resp.status(), 201);
+    let reg_json: serde_json::Value =
+        serde_json::from_slice(&reg_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let client_id = reg_json["client_id"].as_str().unwrap();
+    let verifier = "a".repeat(48);
+    let challenge = B64U.encode(Sha256::digest(verifier.as_bytes()));
+    let auth_resp = oauth::maybe_handle_oauth_route_with_ip(
+        &daemon,
+        &hyper::Method::GET,
+        "/oauth/authorize",
+        &format!(
+            "client_id={client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&code_challenge={challenge}&code_challenge_method=S256"
+        ),
+        &hyper::HeaderMap::new(),
+        Bytes::new(),
+        "127.0.0.1".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(auth_resp.status(), 200);
+    let auth_csp = auth_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(auth_csp.contains("script-src 'self'"), "got: {auth_csp}");
+    assert!(!auth_csp.contains("hello.grexie.com"), "got: {auth_csp}");
+    assert!(!auth_csp.contains("p.grexie.com"), "got: {auth_csp}");
+    let auth_html = String::from_utf8(
+        auth_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!auth_html.contains("https://hello.grexie.com"));
+    assert!(!auth_html.contains("https://p.grexie.com"));
+}
+
+#[test]
+fn audit_v092_aws_002_and_aws_003_cfn_hardening() {
+    let cfn_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/cloudformation.yaml");
+    let cfn = std::fs::read_to_string(cfn_path).unwrap();
+
+    // AWS-002: `SolidVnetService` must have DesiredCount: 2 + On-Demand FARGATE anchor (base: 1, weight: 1) + FARGATE_SPOT!
+    let vnet_svc = cfn
+        .split("SolidVnetService:")
+        .nth(1)
+        .unwrap()
+        .split("SolidDaemonScalableTarget:")
+        .next()
+        .unwrap();
+    assert!(vnet_svc.contains("DesiredCount: 2"));
+    assert!(vnet_svc.contains("CapacityProvider: FARGATE\n"));
+    assert!(vnet_svc.contains("Base: 1"));
+    assert!(vnet_svc.contains("CapacityProvider: FARGATE_SPOT"));
+    assert!(vnet_svc.contains("AssignPublicIp: DISABLED"));
+
+    // AWS-003: SecretsEncryptionKey MUST NOT have `Default: UNSET` and MUST require `MinLength: 32`!
+    let sek_block = cfn
+        .split("SecretsEncryptionKey:")
+        .nth(1)
+        .unwrap()
+        .split("Conditions:")
+        .next()
+        .unwrap();
+    assert!(
+        !sek_block.contains("Default:"),
+        "SecretsEncryptionKey must NOT have a Default value: {sek_block}"
+    );
+    assert!(
+        sek_block.contains("MinLength: 32"),
+        "SecretsEncryptionKey must enforce MinLength: 32: {sek_block}"
+    );
+
+    // All 3 task definitions drop ALL Linux capabilities and use ReadonlyRootFilesystem: true!
+    assert_eq!(cfn.matches("ReadonlyRootFilesystem: true").count(), 3);
+    assert_eq!(cfn.matches("Drop:\n                - ALL").count(), 3);
+    // All 3 services run in private subnets with AssignPublicIp: DISABLED!
+    assert_eq!(cfn.matches("AssignPublicIp: DISABLED").count(), 3);
+    // All 4 DynamoDB tables enforce DeletionProtectionEnabled & PITR, plus TTL on control table!
+    assert_eq!(cfn.matches("DeletionProtectionEnabled: true").count(), 4);
+    assert_eq!(cfn.matches("PointInTimeRecoveryEnabled: true").count(), 4);
+    assert!(cfn.contains("AttributeName: ttl_epoch_s"));
 }

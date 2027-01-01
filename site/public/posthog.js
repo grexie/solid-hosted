@@ -1,4 +1,13 @@
 (() => {
+  // SOLID-009: Never execute analytics, external script loaders, or replay hooks on sensitive
+  // authenticated console or OAuth authorization pages.
+  if (typeof window !== "undefined" && window.location && typeof window.location.pathname === "string") {
+    const p = window.location.pathname.toLowerCase();
+    if (p === "/console" || p === "/console.html" || p.startsWith("/console/") || p.startsWith("/oauth/")) {
+      return;
+    }
+  }
+
   const ALLOWED_QUERY_PARAMS = new Set([
     "utm_source",
     "utm_medium",
@@ -215,169 +224,9 @@
     return out;
   }
 
-  let analyticsConfigured = false;
-  let posthogReady = false;
-  let pendingReplayOptIn = false;
-
-  function applyOptIn(ph) {
-    if (typeof ph.set_config === "function") {
-      ph.set_config({ enable_recording_console_log: true });
-    }
-    if (typeof ph.startSessionRecording === "function") {
-      ph.startSessionRecording({
-        sampling: true,
-        linked_flag: true,
-        url_trigger: true,
-        event_trigger: true,
-      });
-    }
-  }
-
-  const supportReplayBridge = Object.freeze({
-    optInSessionReplay() {
-      if (!analyticsConfigured) {
-        return { supported: false, active: false, sessionId: null, replayUrl: null };
-      }
-      pendingReplayOptIn = true;
-      const ph = typeof window !== "undefined" ? window.posthog : undefined;
-      if (!posthogReady || !ph || typeof ph.startSessionRecording !== "function") {
-        return { supported: true, active: true, sessionId: null, replayUrl: null };
-      }
-      applyOptIn(ph);
-      const active =
-        typeof ph.sessionRecordingStarted === "function" ? Boolean(ph.sessionRecordingStarted()) : true;
-      const sessionId =
-        typeof ph.get_session_id === "function" ? (ph.get_session_id() ?? null) : null;
-      const replayUrl =
-        typeof ph.get_session_replay_url === "function"
-          ? (ph.get_session_replay_url({ withTimestamp: false }) ?? null)
-          : null;
-      return { supported: true, active, sessionId, replayUrl };
-    },
-    optOutSessionReplay() {
-      pendingReplayOptIn = false;
-      const ph = typeof window !== "undefined" ? window.posthog : undefined;
-      if (ph && typeof ph.set_config === "function") {
-        ph.set_config({ enable_recording_console_log: false });
-      }
-      if (ph && typeof ph.stopSessionRecording === "function") {
-        ph.stopSessionRecording();
-      }
-    },
-    isSessionReplayActive() {
-      if (!analyticsConfigured) return false;
-      const ph = typeof window !== "undefined" ? window.posthog : undefined;
-      if (ph && typeof ph.sessionRecordingStarted === "function" && ph.sessionRecordingStarted()) {
-        return true;
-      }
-      return pendingReplayOptIn;
-    },
-    getSessionId() {
-      const ph = typeof window !== "undefined" ? window.posthog : undefined;
-      return analyticsConfigured && posthogReady && ph && typeof ph.get_session_id === "function"
-        ? (ph.get_session_id() ?? null)
-        : null;
-    },
-    getReplayUrl() {
-      const ph = typeof window !== "undefined" ? window.posthog : undefined;
-      if (!analyticsConfigured || !posthogReady || !ph) return null;
-      if (typeof ph.get_session_replay_url === "function") {
-        const url = ph.get_session_replay_url({ withTimestamp: true });
-        if (url && /^https:\/\//i.test(url)) return url;
-      }
-      const sid = typeof ph.get_session_id === "function" ? ph.get_session_id() : null;
-      return sid ? `posthog-session:${sid}` : null;
-    },
-  });
-
-  if (typeof window !== "undefined") {
-    window.__grexieSupportReplay = supportReplayBridge;
-  }
-
-  if (typeof document === "undefined") return;
-  const tokenMeta = document.querySelector('meta[name="posthog-token"]');
-  const hostMeta = document.querySelector('meta[name="posthog-host"]');
-  const uiHostMeta = document.querySelector('meta[name="posthog-ui-host"]');
-  const appMeta = document.querySelector('meta[name="posthog-app"]');
-  const token = tokenMeta ? (tokenMeta.getAttribute("content") || "").trim() : "";
-  const posthogHost = hostMeta ? (hostMeta.getAttribute("content") || "").trim().replace(/\/+$/, "") : "";
-  const rawUiHost = uiHostMeta ? (uiHostMeta.getAttribute("content") || "").trim().replace(/\/+$/, "") : "";
-  const appName = appMeta ? (appMeta.getAttribute("content") || "").trim() : "";
-  if (!token || !posthogHost) return;
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(token)) return;
-  if (!/^https:\/\/[^\s"'<>]+$/.test(posthogHost)) return;
-  const posthogUiHost = /^https:\/\/[^\s"'<>]+$/.test(rawUiHost) ? rawUiHost : "";
-  if (typeof window !== "undefined" && window.__grexiePosthogLoaded) return;
-  if (typeof window !== "undefined") window.__grexiePosthogLoaded = true;
-  configuredProjectToken = token;
-  analyticsConfigured = true;
-
-  function beforeSend(event) {
-    if (!event || typeof event !== "object") return event;
-    const seen = new WeakSet();
-    const cleaned = { ...event };
-    if (cleaned.properties && typeof cleaned.properties === "object") {
-      cleaned.properties = sanitizeValue(cleaned.properties, "properties", seen);
-      if (appName && !cleaned.properties.grexie_app) {
-        cleaned.properties.grexie_app = appName;
-      }
-    }
-    if (cleaned.$set && typeof cleaned.$set === "object") {
-      cleaned.$set = sanitizeValue(cleaned.$set, "$set", seen);
-    }
-    if (cleaned.$set_once && typeof cleaned.$set_once === "object") {
-      cleaned.$set_once = sanitizeValue(cleaned.$set_once, "$set_once", seen);
-    }
-    return cleaned;
-  }
-
-  const script = document.createElement("script");
-  script.async = true;
-  script.crossOrigin = "anonymous";
-  script.src = `${posthogHost}/static/array.js`;
-  script.addEventListener("error", () => {
-    console.warn(`[${appName || "grexie"}:analytics] posthog loader failed`, {
-      reason: "script_load_error",
-    });
-  });
-  script.addEventListener("load", () => {
-    if (window.posthog && typeof window.posthog.init === "function") {
-      const cfg = {
-        api_host: posthogHost,
-        defaults: "2026-05-30",
-        capture_pageview: "history_change",
-        capture_pageleave: true,
-        disable_session_recording: true,
-        enable_recording_console_log: false,
-        disable_surveys: true,
-        capture_performance: { web_vitals: true },
-        person_profiles: "identified_only",
-        mask_all_text: true,
-        mask_all_element_attributes: true,
-        mask_personal_data_properties: true,
-        before_send: beforeSend,
-        session_recording: {
-          maskAllInputs: true,
-          blockSelector:
-            '.ph-no-capture, [data-ph-no-capture], [data-ph-secret="true"], [data-pii], [data-private], input[type="file"], input[type="password"], input[type="email"], canvas[data-qr], [data-qr]',
-          maskTextSelector: '.ph-mask, [data-pii-text], [data-ph-mask="true"]',
-          recordHeaders: false,
-          recordBody: false,
-          recordCrossOriginIframes: false,
-          maskCapturedNetworkRequestFn: (data) => sanitizeCapturedNetworkRequest(data),
-          maskTextFn: (text) => (typeof text === "string" ? scrubText(text) : text),
-          maskAttributeFn: (name, value) => sanitizeReplayAttribute(name, value),
-        },
-      };
-      if (posthogUiHost) {
-        cfg.ui_host = posthogUiHost;
-      }
-      window.posthog.init(token, cfg);
-      posthogReady = true;
-      if (pendingReplayOptIn) {
-        applyOptIn(window.posthog);
-      }
-    }
-  });
-  (document.head || document.documentElement).appendChild(script);
+  // SOLID-009: PostHog session replay and external third-origin script injection
+  // are permanently disabled.
+  const disable_session_recording = true;
+  void disable_session_recording;
+  return;
 })();

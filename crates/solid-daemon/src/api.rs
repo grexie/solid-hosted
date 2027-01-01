@@ -243,6 +243,17 @@ pub async fn maybe_handle_platform_route(
                         .await
                     {
                         Ok(solid_hosted_dynamodb::StripeApplyOutcome::Applied(updated)) => {
+                            let covered = if updated.prepaid_microcents
+                                >= solid_hosted_common::MICROCENTS_PER_USD
+                            {
+                                updated.owned_tenants.len()
+                            } else {
+                                (updated.paid_app_slots as usize).min(updated.owned_tenants.len())
+                            };
+                            daemon.registry.set_tenants_subscription_active(
+                                &updated.owned_tenants[..covered],
+                                true,
+                            );
                             daemon.accounts.upsert_account(updated);
                             return Some(json_resp(200, r#"{"received":true}"#));
                         }
@@ -273,13 +284,24 @@ pub async fn maybe_handle_platform_route(
                         }
                     }
                 }
-                let _ = daemon.accounts.apply_stripe_credit(
+                if let Some(updated) = daemon.accounts.apply_stripe_credit(
                     &credit.event_id,
                     &credit.account_id,
                     credit.add_app_slots,
                     credit.add_microcents,
                     credit.stripe_customer_id,
-                );
+                ) {
+                    let covered = if updated.prepaid_microcents
+                        >= solid_hosted_common::MICROCENTS_PER_USD
+                    {
+                        updated.owned_tenants.len()
+                    } else {
+                        (updated.paid_app_slots as usize).min(updated.owned_tenants.len())
+                    };
+                    daemon
+                        .registry
+                        .set_tenants_subscription_active(&updated.owned_tenants[..covered], true);
+                }
                 json_resp(200, r#"{"received":true}"#)
             }
             Ok(Some(StripeWebhookAction::RevokeSubscription {
@@ -303,6 +325,12 @@ pub async fn maybe_handle_platform_route(
                         .await
                     {
                         Ok(solid_hosted_dynamodb::StripeApplyOutcome::Applied(updated)) => {
+                            let suspend_start = (updated.paid_app_slots as usize)
+                                .min(updated.owned_tenants.len());
+                            daemon.registry.set_tenants_subscription_active(
+                                &updated.owned_tenants[suspend_start..],
+                                false,
+                            );
                             daemon.accounts.upsert_account(updated);
                             return Some(json_resp(200, r#"{"received":true}"#));
                         }
@@ -321,9 +349,17 @@ pub async fn maybe_handle_platform_route(
                         }
                     }
                 }
-                let _ = daemon
+                if let Some(updated) = daemon
                     .accounts
-                    .revoke_stripe_slots(&event_id, &aid, slots_to_remove);
+                    .revoke_stripe_slots(&event_id, &aid, slots_to_remove)
+                {
+                    let suspend_start =
+                        (updated.paid_app_slots as usize).min(updated.owned_tenants.len());
+                    daemon.registry.set_tenants_subscription_active(
+                        &updated.owned_tenants[suspend_start..],
+                        false,
+                    );
+                }
                 json_resp(200, r#"{"received":true}"#)
             }
             Ok(Some(StripeWebhookAction::Refund {
@@ -555,7 +591,7 @@ pub async fn maybe_handle_platform_route(
             }
         };
         if let Some(store) = &daemon.control_store {
-            match store.save_credential_unique(&verified.credential).await {
+            match store.create_credential(&verified.credential).await {
                 Ok(true) => {}
                 Ok(false) => {
                     return Some(json_resp(
@@ -564,7 +600,7 @@ pub async fn maybe_handle_platform_route(
                     ));
                 }
                 Err(e) => {
-                    tracing::error!("save_credential_unique failed: {e:#}");
+                    tracing::error!("create_credential failed: {e:#}");
                     return Some(json_resp(
                         503,
                         r#"{"error":"temporary auth store error"}"#,
@@ -592,7 +628,11 @@ pub async fn maybe_handle_platform_route(
                 }
             }
             if let Err(e) = async {
-                store.save_account(&verified.account).await?;
+                if verified.consumed_invite.is_none() {
+                    if !store.create_account_unique(&verified.account).await? {
+                        anyhow::bail!("account_id collision during registration");
+                    }
+                }
                 store.save_user(&verified.user).await?;
                 store.save_session(&verified.session_record).await?;
                 Ok::<(), anyhow::Error>(())
@@ -696,39 +736,95 @@ pub async fn maybe_handle_platform_route(
                     ));
                 }
             }
-            if daemon.accounts.get_credential(&req.id).is_none() {
-                let _ = store
-                    .load_credential_into_store(&req.id, &daemon.accounts)
-                    .await;
+            // SOLID-003: ALWAYS perform a strongly consistent (`consistent_read(true)`) DynamoDB
+            // lookup of `CRED#` and `USER#` on login — NEVER trust a stale local cache hit!
+            match store
+                .load_credential_into_store(&req.id, &daemon.accounts)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Some(json_resp(
+                        401,
+                        r#"{"error":"unknown or revoked passkey credential"}"#,
+                    ));
+                }
+                Err(e) => {
+                    tracing::error!("login credential strongly-consistent lookup failed: {e:#}");
+                    return Some(json_resp(
+                        503,
+                        r#"{"error":"temporary auth store error"}"#,
+                    ));
+                }
             }
         }
-        return Some(match daemon.passkey.finish_login(req, &daemon.accounts) {
-            Ok(ok) => {
-                if let Some(store) = &daemon.control_store {
-                    let _ = store.save_credential(&ok.credential).await;
-                    let _ = store.save_session(&ok.session_record).await;
-                }
-                set_session_cookie_resp(
-                    &ok.session_token,
-                    &serde_json::json!({
-                        "org": safe_org_json(&ok.account),
-                        "user": ok.user
-                    })
-                    .to_string(),
-                )
+        let verified = match daemon
+            .passkey
+            .verify_login_without_commit(req, &daemon.accounts)
+        {
+            Ok(ok) => ok,
+            Err(e) => {
+                return Some(json_resp(
+                    401,
+                    &serde_json::json!({"error": e.to_string()}).to_string(),
+                ));
             }
-            Err(e) => json_resp(401, &serde_json::json!({"error": e.to_string()}).to_string()),
-        });
+        };
+        if let Some(store) = &daemon.control_store {
+            // SOLID-003 & SOLID-006: Conditional `attribute_exists(pk)` update prevents
+            // resurrecting a concurrently revoked Passkey; propagate all DDB errors BEFORE RAM commit!
+            match store.save_credential(&verified.credential).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    daemon
+                        .accounts
+                        .remove_credential(&verified.credential.credential_id);
+                    return Some(json_resp(
+                        401,
+                        r#"{"error":"unknown or revoked passkey credential"}"#,
+                    ));
+                }
+                Err(e) => {
+                    tracing::error!("login save_credential failed: {e:#}");
+                    return Some(json_resp(
+                        503,
+                        r#"{"error":"temporary auth store error"}"#,
+                    ));
+                }
+            }
+            if let Err(e) = store.save_session(&verified.session_record).await {
+                tracing::error!("login save_session failed: {e:#}");
+                return Some(json_resp(
+                    503,
+                    r#"{"error":"temporary auth store error"}"#,
+                ));
+            }
+        }
+        let ok = daemon.passkey.commit_login(verified, &daemon.accounts);
+        return Some(set_session_cookie_resp(
+            &ok.session_token,
+            &serde_json::json!({
+                "org": safe_org_json(&ok.account),
+                "user": ok.user
+            })
+            .to_string(),
+        ));
     }
 
     if path == "/api/auth/logout" && method == hyper::Method::POST {
         if let Some(cookie) = headers.get("cookie").and_then(|v| v.to_str().ok()) {
             if let Some(tok) = extract_cookie(cookie, "solid_session") {
                 let hash = PasskeyAuth::sha256_hex(&tok);
-                daemon.accounts.remove_session(&hash);
                 if let Some(store) = &daemon.control_store {
-                    let _ = store.delete_session(&hash).await;
+                    if let Err(e) = store.delete_session(&hash).await {
+                        tracing::error!("logout delete_session failed: {e:#}");
+                        return Some(json_resp(
+                            503,
+                            r#"{"error":"temporary auth store error"}"#,
+                        ));
+                    }
                 }
+                daemon.accounts.remove_session(&hash);
             }
         }
         return Some(
@@ -792,16 +888,22 @@ pub async fn maybe_handle_platform_route(
             scopes: Option<Vec<String>>,
         }
         let req: Req = serde_json::from_slice(&body).unwrap_or_default();
-        let (raw_token, rec) = daemon.passkey.mint_mcp_token_with_scopes(
+        let (raw_token, rec) = daemon.passkey.build_mcp_token_with_scopes(
             &ctx.org.account_id,
             &ctx.user,
             req.name,
             req.scopes.as_deref(),
-            &daemon.accounts,
         );
         if let Some(store) = &daemon.control_store {
-            let _ = store.save_mcp_token(&rec).await;
+            if let Err(e) = store.save_mcp_token(&rec).await {
+                tracing::error!("mcp token persistence failed: {e:#}");
+                return Some(json_resp(
+                    503,
+                    r#"{"error":"temporary auth store error"}"#,
+                ));
+            }
         }
+        daemon.accounts.upsert_mcp_token(rec.clone());
         return Some(json_resp(
             201,
             &serde_json::json!({
@@ -821,12 +923,19 @@ pub async fn maybe_handle_platform_route(
             let Some(ctx) = resolve_caller(daemon, headers).await else {
                 return Some(json_resp(401, r#"{"error":"unauthorized"}"#));
             };
-            // SOLID-013: Enforce strict per-user / role-hierarchy RBAC on MCP token revocation!
-            return Some(match daemon.accounts.revoke_mcp_token_checked(&ctx, tok_id) {
+            // SOLID-013 & SOLID-006: Check RBAC, persist revocation to DynamoDB BEFORE mutating RAM!
+            return Some(match daemon.accounts.prepare_revoke_mcp_token_checked(&ctx, tok_id) {
                 Ok(Some(revoked)) => {
                     if let Some(store) = &daemon.control_store {
-                        let _ = store.save_mcp_token(&revoked).await;
+                        if let Err(e) = store.save_mcp_token(&revoked).await {
+                            tracing::error!("mcp token revocation persistence failed: {e:#}");
+                            return Some(json_resp(
+                                503,
+                                r#"{"error":"temporary auth store error"}"#,
+                            ));
+                        }
                     }
+                    daemon.accounts.upsert_mcp_token(revoked);
                     json_resp(200, r#"{"revoked":true}"#)
                 }
                 Ok(None) => json_resp(404, r#"{"error":"token not found"}"#),
@@ -877,15 +986,30 @@ pub async fn maybe_handle_platform_route(
             ));
         }
         return Some(
-            match daemon
-                .passkey
-                .invite_user(&ctx.org.account_id, &req.username, role, &daemon.accounts)
-            {
+            match daemon.passkey.prepare_invite_user(
+                &ctx.org.account_id,
+                &req.username,
+                role,
+                &daemon.accounts,
+            ) {
                 Ok((user, inv, url)) => {
                     if let Some(store) = &daemon.control_store {
-                        let _ = store.save_user(&user).await;
-                        let _ = store.save_invite(&inv).await;
+                        if let Err(e) = async {
+                            store.save_user(&user).await?;
+                            store.save_invite(&inv).await?;
+                            Ok::<(), anyhow::Error>(())
+                        }
+                        .await
+                        {
+                            tracing::error!("org user invite persistence failed: {e:#}");
+                            return Some(json_resp(
+                                503,
+                                r#"{"error":"temporary auth store error"}"#,
+                            ));
+                        }
                     }
+                    daemon.accounts.upsert_user(user.clone());
+                    daemon.accounts.upsert_invite(inv.clone());
                     json_resp(
                         201,
                         &serde_json::json!({
@@ -920,21 +1044,44 @@ pub async fn maybe_handle_platform_route(
                 if !ctx.user.role.can_manage_target_role(target.role) {
                     return Some(json_resp(403, r#"{"error":"insufficient role to reset user"}"#));
                 }
-                let (removed_creds, revoked_tokens, updated_user, inv, url) =
-                    daemon.passkey.reset_user_passkey(&target, &daemon.accounts);
+                let (removed_creds, revoked_tokens, updated_user, inv, url) = daemon
+                    .passkey
+                    .prepare_reset_user_passkey(&target, &daemon.accounts);
                 if let Some(store) = &daemon.control_store {
-                    if let Some(ref u) = updated_user {
-                        let _ = store.save_user(u).await;
+                    if let Err(e) = async {
+                        if let Some(ref u) = updated_user {
+                            store.save_user(u).await?;
+                        }
+                        store.delete_sessions_for_user(&target.user_id).await?;
+                        for cid in &removed_creds {
+                            store.delete_credential(cid).await?;
+                        }
+                        for tok in &revoked_tokens {
+                            store.save_mcp_token(tok).await?;
+                        }
+                        store.save_invite(&inv).await?;
+                        Ok::<(), anyhow::Error>(())
                     }
-                    let _ = store.delete_sessions_for_user(&target.user_id).await;
-                    for cid in &removed_creds {
-                        let _ = store.delete_credential(cid).await;
+                    .await
+                    {
+                        tracing::error!("user passkey reset persistence failed: {e:#}");
+                        return Some(json_resp(
+                            503,
+                            r#"{"error":"temporary auth store error"}"#,
+                        ));
                     }
-                    for tok in &revoked_tokens {
-                        let _ = store.save_mcp_token(tok).await;
-                    }
-                    let _ = store.save_invite(&inv).await;
                 }
+                for cid in &removed_creds {
+                    daemon.accounts.remove_credential(cid);
+                }
+                daemon.accounts.remove_sessions_for_user(&target.user_id);
+                for tok in &revoked_tokens {
+                    daemon.accounts.upsert_mcp_token(tok.clone());
+                }
+                if let Some(u) = updated_user {
+                    daemon.accounts.upsert_user(u);
+                }
+                daemon.accounts.upsert_invite(inv);
                 return Some(json_resp(
                     200,
                     &serde_json::json!({
@@ -986,12 +1133,26 @@ pub async fn maybe_handle_platform_route(
                 }
                 target.role = new_role;
             }
-            daemon.accounts.upsert_user(target.clone());
             if let Some(store) = &daemon.control_store {
-                let _ = store.save_user(&target).await;
-                if !target.enabled {
-                    let _ = store.delete_sessions_for_user(&target.user_id).await;
+                if let Err(e) = async {
+                    store.save_user(&target).await?;
+                    if !target.enabled {
+                        store.delete_sessions_for_user(&target.user_id).await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
                 }
+                .await
+                {
+                    tracing::error!("user patch persistence failed: {e:#}");
+                    return Some(json_resp(
+                        503,
+                        r#"{"error":"temporary auth store error"}"#,
+                    ));
+                }
+            }
+            daemon.accounts.upsert_user(target.clone());
+            if !target.enabled {
+                daemon.accounts.remove_sessions_for_user(&target.user_id);
             }
             return Some(json_resp(200, &serde_json::to_string(&target).unwrap()));
         }
@@ -1031,12 +1192,30 @@ pub async fn maybe_handle_platform_route(
                 secret: req.secret,
                 value_sealed: Some(false),
             });
-            let Some(updated) = daemon.accounts.set_org_env(&ctx.org.account_id, key, entry) else {
-                return Some(json_resp(404, r#"{"error":"org not found"}"#));
+            let updated = if let Some(store) = &daemon.control_store {
+                match store
+                    .update_account_env_atomic(&ctx.org.account_id, &key, entry)
+                    .await
+                {
+                    Ok(Some(acc)) => {
+                        daemon.accounts.upsert_account(acc.clone());
+                        acc
+                    }
+                    Ok(None) => return Some(json_resp(404, r#"{"error":"org not found"}"#)),
+                    Err(e) => {
+                        tracing::error!("org env persistence failed: {e:#}");
+                        return Some(json_resp(
+                            503,
+                            r#"{"error":"temporary control-plane store error"}"#,
+                        ));
+                    }
+                }
+            } else {
+                let Some(acc) = daemon.accounts.set_org_env(&ctx.org.account_id, key, entry) else {
+                    return Some(json_resp(404, r#"{"error":"org not found"}"#));
+                };
+                acc
             };
-            if let Some(store) = &daemon.control_store {
-                let _ = store.save_account(&updated).await;
-            }
             return Some(json_resp(
                 200,
                 &serde_json::json!({ "env_vars": render_env_views(&updated.env_vars) }).to_string(),
@@ -1293,10 +1472,16 @@ pub async fn maybe_handle_platform_route(
                         rec.env_vars.remove(&key);
                     }
                 }
-                daemon.registry.upsert_tenant(rec.clone());
                 if let Some(store) = &daemon.control_store {
-                    let _ = store.save_tenant(&rec).await;
+                    if let Err(e) = store.save_tenant(&rec).await {
+                        tracing::error!("app env persistence failed: {e:#}");
+                        return Some(json_resp(
+                            503,
+                            r#"{"error":"temporary control-plane store error"}"#,
+                        ));
+                    }
                 }
+                daemon.registry.upsert_tenant(rec.clone());
                 return Some(json_resp(
                     200,
                     &serde_json::json!({ "env_vars": render_env_views(&rec.env_vars) }).to_string(),
@@ -1323,10 +1508,16 @@ pub async fn maybe_handle_platform_route(
                 rec.storage_mounts.retain(|m| m.mount_path != cfg.mount_path);
                 let view = cfg.public_view();
                 rec.storage_mounts.push(cfg);
-                daemon.registry.upsert_tenant(rec.clone());
                 if let Some(store) = &daemon.control_store {
-                    let _ = store.save_tenant(&rec).await;
+                    if let Err(e) = store.save_tenant(&rec).await {
+                        tracing::error!("app storage mount persistence failed: {e:#}");
+                        return Some(json_resp(
+                            503,
+                            r#"{"error":"temporary control-plane store error"}"#,
+                        ));
+                    }
                 }
+                daemon.registry.upsert_tenant(rec.clone());
                 return Some(json_resp(200, &serde_json::json!({ "mounted": view }).to_string()));
             }
             ("storage", &hyper::Method::DELETE) => {
@@ -1341,10 +1532,16 @@ pub async fn maybe_handle_platform_route(
                     return Some(json_resp(400, r#"{"error":"provide mount_path"}"#));
                 };
                 rec.storage_mounts.retain(|m| m.mount_path != del.mount_path);
-                daemon.registry.upsert_tenant(rec.clone());
                 if let Some(store) = &daemon.control_store {
-                    let _ = store.save_tenant(&rec).await;
+                    if let Err(e) = store.save_tenant(&rec).await {
+                        tracing::error!("app storage unmount persistence failed: {e:#}");
+                        return Some(json_resp(
+                            503,
+                            r#"{"error":"temporary control-plane store error"}"#,
+                        ));
+                    }
                 }
+                daemon.registry.upsert_tenant(rec.clone());
                 return Some(json_resp(200, r#"{"removed":true}"#));
             }
             ("domains", &hyper::Method::POST) => {
@@ -1744,33 +1941,45 @@ pub async fn maybe_handle_platform_route(
 }
 
 pub async fn resolve_caller(daemon: &SolidDaemon, headers: &hyper::HeaderMap) -> Option<AuthContext> {
-    // SOLID-013: NEVER trigger a full-table DynamoDB `Scan` (`hydrate_account_store`) on unknown
-    // bearer tokens or session cookies! Use O(1) keyed `GetItem` + negative-cache / rate-limit.
+    // SOLID-003 & SOLID-013:
+    // - NEVER trigger a full-table DynamoDB `Scan` (`hydrate_account_store`) on auth requests.
+    // - When `control_store` is configured, ALWAYS validate the presented MCP token or session
+    //   cookie + its owning `OrgUser` via strongly consistent (`consistent_read(true)`) primary-table
+    //   `GetItem` so logged-out sessions, revoked tokens, disabled users, and role demotions take
+    //   effect IMMEDIATELY across all ECS replicas (zero stale cache bypass / zero zombie sessions!).
     // 1. Check Bearer token (`Authorization: Bearer sh_live_...` for per-user Passkey MCP connection)
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
         if let Some(raw) = auth.strip_prefix("Bearer ").map(str::trim) {
             if !raw.is_empty() && raw.len() <= 256 {
                 let hash = PasskeyAuth::sha256_hex(raw);
-                if let Some(ctx) = daemon.accounts.resolve_mcp_auth(&hash) {
-                    return Some(ctx);
-                }
-                if daemon.is_auth_miss_cached(&hash) {
-                    return None;
-                }
                 if let Some(store) = &daemon.control_store {
-                    if daemon.allow_auth_ddb_lookup() {
-                        match store.load_mcp_token_into_store(&hash, &daemon.accounts).await {
-                            Ok(true) => {
-                                if let Some(ctx) = daemon.accounts.resolve_mcp_auth(&hash) {
-                                    return Some(ctx);
-                                }
+                    let locally_known = daemon.accounts.has_mcp_token(&hash);
+                    if !locally_known
+                        && (daemon.is_auth_miss_cached(&hash) || !daemon.allow_auth_ddb_lookup())
+                    {
+                        return None;
+                    }
+                    match store
+                        .load_mcp_token_into_store(&hash, &daemon.accounts)
+                        .await
+                    {
+                        Ok(true) => {
+                            if let Some(ctx) = daemon.accounts.resolve_mcp_auth(&hash) {
+                                return Some(ctx);
                             }
-                            Ok(false) => {
-                                daemon.record_auth_miss(&hash);
-                            }
-                            Err(_) => {}
+                            return None;
+                        }
+                        Ok(false) => {
+                            daemon.record_auth_miss(&hash);
+                            return None;
+                        }
+                        Err(e) => {
+                            tracing::warn!("strongly-consistent MCP token validation failed: {e:#}");
+                            return None;
                         }
                     }
+                } else if let Some(ctx) = daemon.accounts.resolve_mcp_auth(&hash) {
+                    return Some(ctx);
                 }
             }
         }
@@ -1780,26 +1989,31 @@ pub async fn resolve_caller(daemon: &SolidDaemon, headers: &hyper::HeaderMap) ->
         if let Some(raw) = extract_cookie(cookie, "solid_session") {
             if !raw.is_empty() && raw.len() <= 256 {
                 let hash = PasskeyAuth::sha256_hex(&raw);
-                if let Some(ctx) = daemon.accounts.resolve_session(&hash) {
-                    return Some(ctx);
-                }
-                if daemon.is_auth_miss_cached(&hash) {
-                    return None;
-                }
                 if let Some(store) = &daemon.control_store {
-                    if daemon.allow_auth_ddb_lookup() {
-                        match store.load_session_into_store(&hash, &daemon.accounts).await {
-                            Ok(true) => {
-                                if let Some(ctx) = daemon.accounts.resolve_session(&hash) {
-                                    return Some(ctx);
-                                }
+                    let locally_known = daemon.accounts.has_session(&hash);
+                    if !locally_known
+                        && (daemon.is_auth_miss_cached(&hash) || !daemon.allow_auth_ddb_lookup())
+                    {
+                        return None;
+                    }
+                    match store.load_session_into_store(&hash, &daemon.accounts).await {
+                        Ok(true) => {
+                            if let Some(ctx) = daemon.accounts.resolve_session(&hash) {
+                                return Some(ctx);
                             }
-                            Ok(false) => {
-                                daemon.record_auth_miss(&hash);
-                            }
-                            Err(_) => {}
+                            return None;
+                        }
+                        Ok(false) => {
+                            daemon.record_auth_miss(&hash);
+                            return None;
+                        }
+                        Err(e) => {
+                            tracing::warn!("strongly-consistent session validation failed: {e:#}");
+                            return None;
                         }
                     }
+                } else if let Some(ctx) = daemon.accounts.resolve_session(&hash) {
+                    return Some(ctx);
                 }
             }
         }

@@ -20,11 +20,13 @@ use aws_smithy_types::body::SdkBody;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use solid_core::{
     DirEntry, FileStat, FileType, FsError, FsResult, MountEntry, OpenFlags, VfsHandle, VirtualFs,
 };
-pub use solid_hosted_common::{AccountStore, S3MountConfig, S3MountPublicView, TenantRegistry};
+pub use solid_hosted_common::{
+    AccountStore, OverageDebitor, S3MountConfig, S3MountPublicView, TenantRegistry,
+};
 use solid_hosted_egress::{
     collect_body_with_limit, hex_decode, hex_encode, validate_external_https_443_target,
     BastionEgressEnvelope, BastionEgressReply, PinnedEgressConnector,
@@ -43,18 +45,20 @@ const RO_CACHE_TTL: Duration = Duration::from_secs(60);
 const RO_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(15);
 const MAX_CACHED_BACKENDS: usize = 256;
 
-/// Optional billing/egress metering callback context for BYO S3 HTTP requests (`SOLID-007`).
+/// Optional billing/egress metering callback context for BYO S3 HTTP requests (`SOLID-005`, `SOLID-007`).
 #[derive(Clone)]
 pub struct ByoS3Metering {
     pub tenant_id: String,
     pub registry: Arc<TenantRegistry>,
     pub accounts: Arc<AccountStore>,
+    pub overage_debitor: Option<Arc<dyn OverageDebitor>>,
 }
 
 impl std::fmt::Debug for ByoS3Metering {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ByoS3Metering")
             .field("tenant_id", &self.tenant_id)
+            .field("has_overage_debitor", &self.overage_debitor.is_some())
             .finish()
     }
 }
@@ -95,6 +99,7 @@ struct BackendCacheKey {
     readonly: bool,
     egress: Option<ByoS3EgressConfig>,
     meter_tenant_id: Option<String>,
+    has_debitor: bool,
 }
 
 impl BackendCacheKey {
@@ -102,6 +107,7 @@ impl BackendCacheKey {
         cfg: &S3MountConfig,
         egress: Option<ByoS3EgressConfig>,
         meter_tenant_id: Option<String>,
+        has_debitor: bool,
     ) -> Self {
         let region = if cfg.region.trim().is_empty() {
             "auto".to_string()
@@ -124,6 +130,7 @@ impl BackendCacheKey {
             readonly: cfg.readonly,
             egress,
             meter_tenant_id,
+            has_debitor,
         }
     }
 }
@@ -305,7 +312,11 @@ pub fn build_s3_mount_entry_with_egress_and_metering(
     metering: Option<ByoS3Metering>,
 ) -> Result<MountEntry> {
     let meter_tid = metering.as_ref().map(|m| m.tenant_id.clone());
-    let key = BackendCacheKey::from_config(cfg, egress.clone(), meter_tid);
+    let has_debitor = metering
+        .as_ref()
+        .and_then(|m| m.overage_debitor.as_ref())
+        .is_some();
+    let key = BackendCacheKey::from_config(cfg, egress.clone(), meter_tid, has_debitor);
     let backend = {
         let pool = backend_pool().read().unwrap();
         pool.get(&key).cloned()
@@ -547,9 +558,20 @@ impl ByoS3HttpConnector {
             .enable_http1()
             .enable_http2()
             .wrap_connector(PinnedEgressConnector::https_only_port_443());
-        let pinned_client = Arc::new(Client::builder(TokioExecutor::new()).build(https));
-        let egress_client =
-            Arc::new(Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>());
+        let pinned_client = Arc::new(
+            Client::builder(TokioExecutor::new())
+                .pool_idle_timeout(Duration::from_secs(30))
+                .pool_max_idle_per_host(32)
+                .pool_timer(TokioTimer::new())
+                .build(https),
+        );
+        let egress_client = Arc::new(
+            Client::builder(TokioExecutor::new())
+                .pool_idle_timeout(Duration::from_secs(30))
+                .pool_max_idle_per_host(32)
+                .pool_timer(TokioTimer::new())
+                .build_http::<Full<Bytes>>(),
+        );
         Ok(Self {
             egress,
             metering,
@@ -558,7 +580,7 @@ impl ByoS3HttpConnector {
         })
     }
 
-    fn charge_egress_bytes(&self, bytes: u64) -> Result<(), ConnectorError> {
+    async fn charge_egress_bytes(&self, bytes: u64) -> Result<(), ConnectorError> {
         let Some(m) = &self.metering else {
             return Ok(());
         };
@@ -574,16 +596,43 @@ impl ByoS3HttpConnector {
                     )
                 })
         } else {
-            m.registry
+            let charged = m
+                .registry
                 .authorize_and_charge_egress_with_org(&m.tenant_id, bytes, Some(&m.accounts))
-                .map(|_| ())
                 .map_err(|e| {
                     ConnectorError::other(
                         std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
                             .into(),
                         None,
                     )
-                })
+                })?;
+            if charged > 0 {
+                if let Some(debitor) = &m.overage_debitor {
+                    if let Some(org_id) = m
+                        .registry
+                        .get_tenant(&m.tenant_id)
+                        .and_then(|t| t.owner_account_id)
+                    {
+                        match debitor.debit_org_overage(&org_id, charged).await {
+                            Ok(updated_acc) => {
+                                m.accounts.upsert_account(updated_acc);
+                            }
+                            Err(e) => {
+                                m.accounts.refund_org_overage(&org_id, charged);
+                                return Err(ConnectorError::other(
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::PermissionDenied,
+                                        e.to_string(),
+                                    )
+                                    .into(),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
         }
     }
 
@@ -627,13 +676,13 @@ impl HttpConnector for ByoS3HttpConnector {
                     )
                 })?;
 
-            // SOLID-007: Meter outbound request wire bytes (headers + body) BEFORE dispatching.
+            // SOLID-005 / SOLID-007: Meter outbound request wire bytes (headers + body) BEFORE dispatching.
             let req_header_bytes: usize = req_headers
                 .iter()
                 .map(|(k, v)| k.len() + v.len() + 4)
                 .sum();
             let pre_bytes = body_bytes.len().saturating_add(req_header_bytes).max(1) as u64;
-            this.charge_egress_bytes(pre_bytes)?;
+            this.charge_egress_bytes(pre_bytes).await?;
 
             if let Some(egress) = &this.egress {
                 // Production path: tunnel SigV4-signed BYO S3 call through zero-IAM `solid-egress`!
@@ -703,7 +752,7 @@ impl HttpConnector for ByoS3HttpConnector {
                         .into(),
                     ));
                 }
-                this.charge_egress_bytes(decoded.len() as u64)?;
+                this.charge_egress_bytes(decoded.len() as u64).await?;
                 let status = StatusCode::try_from(reply.status)
                     .map_err(|e| ConnectorError::other(Box::new(e), None))?;
                 let mut out = HttpResponse::new(status, SdkBody::from(decoded));
@@ -748,7 +797,7 @@ impl HttpConnector for ByoS3HttpConnector {
                         std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()).into(),
                     )
                 })?;
-            this.charge_egress_bytes(resp_bytes.len() as u64)?;
+            this.charge_egress_bytes(resp_bytes.len() as u64).await?;
             let mut out = HttpResponse::new(status, SdkBody::from(resp_bytes));
             for (k, v) in hdrs.iter() {
                 if let Ok(val) = v.to_str() {
@@ -1397,5 +1446,108 @@ mod tests {
         cache.insert("d".into(), Some(chunk), None);
         assert!(cache.total_bytes <= RO_CACHE_MAX_BYTES);
         assert!(cache.get("d").is_some());
+    }
+
+    #[tokio::test]
+    async fn byo_s3_overage_debits_durable_overage_debitor_and_fails_closed() {
+        use solid_hosted_common::{
+            AccountRecord, BillingError, BillingMode, SubscriptionTier, TenantRecord,
+        };
+        use std::sync::atomic::AtomicU64;
+
+        struct MockDebitor {
+            balance: Arc<AtomicU64>,
+            calls: Arc<AtomicU64>,
+        }
+
+        #[async_trait]
+        impl OverageDebitor for MockDebitor {
+            async fn debit_org_overage(
+                &self,
+                account_id: &str,
+                debit_microcents: u64,
+            ) -> std::result::Result<AccountRecord, BillingError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut cur = self.balance.load(Ordering::SeqCst);
+                loop {
+                    if cur < debit_microcents {
+                        return Err(BillingError::PaymentRequired(
+                            "insufficient durable credits".into(),
+                        ));
+                    }
+                    match self.balance.compare_exchange(
+                        cur,
+                        cur - debit_microcents,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            return Ok(AccountRecord {
+                                account_id: account_id.into(),
+                                handle: "org".into(),
+                                billing_mode: BillingMode::BaseApps,
+                                paid_app_slots: 1,
+                                prepaid_microcents: cur - debit_microcents,
+                                owned_tenants: vec!["t_s3".into()],
+                                env_vars: BTreeMap::new(),
+                                stripe_customer_id: None,
+                                created_at_epoch_s: 1,
+                            });
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+        }
+
+        let reg = Arc::new(TenantRegistry::new());
+        let accs = Arc::new(AccountStore::new());
+        accs.upsert_account(AccountRecord {
+            account_id: "org_s3".into(),
+            handle: "S3 Org".into(),
+            billing_mode: BillingMode::BaseApps,
+            paid_app_slots: 1,
+            prepaid_microcents: 3_000, // 2 MiB overage units @ 1500 microcents
+            owned_tenants: vec!["t_s3".into()],
+            env_vars: BTreeMap::new(),
+            stripe_customer_id: None,
+            created_at_epoch_s: 1,
+        });
+        reg.upsert_tenant(TenantRecord {
+            tenant_id: "t_s3".into(),
+            tier: SubscriptionTier::Starter,
+            subscription_active: true,
+            period_egress_bytes: SubscriptionTier::Starter.quotas().included_egress_bytes,
+            owner_account_id: Some("org_s3".into()),
+            ..TenantRecord::default()
+        });
+
+        let durable_bal = Arc::new(AtomicU64::new(1_500)); // Durable balance has ONLY 1 MiB left (simulating another replica spending 1500!)
+        let calls = Arc::new(AtomicU64::new(0));
+        let conn = ByoS3HttpConnector::new(
+            None,
+            Some(ByoS3Metering {
+                tenant_id: "t_s3".into(),
+                registry: reg,
+                accounts: accs.clone(),
+                overage_debitor: Some(Arc::new(MockDebitor {
+                    balance: durable_bal.clone(),
+                    calls: calls.clone(),
+                })),
+            }),
+        )
+        .unwrap();
+
+        // First 1 KiB overage -> debits 1500 microcents atomically against durable balance (now 0).
+        conn.charge_egress_bytes(1024).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(durable_bal.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            accs.get_account("org_s3").unwrap().prepaid_microcents,
+            0
+        );
+
+        // Second overage MUST fail closed because durable balance is 0!
+        assert!(conn.charge_egress_bytes(1024).await.is_err());
     }
 }

@@ -21,16 +21,34 @@ use http_body_util::Full;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use solid_core::{NetworkTunnel, TunnelHttpRequest, TunnelHttpResponse};
 use solid_hosted_common::{StackRecord, StackRegistry};
 use solid_hosted_dynamodb::ControlPlaneStore;
 use solid_hosted_egress::{collect_body_with_limit, constant_time_eq, hex_decode, hex_encode};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+
+const DEFAULT_MAX_VNET_CONNECTIONS: usize = 1024;
+const VNET_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const VNET_CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+type PooledVnetHttpClient = Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>;
+
+fn shared_vnet_http_client() -> &'static PooledVnetHttpClient {
+    static CLIENT: OnceLock<PooledVnetHttpClient> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(64)
+            .pool_timer(TokioTimer::new())
+            .build_http::<Full<Bytes>>()
+    })
+}
 
 const VNET_SAFETY_NET_SYNC_INTERVAL: Duration = Duration::from_secs(600);
 const VNET_GSI_SETTLE_DELAY: Duration = Duration::from_secs(10);
@@ -277,8 +295,7 @@ impl NetworkTunnel for StackVnetTunnel {
                         hops: self.hops,
                     };
                     let endpoint = format!("{}/v1/vnet/route", router_url.trim_end_matches('/'));
-                    let client =
-                        Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+                    let client = shared_vnet_http_client();
                     let http_req = http::Request::builder()
                         .method(http::Method::POST)
                         .uri(&endpoint)
@@ -494,7 +511,7 @@ impl StackVnetRouter {
         }
 
         let http_req = builder.body(Full::new(Bytes::from(decoded_body)))?;
-        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let client = shared_vnet_http_client();
         let resp = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             client.request(http_req),
@@ -621,18 +638,34 @@ impl StackVnetRouter {
             }
         });
 
+        let max_conns = std::env::var("VNET_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_VNET_CONNECTIONS);
+        let conn_sem = Arc::new(Semaphore::new(max_conns));
+
         loop {
             let (stream, _) = listener.accept().await?;
+            let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                tracing::warn!(max_conns, "solid-vnet connection cap reached; rejecting connection");
+                drop(stream);
+                continue;
+            };
             let router = self.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let svc = service_fn(move |req| {
                     let router = router.clone();
                     async move { Ok::<_, std::convert::Infallible>(router.handle_http(req).await) }
                 });
-                let _ = http1::Builder::new()
+                let conn = http1::Builder::new()
                     .keep_alive(true)
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(VNET_HEADER_READ_TIMEOUT)
+                    .max_headers(100)
+                    .serve_connection(TokioIo::new(stream), svc);
+                let _ = tokio::time::timeout(VNET_CONN_IDLE_TIMEOUT, conn).await;
             });
         }
     }
@@ -657,7 +690,7 @@ pub async fn notify_central_vnet(
     else {
         return;
     };
-    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let client = shared_vnet_http_client();
     let _ = tokio::time::timeout(Duration::from_secs(3), client.request(req)).await;
 }
 

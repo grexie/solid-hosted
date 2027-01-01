@@ -21,13 +21,14 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use solid_core::{NetworkTunnel, TunnelHttpRequest, TunnelHttpResponse};
-use solid_hosted_common::{AccountStore, TenantRegistry};
+use solid_hosted_common::{AccountStore, OverageDebitor, TenantRegistry};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -446,16 +447,33 @@ where
     Ok(Bytes::from(out))
 }
 
+type PooledHttpClient = Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>;
+
+/// Process-wide pooled HTTP client shared across all `BastionEgressTunnel` invocations (`SOLID-008`)
+/// so outbound proxy calls reuse keep-alive connections instead of allocating a new pool per request.
+fn shared_egress_http_client() -> &'static PooledHttpClient {
+    static CLIENT: OnceLock<PooledHttpClient> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(32)
+            .pool_timer(TokioTimer::new())
+            .build_http::<Full<Bytes>>()
+    })
+}
+
 /// `solid_core::NetworkTunnel` implementation used inside ECS Fargate `solid-daemon` workers.
 ///
 /// Forces 100% of tenant outbound HTTP traffic through `bastion`'s external egress proxy and
-/// charges request + response bytes against the tenant's/organisation's prepaid allowance/balance.
+/// charges request + response bytes against the tenant's/organisation's prepaid allowance/balance
+/// (atomically debiting `ACCOUNT#.prepaid_microcents` in DynamoDB when `overage_debitor` is set).
 pub struct BastionEgressTunnel {
     pub tenant_id: String,
     pub bastion_egress_url: String,
     pub bastion_shared_secret: String,
     pub registry: TenantRegistry,
     pub accounts: Option<AccountStore>,
+    pub overage_debitor: Option<Arc<dyn OverageDebitor>>,
     pub max_response_bytes: usize,
 }
 
@@ -472,6 +490,7 @@ impl BastionEgressTunnel {
             bastion_shared_secret: bastion_shared_secret.into(),
             registry,
             accounts: None,
+            overage_debitor: None,
             max_response_bytes: 4 * 1024 * 1024,
         }
     }
@@ -479,6 +498,48 @@ impl BastionEgressTunnel {
     pub fn with_accounts(mut self, accounts: AccountStore) -> Self {
         self.accounts = Some(accounts);
         self
+    }
+
+    pub fn with_overage_debitor(mut self, debitor: Arc<dyn OverageDebitor>) -> Self {
+        self.overage_debitor = Some(debitor);
+        self
+    }
+
+    /// Charges `bytes` locally and, whenever billable overage is incurred on an org-owned tenant,
+    /// atomically debits `ACCOUNT#<org_id>.prepaid_microcents` via `overage_debitor` (`SOLID-005`).
+    async fn charge_egress_and_debit_durable(&self, bytes: u64) -> Result<()> {
+        let charged = self
+            .registry
+            .authorize_and_charge_egress_with_org(
+                &self.tenant_id,
+                bytes,
+                self.accounts.as_ref(),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if charged > 0 {
+            if let Some(debitor) = &self.overage_debitor {
+                if let Some(org_id) = self
+                    .registry
+                    .get_tenant(&self.tenant_id)
+                    .and_then(|t| t.owner_account_id)
+                {
+                    match debitor.debit_org_overage(&org_id, charged).await {
+                        Ok(updated_acc) => {
+                            if let Some(accs) = &self.accounts {
+                                accs.upsert_account(updated_acc);
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(accs) = &self.accounts {
+                                accs.refund_org_overage(&org_id, charged);
+                            }
+                            return Err(anyhow::anyhow!(e));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -505,17 +566,12 @@ impl NetworkTunnel for BastionEgressTunnel {
             }
         }
 
-        // 2. Pre-authorize & meter outbound request bytes against prepaid quota/balance.
+        // 2. Pre-authorize & atomically meter outbound request bytes against prepaid quota/balance.
         let req_bytes = req.body.len() as u64 + req.uri.len() as u64;
-        self.registry
-            .authorize_and_charge_egress_with_org(
-                &self.tenant_id,
-                req_bytes,
-                self.accounts.as_ref(),
-            )
-            .map_err(|e| anyhow::anyhow!(e))?;
+        self.charge_egress_and_debit_durable(req_bytes).await?;
 
-        // 3. Forward over private link to `bastion`'s authenticated external egress proxy.
+        // 3. Forward over private link to `bastion`'s authenticated external egress proxy using
+        //    the shared pooled HTTP client (`SOLID-008`).
         let envelope = BastionEgressEnvelope {
             tenant_id: self.tenant_id.clone(),
             method: req.method,
@@ -525,7 +581,7 @@ impl NetworkTunnel for BastionEgressTunnel {
         };
         let payload = serde_json::to_vec(&envelope)?;
 
-        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let client = shared_egress_http_client();
         let http_req = http::Request::builder()
             .method(http::Method::POST)
             .uri(&self.bastion_egress_url)
@@ -549,14 +605,9 @@ impl NetworkTunnel for BastionEgressTunnel {
             bail!("egress response exceeds max_response_bytes");
         }
 
-        // 4. Meter inbound response bytes against tenant's/org's prepaid quota/balance.
-        self.registry
-            .authorize_and_charge_egress_with_org(
-                &self.tenant_id,
-                decoded.len() as u64,
-                self.accounts.as_ref(),
-            )
-            .map_err(|e| anyhow::anyhow!(e))?;
+        // 4. Atomically meter inbound response bytes against tenant's/org's prepaid quota/balance.
+        self.charge_egress_and_debit_durable(decoded.len() as u64)
+            .await?;
 
         Ok(TunnelHttpResponse {
             status: reply.status,

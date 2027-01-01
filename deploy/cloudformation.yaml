@@ -78,9 +78,8 @@ Parameters:
   SecretsEncryptionKey:
     Type: String
     NoEcho: true
-    Default: UNSET
-    MinLength: 1
-    Description: Optional 32-byte hex (or passphrase) key for application-level AES-256-GCM sealing of tenant secret env vars and BYO S3 keys in DynamoDB (SOLIDHOSTED-003).
+    MinLength: 32
+    Description: Required 32+ character (or 64-char hex) master key for application-level AES-256-GCM sealing of tenant secret env vars, STACK_TX# secrets, and BYO S3 keys in DynamoDB (SOLIDHOSTED-003 / AWS-003).
 
 Conditions:
   HasAcmCert: !Not [!Equals [!Ref AcmCertificateArn, '']]
@@ -221,6 +220,9 @@ Resources:
     Properties:
       TableName: solid-bucket-starter
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
       OnDemandThroughput:
         MaxReadRequestUnits: 2000
         MaxWriteRequestUnits: 500
@@ -240,6 +242,9 @@ Resources:
     Properties:
       TableName: solid-bucket-builder
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
       OnDemandThroughput:
         MaxReadRequestUnits: 200
         MaxWriteRequestUnits: 100
@@ -259,6 +264,9 @@ Resources:
     Properties:
       TableName: solid-bucket-pro
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
       OnDemandThroughput:
         MaxReadRequestUnits: 1000
         MaxWriteRequestUnits: 500
@@ -961,10 +969,13 @@ Resources:
       ServiceName: solid-vnet
       Cluster: !Ref SolidCluster
       TaskDefinition: !Ref SolidVnetTaskDef
-      DesiredCount: 1
+      DesiredCount: 2
       CapacityProviderStrategy:
-        - CapacityProvider: FARGATE_SPOT
+        - CapacityProvider: FARGATE
+          Base: 1
           Weight: 1
+        - CapacityProvider: FARGATE_SPOT
+          Weight: 4
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: DISABLED

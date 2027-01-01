@@ -366,6 +366,10 @@ impl AccountStore {
             .insert(rec.account_id.clone(), rec);
     }
 
+    pub fn remove_account(&self, org_id: &str) {
+        self.accounts.write().unwrap().remove(org_id);
+    }
+
     pub fn get_account(&self, org_id: &str) -> Option<AccountRecord> {
         self.accounts.read().unwrap().get(org_id).cloned()
     }
@@ -378,11 +382,42 @@ impl AccountStore {
         self.sessions.read().unwrap().len()
     }
 
+    /// Atomically replaces all in-memory account/auth maps from an authoritative DynamoDB snapshot
+    /// (`SOLID-003`), evicting deleted `ACCOUNT#`, `USER#`, `INVITE#`, `CRED#`, `SESSION#`, and
+    /// `MCPTOKEN#` records so revoked passkeys and logged-out sessions can never survive in RAM.
+    pub fn reconcile_snapshot(
+        &self,
+        accounts: HashMap<String, AccountRecord>,
+        users: HashMap<String, OrgUser>,
+        invites: HashMap<String, PasskeyInvite>,
+        credentials: HashMap<String, PasskeyCredential>,
+        sessions: HashMap<String, SessionRecord>,
+        mcp_tokens: HashMap<String, McpTokenRecord>,
+    ) {
+        // Fixed deterministic lock order matching `revoke_mcp_token_checked` (`mcp_tokens` before `users`).
+        let mut a = self.accounts.write().unwrap();
+        let mut i = self.invites.write().unwrap();
+        let mut c = self.credentials.write().unwrap();
+        let mut s = self.sessions.write().unwrap();
+        let mut m = self.mcp_tokens.write().unwrap();
+        let mut u = self.users.write().unwrap();
+        *a = accounts;
+        *i = invites;
+        *c = credentials;
+        *s = sessions;
+        *m = mcp_tokens;
+        *u = users;
+    }
+
     pub fn upsert_user(&self, user: OrgUser) {
         self.users
             .write()
             .unwrap()
             .insert(user.user_id.clone(), user);
+    }
+
+    pub fn remove_user(&self, user_id: &str) {
+        self.users.write().unwrap().remove(user_id);
     }
 
     pub fn get_user(&self, user_id: &str) -> Option<OrgUser> {
@@ -454,6 +489,10 @@ impl AccountStore {
         self.credentials.read().unwrap().get(cred_id).cloned()
     }
 
+    pub fn remove_credential(&self, cred_id: &str) {
+        self.credentials.write().unwrap().remove(cred_id);
+    }
+
     pub fn credentials_for_user(&self, user_id: &str) -> Vec<PasskeyCredential> {
         self.credentials
             .read()
@@ -462,6 +501,40 @@ impl AccountStore {
             .filter(|c| c.user_id == user_id)
             .cloned()
             .collect()
+    }
+
+    /// Computes all Passkey credential IDs, revoked MCP tokens, and epoch-bumped `OrgUser`
+    /// WITHOUT mutating local `AccountStore` yet (`SOLID-006`: allows persisting to DynamoDB
+    /// before committing in-memory state).
+    pub fn prepare_revoke_all_user_auth(
+        &self,
+        user_id: &str,
+    ) -> (Vec<String>, Vec<McpTokenRecord>, Option<OrgUser>) {
+        let removed_creds: Vec<String> = self
+            .credentials
+            .read()
+            .unwrap()
+            .values()
+            .filter(|c| c.user_id == user_id)
+            .map(|c| c.credential_id.clone())
+            .collect();
+        let revoked_tokens: Vec<McpTokenRecord> = self
+            .mcp_tokens
+            .read()
+            .unwrap()
+            .values()
+            .filter(|rec| rec.user_id == user_id && !rec.revoked)
+            .cloned()
+            .map(|mut rec| {
+                rec.revoked = true;
+                rec
+            })
+            .collect();
+        let updated_user = self.users.read().unwrap().get(user_id).cloned().map(|mut u| {
+            u.auth_epoch = u.auth_epoch.saturating_add(1).max(1);
+            u
+        });
+        (removed_creds, revoked_tokens, updated_user)
     }
 
     /// Revokes all Passkey credentials, active sessions, and MCP tokens for a user (used on reset),
@@ -537,11 +610,27 @@ impl AccountStore {
         self.sessions.write().unwrap().remove(token_sha256);
     }
 
+    pub fn remove_sessions_for_user(&self, user_id: &str) {
+        self.sessions.write().unwrap().retain(|_, s| s.user_id != user_id);
+    }
+
+    pub fn has_session(&self, token_sha256: &str) -> bool {
+        self.sessions.read().unwrap().contains_key(token_sha256)
+    }
+
     pub fn upsert_mcp_token(&self, rec: McpTokenRecord) {
         self.mcp_tokens
             .write()
             .unwrap()
             .insert(rec.token_sha256.clone(), rec);
+    }
+
+    pub fn remove_mcp_token(&self, token_sha256: &str) {
+        self.mcp_tokens.write().unwrap().remove(token_sha256);
+    }
+
+    pub fn has_mcp_token(&self, token_sha256: &str) -> bool {
+        self.mcp_tokens.read().unwrap().contains_key(token_sha256)
     }
 
     pub fn resolve_mcp_auth(&self, token_sha256: &str) -> Option<AuthContext> {
@@ -586,6 +675,40 @@ impl AccountStore {
             }
         }
         None
+    }
+
+    /// Read-only RBAC check returning a cloned revoked `McpTokenRecord` WITHOUT mutating
+    /// local `AccountStore` (`SOLID-006`: persist to DynamoDB first, then commit locally).
+    pub fn prepare_revoke_mcp_token_checked(
+        &self,
+        caller: &AuthContext,
+        token_id: &str,
+    ) -> Result<Option<McpTokenRecord>, &'static str> {
+        let map = self.mcp_tokens.read().unwrap();
+        let Some(rec) = map
+            .values()
+            .find(|t| t.account_id == caller.org.account_id && t.token_id == token_id)
+        else {
+            return Ok(None);
+        };
+        if rec.user_id != caller.user.user_id {
+            if !caller.user.role.can_manage_users() {
+                return Err("forbidden: you can only revoke your own MCP tokens");
+            }
+            let target_role = self
+                .users
+                .read()
+                .unwrap()
+                .get(&rec.user_id)
+                .map(|u| u.role)
+                .unwrap_or(OrgRole::Owner);
+            if !caller.user.role.can_manage_target_role(target_role) {
+                return Err("forbidden: insufficient role to revoke this user's MCP token");
+            }
+        }
+        let mut revoked = rec.clone();
+        revoked.revoked = true;
+        Ok(Some(revoked))
     }
 
     /// RBAC-checked MCP token revocation (SOLID-013):
@@ -799,6 +922,17 @@ impl AccountStore {
         }
         acc.prepaid_microcents -= amount_microcents;
         Ok(acc.clone())
+    }
+
+    /// Restores `amount_microcents` to an organisation's in-memory prepaid balance if a durable
+    /// DynamoDB debit fails (`SOLID-005`).
+    pub fn refund_org_overage(&self, org_id: &str, amount_microcents: u64) {
+        if amount_microcents == 0 {
+            return;
+        }
+        if let Some(acc) = self.accounts.write().unwrap().get_mut(org_id) {
+            acc.prepaid_microcents = acc.prepaid_microcents.saturating_add(amount_microcents);
+        }
     }
 }
 

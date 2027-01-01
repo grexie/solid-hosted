@@ -97,22 +97,77 @@ pub(crate) struct StackDeployTx {
     pub aborted: bool,
 }
 
+fn seal_stack_tx(
+    cipher: &solid_hosted_common::SecretsCipher,
+    tx: &StackDeployTx,
+) -> Result<StackDeployTx> {
+    let mut sealed = tx.clone();
+    // SOLID-006: Strip raw YAML environment declarations from persisted `manifest` so secret
+    // values declared in `solid-stack.yml` can never be written in plaintext inside `STACK_TX#`.
+    sealed.manifest.environment = Default::default();
+    for svc in sealed.manifest.services.values_mut() {
+        svc.environment = Default::default();
+    }
+    for (svc_name, plan) in sealed.service_plans.iter_mut() {
+        for (k, entry) in plan.env_vars.iter_mut() {
+            if entry.secret {
+                let ctx = format!("stack_tx:{}:{svc_name}:env:{k}", sealed.tx_id);
+                let sv = solid_hosted_common::SecretValue::from_stored(
+                    entry.value.clone(),
+                    entry.value_sealed,
+                );
+                entry.value = cipher.seal_secret(&ctx, &sv)?;
+                entry.value_sealed = Some(true);
+            }
+        }
+    }
+    Ok(sealed)
+}
+
+fn unseal_stack_tx(
+    cipher: &solid_hosted_common::SecretsCipher,
+    tx: &StackDeployTx,
+) -> Result<StackDeployTx> {
+    let mut unsealed = tx.clone();
+    for (svc_name, plan) in unsealed.service_plans.iter_mut() {
+        for (k, entry) in plan.env_vars.iter_mut() {
+            if entry.secret {
+                let ctx = format!("stack_tx:{}:{svc_name}:env:{k}", unsealed.tx_id);
+                let sv = solid_hosted_common::SecretValue::from_stored(
+                    entry.value.clone(),
+                    entry.value_sealed,
+                );
+                entry.value = cipher.unseal_secret(&ctx, &sv)?;
+                entry.value_sealed = Some(false);
+            }
+        }
+    }
+    Ok(unsealed)
+}
+
 async fn save_stack_tx(daemon: &SolidDaemon, tx: &StackDeployTx) -> Result<()> {
+    if let Some(store) = &daemon.control_store {
+        // SOLID-006: Fail closed if SecretsCipher is missing; encrypt all secrets BEFORE writing!
+        let cipher = store.secrets_cipher().ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing to persist STACK_TX# without SOLID_SECRETS_ENCRYPTION_KEY (SOLID-006)"
+            )
+        })?;
+        let sealed = seal_stack_tx(cipher, tx)?;
+        store
+            .save_json_item_with_ttl(
+                &format!("STACK_TX#{}", tx.tx_id),
+                "STACK_TX",
+                &sealed,
+                tx.expires_at_epoch_s.saturating_add(60),
+            )
+            .await?;
+    }
     daemon
         .stack_txs
         .lock()
         .unwrap()
         .insert(tx.tx_id.clone(), tx.clone());
-    if let Some(store) = &daemon.control_store {
-        store
-            .save_json_item_with_ttl(
-                &format!("STACK_TX#{}", tx.tx_id),
-                "STACK_TX",
-                tx,
-                tx.expires_at_epoch_s.saturating_add(60),
-            )
-            .await?;
-    }
     Ok(())
 }
 
@@ -121,10 +176,16 @@ async fn load_stack_tx(daemon: &SolidDaemon, tx_id: &str) -> Result<Option<Stack
         return Ok(Some(tx));
     }
     if let Some(store) = &daemon.control_store {
-        if let Some(tx) = store
-            .load_json_item::<StackDeployTx>(&format!("STACK_TX#{tx_id}"), "STACK_TX")
+        if let Some(raw_tx) = store
+            .load_json_item_consistent::<StackDeployTx>(&format!("STACK_TX#{tx_id}"), "STACK_TX")
             .await?
         {
+            let cipher = store.secrets_cipher().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "refusing to load STACK_TX# without SOLID_SECRETS_ENCRYPTION_KEY (SOLID-006)"
+                )
+            })?;
+            let tx = unseal_stack_tx(cipher, &raw_tx)?;
             daemon
                 .stack_txs
                 .lock()
@@ -673,13 +734,17 @@ pub async fn abort_stack_tx(daemon: &SolidDaemon, org_id: &str, tx_id: &str) -> 
     }
     let mut removed = if let Some(store) = &daemon.control_store {
         daemon.stack_txs.lock().unwrap().remove(tx_id);
-        let Some(tx) = store
+        let Some(raw_tx) = store
             .consume_json_item_atomic::<StackDeployTx>(&format!("STACK_TX#{tx_id}"), "STACK_TX")
             .await?
         else {
             return Ok(0);
         };
-        tx
+        if let Some(cipher) = store.secrets_cipher() {
+            unseal_stack_tx(cipher, &raw_tx)?
+        } else {
+            raw_tx
+        }
     } else {
         let mut map = daemon.stack_txs.lock().unwrap();
         let Some(tx) = map.remove(tx_id) else {
@@ -748,10 +813,16 @@ pub async fn commit_stack_tx(
         })
         .unwrap_or_default();
     let tx = if let Some(store) = &daemon.control_store {
-        store
+        let raw_tx = store
             .consume_json_item_atomic::<StackDeployTx>(&format!("STACK_TX#{tx_id}"), "STACK_TX")
             .await?
-            .ok_or_else(|| anyhow::anyhow!("stack deploy transaction '{tx_id}' already finalized"))?
+            .ok_or_else(|| anyhow::anyhow!("stack deploy transaction '{tx_id}' already finalized"))?;
+        let cipher = store.secrets_cipher().ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing to commit STACK_TX# without SOLID_SECRETS_ENCRYPTION_KEY (SOLID-006)"
+            )
+        })?;
+        unseal_stack_tx(cipher, &raw_tx)?
     } else {
         preview
     };
@@ -771,7 +842,14 @@ pub async fn commit_stack_tx(
                 }
             }
 
-            // 2. Re-check billing/slots under commit lock.
+            // 2. Re-check billing/slots under commit lock (hydrating org on cold replicas if needed).
+            if daemon.accounts.get_account(&tx.org_id).is_none() {
+                if let Some(store) = &daemon.control_store {
+                    if let Ok(Some(acc)) = store.load_account_consistent(&tx.org_id).await {
+                        daemon.accounts.upsert_account(acc);
+                    }
+                }
+            }
             let Some(mut new_account) = daemon.accounts.get_account(&tx.org_id) else {
                 bail!("organisation '{}' not found", tx.org_id);
             };

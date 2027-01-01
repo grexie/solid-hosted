@@ -19,7 +19,7 @@ use http_body_util::Full;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use solid_hosted_egress::{
@@ -32,8 +32,19 @@ use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
+
+const DEFAULT_MAX_INGRESS_CONNECTIONS: usize = 2048;
+const DEFAULT_MAX_REDIRECT_CONNECTIONS: usize = 1024;
+const DEFAULT_MAX_EGRESS_CONNECTIONS: usize = 1024;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const REDIRECT_CONN_TIMEOUT: Duration = Duration::from_secs(15);
+const INGRESS_CONN_TIMEOUT: Duration = Duration::from_secs(120);
+const EGRESS_CONN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Max request body forwarded through SNI ingress proxy (32 MiB to allow `.solid` deploys).
 const MAX_INGRESS_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -322,9 +333,15 @@ async fn main() -> Result<()> {
                 return;
             };
             tracing::info!("solid-bastion HTTP redirect listening on http://{haddr}");
+            let redir_sem = Arc::new(Semaphore::new(DEFAULT_MAX_REDIRECT_CONNECTIONS));
             while let Ok((stream, _)) = listener.accept().await {
+                let Ok(permit) = redir_sem.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let res_c = redirect_resolver.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                         let res_c = res_c.clone();
                         async move {
@@ -359,9 +376,13 @@ async fn main() -> Result<()> {
                             Ok::<_, std::convert::Infallible>(resp)
                         }
                     });
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                    let conn = http1::Builder::new()
+                        .keep_alive(false)
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(10))
+                        .max_headers(64)
+                        .serve_connection(TokioIo::new(stream), svc);
+                    let _ = tokio::time::timeout(REDIRECT_CONN_TIMEOUT, conn).await;
                 });
             }
         });
@@ -373,18 +394,41 @@ async fn main() -> Result<()> {
         "solid-bastion SNI TLS listening on https://{tls_bind} -> upstream {upstream_url} (base domain: {base_domain})"
     );
     let upstream_arc = Arc::new(upstream_url);
-    let http_client = Arc::new(Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>());
+    let http_client = Arc::new(
+        Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(64)
+            .pool_timer(TokioTimer::new())
+            .build_http::<Full<Bytes>>(),
+    );
+    let max_ingress = std::env::var("BASTION_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_INGRESS_CONNECTIONS);
+    let ingress_sem = Arc::new(Semaphore::new(max_ingress));
 
     loop {
         let (tcp, peer) = listener.accept().await?;
+        let Ok(permit) = ingress_sem.clone().try_acquire_owned() else {
+            tracing::warn!(max_ingress, "solid-bastion TLS ingress connection cap reached");
+            drop(tcp);
+            continue;
+        };
         let acc = acceptor.clone();
         let up = upstream_arc.clone();
         let cli = http_client.clone();
         tokio::spawn(async move {
-            let tls_stream = match acc.accept(tcp).await {
-                Ok(s) => s,
-                Err(e) => {
+            let _permit = permit;
+            let tls_stream = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(tcp)).await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
                     tracing::debug!(peer = %peer, "TLS handshake failed/refused: {e}");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!(peer = %peer, "TLS handshake timed out");
                     return;
                 }
             };
@@ -404,10 +448,13 @@ async fn main() -> Result<()> {
                     )
                 }
             });
-            let _ = http1::Builder::new()
+            let conn = http1::Builder::new()
                 .keep_alive(true)
-                .serve_connection(TokioIo::new(tls_stream), svc)
-                .await;
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT)
+                .max_headers(100)
+                .serve_connection(TokioIo::new(tls_stream), svc);
+            let _ = tokio::time::timeout(INGRESS_CONN_TIMEOUT, conn).await;
         });
     }
 }
@@ -532,14 +579,31 @@ async fn run_egress_proxy(bind: SocketAddr, shared_secret: Arc<String>) -> Resul
         .enable_http1()
         .enable_http2()
         .wrap_connector(PinnedEgressConnector::new());
-    let out_client: Arc<EgressClient> =
-        Arc::new(Client::builder(TokioExecutor::new()).build(https));
+    let out_client: Arc<EgressClient> = Arc::new(
+        Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(32)
+            .pool_timer(TokioTimer::new())
+            .build(https),
+    );
+    let max_egress = std::env::var("EGRESS_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_EGRESS_CONNECTIONS);
+    let egress_sem = Arc::new(Semaphore::new(max_egress));
 
     loop {
         let (stream, _) = listener.accept().await?;
+        let Ok(permit) = egress_sem.clone().try_acquire_owned() else {
+            tracing::warn!(max_egress, "solid-bastion egress proxy connection cap reached");
+            drop(stream);
+            continue;
+        };
         let secret = shared_secret.clone();
         let cli = out_client.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                 let secret = secret.clone();
                 let cli = cli.clone();
@@ -549,9 +613,13 @@ async fn run_egress_proxy(bind: SocketAddr, shared_secret: Arc<String>) -> Resul
                     )
                 }
             });
-            let _ = http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), svc)
-                .await;
+            let conn = http1::Builder::new()
+                .keep_alive(true)
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT)
+                .max_headers(100)
+                .serve_connection(TokioIo::new(stream), svc);
+            let _ = tokio::time::timeout(EGRESS_CONN_TIMEOUT, conn).await;
         });
     }
 }

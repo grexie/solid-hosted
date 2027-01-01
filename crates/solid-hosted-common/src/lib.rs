@@ -60,6 +60,18 @@ pub enum BillingError {
     },
 }
 
+/// Durable cross-replica atomic overage debitor implemented by `ControlPlaneStore` (`SOLID-005`).
+/// Ensures egress (`solid-hosted-egress`) and BYO-S3 (`solid-storage`) overages debit
+/// `ACCOUNT#<org_id>.prepaid_microcents` atomically in DynamoDB via CAS.
+#[async_trait::async_trait]
+pub trait OverageDebitor: Send + Sync {
+    async fn debit_org_overage(
+        &self,
+        account_id: &str,
+        debit_microcents: u64,
+    ) -> Result<AccountRecord, BillingError>;
+}
+
 /// Paid-up-front subscription tier (zero free tier).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -544,6 +556,19 @@ impl TenantRegistry {
 
     pub fn get_tenant(&self, tenant_id: &str) -> Option<TenantRecord> {
         self.tenants.read().unwrap().get(tenant_id).cloned()
+    }
+
+    /// Updates `subscription_active` on all matching tenant IDs in memory (`SOLID-005`).
+    pub fn set_tenants_subscription_active(&self, tenant_ids: &[String], active: bool) {
+        if tenant_ids.is_empty() {
+            return;
+        }
+        let mut tmap = self.tenants.write().unwrap();
+        for tid in tenant_ids {
+            if let Some(rec) = tmap.get_mut(tid) {
+                rec.subscription_active = active;
+            }
+        }
     }
 
     pub fn resolve_domain(&self, host: &str) -> Option<TenantRecord> {

@@ -754,18 +754,7 @@ impl PlaygroundHost {
         let raw_stdout = truncate_utf8(&report.stdout, MAX_OUTPUT_BYTES);
         let stderr = truncate_utf8(&report.stderr, MAX_OUTPUT_BYTES);
 
-        let (stdout, dom_html) = if let (Some(s), Some(e)) = (
-            raw_stdout.find("__SOLID_DOM_START__"),
-            raw_stdout.find("__SOLID_DOM_END__"),
-        ) {
-            let before = raw_stdout[..s].trim().to_string();
-            let html = raw_stdout[s + "__SOLID_DOM_START__".len()..e]
-                .trim()
-                .to_string();
-            (before, Some(html))
-        } else {
-            (raw_stdout, None)
-        };
+        let (stdout, dom_html) = extract_playground_dom_markers(&raw_stdout);
 
         let outcome = match report.outcome {
             WorkerOutcome::Completed => "Completed".to_string(),
@@ -788,6 +777,25 @@ impl PlaygroundHost {
             policy: policy_summary,
         })
     }
+}
+
+/// Extracts optional `solid:ui` DOM HTML delimited by `__SOLID_DOM_START__` and
+/// `__SOLID_DOM_END__`, searching for `__SOLID_DOM_END__` strictly AFTER `__SOLID_DOM_START__`
+/// (`SOLID-004`) so reversed/malformed markers can NEVER trigger a slice-index panic.
+pub fn extract_playground_dom_markers(raw_stdout: &str) -> (String, Option<String>) {
+    const START_MARKER: &str = "__SOLID_DOM_START__";
+    const END_MARKER: &str = "__SOLID_DOM_END__";
+    if let Some(s) = raw_stdout.find(START_MARKER) {
+        let after_start = s + START_MARKER.len();
+        if let Some(rel_end) = raw_stdout[after_start..].find(END_MARKER) {
+            let before = raw_stdout[..s].trim().to_string();
+            let html = raw_stdout[after_start..after_start + rel_end]
+                .trim()
+                .to_string();
+            return (before, Some(html));
+        }
+    }
+    (raw_stdout.to_string(), None)
 }
 
 fn map_example_to_module(example: &str) -> Option<&'static str> {

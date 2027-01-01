@@ -204,10 +204,8 @@ impl PasskeyAuth {
         })
     }
 
-    /// Verifies a fresh WebAuthn Passkey assertion for an already-checked step-up challenge,
-    /// ensuring the credential belongs to the expected user & organisation, is enabled, and
-    /// cryptographically signs `authData || sha256(clientDataJSON)`.
-    pub fn verify_step_up_assertion(
+    /// Verifies a fresh WebAuthn Passkey assertion WITHOUT mutating `store` yet (`SOLID-003`, `SOLID-006`).
+    pub fn verify_step_up_assertion_without_commit(
         &self,
         req: &LoginVerifyReq,
         expected_org_id: &str,
@@ -269,6 +267,25 @@ impl PasskeyAuth {
         verify_passkey_signature(cred.alg, &cred.public_key_hex, &signed_msg, &sig_bytes)?;
 
         cred.sign_count = new_sign_count;
+        Ok((user, cred))
+    }
+
+    /// Verifies a fresh WebAuthn Passkey assertion for an already-checked step-up challenge,
+    /// ensuring the credential belongs to the expected user & organisation, is enabled, and
+    /// cryptographically signs `authData || sha256(clientDataJSON)`.
+    pub fn verify_step_up_assertion(
+        &self,
+        req: &LoginVerifyReq,
+        expected_org_id: &str,
+        expected_user_id: &str,
+        store: &AccountStore,
+    ) -> Result<(OrgUser, PasskeyCredential)> {
+        let (user, cred) = self.verify_step_up_assertion_without_commit(
+            req,
+            expected_org_id,
+            expected_user_id,
+            store,
+        )?;
         store.upsert_credential(cred.clone());
         Ok((user, cred))
     }
@@ -357,8 +374,9 @@ impl PasskeyAuth {
         hex::encode(Sha256::digest(input.as_bytes()))
     }
 
-    /// Creates a new invited user inside an org + issues a unique one-time Passkey invite link.
-    pub fn invite_user(
+    /// Validates and prepares a new invited user + one-time Passkey invite link WITHOUT mutating
+    /// `store` yet (`SOLID-006`: persist to DynamoDB before committing in-memory state).
+    pub fn prepare_invite_user(
         &self,
         org_id: &str,
         raw_username: &str,
@@ -388,10 +406,45 @@ impl PasskeyAuth {
             expires_at_epoch_s: now_s + INVITE_TTL_SECS,
             consumed: false,
         };
-        store.upsert_user(user.clone());
-        store.upsert_invite(invite.clone());
         let url = self.invite_signup_url(&invite.token);
         Ok((user, invite, url))
+    }
+
+    /// Creates a new invited user inside an org + issues a unique one-time Passkey invite link.
+    pub fn invite_user(
+        &self,
+        org_id: &str,
+        raw_username: &str,
+        role: OrgRole,
+        store: &AccountStore,
+    ) -> Result<(OrgUser, PasskeyInvite, String)> {
+        let (user, invite, url) = self.prepare_invite_user(org_id, raw_username, role, store)?;
+        store.upsert_user(user.clone());
+        store.upsert_invite(invite.clone());
+        Ok((user, invite, url))
+    }
+
+    /// Prepares a user Passkey reset (credential IDs to delete, revoked MCP tokens, epoch-bumped
+    /// `OrgUser`, and new one-time invite) WITHOUT mutating `store` yet (`SOLID-006`).
+    pub fn prepare_reset_user_passkey(
+        &self,
+        target: &OrgUser,
+        store: &AccountStore,
+    ) -> (Vec<String>, Vec<McpTokenRecord>, Option<OrgUser>, PasskeyInvite, String) {
+        let (removed_creds, revoked_tokens, updated_user) =
+            store.prepare_revoke_all_user_auth(&target.user_id);
+        let now_s = now_epoch_s();
+        let invite = PasskeyInvite {
+            token: format!("inv_{}", Self::random_hex(24)),
+            org_id: target.org_id.clone(),
+            user_id: target.user_id.clone(),
+            username: target.username.clone(),
+            role: target.role,
+            expires_at_epoch_s: now_s + INVITE_TTL_SECS,
+            consumed: false,
+        };
+        let url = self.invite_signup_url(&invite.token);
+        (removed_creds, revoked_tokens, updated_user, invite, url)
     }
 
     /// Resets a user's Passkey: revokes all existing credentials, sessions, and MCP tokens,
@@ -682,8 +735,14 @@ impl PasskeyAuth {
         })
     }
 
-    /// Step 2 of Passkey sign-in: verifies WebAuthn signature & checks `user.enabled == true`.
-    pub fn finish_login(&self, req: LoginVerifyReq, store: &AccountStore) -> Result<AuthSuccess> {
+    /// Step 2a of Passkey sign-in: verifies WebAuthn signature & checks `user.enabled == true`
+    /// WITHOUT mutating `store` yet (`SOLID-003`, `SOLID-006`: callers persist conditional
+    /// `save_credential(attribute_exists(pk))` + `save_session` to DynamoDB BEFORE committing).
+    pub fn verify_login_without_commit(
+        &self,
+        req: LoginVerifyReq,
+        store: &AccountStore,
+    ) -> Result<AuthSuccess> {
         {
             let mut map = self.challenges.lock().unwrap();
             Self::prune_challenges(&mut map);
@@ -741,7 +800,6 @@ impl PasskeyAuth {
         verify_passkey_signature(cred.alg, &cred.public_key_hex, &signed_msg, &sig_bytes)?;
 
         cred.sign_count = new_sign_count;
-        store.upsert_credential(cred.clone());
 
         let account = store
             .get_account(&cred.account_id)
@@ -754,7 +812,6 @@ impl PasskeyAuth {
             auth_epoch: user.auth_epoch,
             expires_at_epoch_s: now_epoch_s() + DEFAULT_SESSION_TTL_SECS,
         };
-        store.insert_session(session_record.clone());
 
         Ok(AuthSuccess {
             account,
@@ -764,6 +821,20 @@ impl PasskeyAuth {
             credential: cred,
             consumed_invite: None,
         })
+    }
+
+    /// Step 2b of Passkey sign-in: commits updated credential `sign_count` and session into
+    /// local `store` (called strictly AFTER DynamoDB persistence succeeds).
+    pub fn commit_login(&self, ok: AuthSuccess, store: &AccountStore) -> AuthSuccess {
+        store.upsert_credential(ok.credential.clone());
+        store.insert_session(ok.session_record.clone());
+        ok
+    }
+
+    /// Step 2 of Passkey sign-in (single-node convenience wrapper).
+    pub fn finish_login(&self, req: LoginVerifyReq, store: &AccountStore) -> Result<AuthSuccess> {
+        let verified = self.verify_login_without_commit(req, store)?;
+        Ok(self.commit_login(verified, store))
     }
 
     /// Mints a per-user scoped bearer token (`sh_live_...`) for connecting AI agents to `POST /mcp`.
@@ -778,14 +849,14 @@ impl PasskeyAuth {
         self.mint_mcp_token_with_scopes(org_id, user, name, None, store)
     }
 
-    /// Mints a per-user scoped bearer token intersected with `requested_scopes` (`SOLID-005`).
-    pub fn mint_mcp_token_with_scopes(
+    /// Builds a per-user scoped MCP bearer token record WITHOUT mutating `AccountStore` yet
+    /// (`SOLID-006`: persist to DynamoDB first, then commit locally).
+    pub fn build_mcp_token_with_scopes(
         &self,
         org_id: &str,
         user: &OrgUser,
         name: String,
         requested_scopes: Option<&[String]>,
-        store: &AccountStore,
     ) -> (String, McpTokenRecord) {
         let raw_token = format!("sh_live_{}", Self::random_hex(24));
         let mut role_scopes: Vec<String> = vec!["apps:read".into(), "debug:read".into()];
@@ -831,6 +902,20 @@ impl PasskeyAuth {
             auth_epoch: user.auth_epoch,
             expires_at_epoch_s: now_s + DEFAULT_MCP_TOKEN_TTL_SECS,
         };
+        (raw_token, rec)
+    }
+
+    /// Mints a per-user scoped bearer token intersected with `requested_scopes` (`SOLID-005`).
+    pub fn mint_mcp_token_with_scopes(
+        &self,
+        org_id: &str,
+        user: &OrgUser,
+        name: String,
+        requested_scopes: Option<&[String]>,
+        store: &AccountStore,
+    ) -> (String, McpTokenRecord) {
+        let (raw_token, rec) =
+            self.build_mcp_token_with_scopes(org_id, user, name, requested_scopes);
         store.upsert_mcp_token(rec.clone());
         (raw_token, rec)
     }

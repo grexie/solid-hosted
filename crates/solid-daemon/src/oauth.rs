@@ -816,16 +816,22 @@ pub async fn maybe_handle_oauth_route_with_ip(
         } else {
             Some(rec.scopes.as_slice())
         };
-        let (raw_token, tok_rec) = daemon.passkey.mint_mcp_token_with_scopes(
+        let (raw_token, tok_rec) = daemon.passkey.build_mcp_token_with_scopes(
             &rec.org_id,
             &user,
             format!("{client_name} (OAuth)"),
             requested_scopes,
-            &daemon.accounts,
         );
         if let Some(store) = &daemon.control_store {
-            let _ = store.save_mcp_token(&tok_rec).await;
+            if let Err(e) = store.save_mcp_token(&tok_rec).await {
+                tracing::error!("oauth token persistence failed: {e:#}");
+                return Some(json_resp(
+                    503,
+                    r#"{"error":"temporarily_unavailable","error_description":"auth store write failed"}"#,
+                ));
+            }
         }
+        daemon.accounts.upsert_mcp_token(tok_rec.clone());
         return Some(json_resp(
             200,
             &serde_json::json!({
