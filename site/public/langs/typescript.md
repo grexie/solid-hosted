@@ -59,11 +59,52 @@ Solid supports standard npm package resolution (`exports` conditions `["solid", 
 | `A \| B` (discriminated / nullable) | `IrType::Union` | Unboxed scalar, nullable ptr, or tagged box |
 | `any` | **Compile Error** | Explicitly forbidden by Solid |
 
+## Async HTTP Server, Streaming, JSON/Form, WHATWG `fetch()`, and WebSockets
+
+Export `async function handleRequest(req: Request, res: Response): Promise<void>` (or `async function handleRequest(req: Request): Promise<Response>`) to compile directly to a `wasi:http/incoming-handler@0.2.0` component:
+
+```ts
+export async function handleRequest(req: Request, res: Response): Promise<void> {
+  // URL-decoded query params & headers
+  const who: string = req.query.get("name") || "Solid";
+  const auth: string = req.headers.get("authorization");
+
+  // Streaming request body reader (`ReadableStream`)
+  const reader = req.body.getReader();
+  const firstChunk = await reader.read(1024);
+
+  // Body-stream JSON & URL-encoded Form codecs
+  const payload = await req.json(); // or await req.formData()
+  const item: string = payload.get("item");
+
+  // Outbound WHATWG fetch() via wasi:http/outgoing-handler@0.2.0
+  const upstream = await fetch("https://api.example.com/v1/echo", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-auth": auth },
+    body: JSON.stringify({ who, item }),
+  });
+  const upData = await upstream.json();
+
+  // Streaming response status, headers, and body
+  res.status(upstream.ok ? 200 : 502);
+  res.headers.set("x-upstream-status", String(upstream.status));
+  res.json({ ok: true, who, upstream: upData.get("status"), chunkBytes: firstChunk.value.length });
+}
+```
+
+### Inbound & Outbound WebSockets
+
+- **Inbound WebSockets** (RFC 6455, identical across `solid run`, Docker, and Solid Hosted): export `onWsConnect`, `onWsMessage`, and `onWsDisconnect`, and use `wsBroadcast(msg)`, `wsSendTo(connId, msg)`, `wsSetKey(key, val)`, and `wsCloseConn()`.
+- **Outbound WebSockets** (`solid:net/websocket@0.1.0`, gated by `NetPolicy` — blocked in the website playground): use `const ws = new WebSocket("wss://echo.example.com"); ws.send("ping"); const reply = await ws.recv(); ws.close();`.
+
 ## CLI Usage
 
 ```bash
 # Build a compact .solid artifact (or portable .solid bundle if package.json has "solid")
 solid build --typescript . -o app.solid
+
+# Ahead-of-time compile to native CPU machine code + embedded VFS for any target platform
+solid pkg app.solid --platform linux/amd64 -o dist/app-linux-amd64
 
 # Watch files, incrementally recompile, retain last-good build on error, and auto-reload
 solid run --typescript .

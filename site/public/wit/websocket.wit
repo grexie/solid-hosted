@@ -1,0 +1,12 @@
+package solid:net@0.1.0;
+
+interface websocket {
+    connect: func(url: string, headers: list<tuple<string, string>>) -> u32;
+    send: func(handle: u32, message: string, is-binary: bool) -> bool;
+    recv: func(handle: u32, timeout-ms: u32) -> option<string>;
+    close: func(handle: u32);
+}
+
+world ws-client {
+    import websocket;
+}

@@ -50,6 +50,16 @@ All twenty-two languages map their native primitive and composite types onto one
 | `IrType::Object` / `IrType::Class` | `i32` (aligned field record) | Deterministic field offsets and class tags |
 | `IrType::Union` | Unboxed scalar, nullable ptr, or tagged box | Discriminated unions & optionals with zero dynamic `any` |
 
+## Universal HTTP, Streaming, JSON/Form, Outbound `fetch()`, and WebSockets (All 22 Languages)
+
+Every Solid language frontend shares one canonical networking and codec surface lowered directly to compact WASI Preview 2 (`wasi:http/incoming-handler@0.2.0`, `wasi:http/outgoing-handler@0.2.0`, and `solid:net/websocket@0.1.0`):
+
+- **Async handlers:** `async`/`await` supported natively in TypeScript (`async function handleRequest(req: Request, res: Response)`), Python (`async def`/`await`), Rust (`async fn`/`.await`), C# (`async Task<T>`/`await`), Swift (`async throws`/`try await`), Kotlin (`suspend fun`), Visual Basic (`Async Function`/`Await`), and C++ (`co_await`).
+- **Inbound HTTP & streaming:** Request method, path, full URL, URL-decoded query params (`http_query`), request headers (`http_header`), streaming request reads (`http_body_read`), response status (`http_set_status`), set/append headers (`http_set_header`/`http_append_header`), and streaming response writes (`http_write`).
+- **Body-stream JSON & Form codecs:** Pure-Wasm RFC-8259 JSON (`http_body_json`, `http_write_json`, `json_get`, `json_has`, `json_set`, `json_set_num`, `json_set_bool`, `json_escape`) and `application/x-www-form-urlencoded` Form (`http_body_form`, `http_write_form`, `http_write_form_field`, `form_get`, `form_append`, `url_encode`, `url_decode`) across all 22 languages.
+- **Outbound HTTP (`fetch`):** Full WHATWG `fetch()`, `Request`, `Response`, `Headers`, `URLSearchParams`, `FormData`, and `ReadableStream` in TypeScript, plus `fetch`, `http_get`, `http_post`, `http_put`, `http_patch`, `http_delete`, `http_head`, `http_request`, and `http_fetch_*` across all 22 languages. Enforced strictly by `NetPolicy` (disabled in the website playground except for built-in internal mock services).
+- **Inbound & Outbound WebSockets:** RFC 6455 inbound handlers (`on_ws_connect`/`on_ws_message`/`on_ws_disconnect`, `ws_broadcast`, `ws_send_to`, `ws_set_key`) and outbound client (`new WebSocket(...)` / `ws_connect`, `ws_send`, `ws_recv`, `ws_close`) across all 22 languages.
+
 ## Plugin Architecture: `.solid-plugin` Language Hosts & `.csolid` Cache
 
 Each of the 22 language compilers is individually compiled into a standalone WASI Preview 2 **Language Host Plugin** (`<lang>.solid-plugin`) placed in the same directory as the `solid` runtime binary:

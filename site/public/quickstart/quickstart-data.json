@@ -23,7 +23,7 @@
       "build_cmd": "solid build --typescript . -o app.solid",
       "precompile_cmd": "solid build --typescript . --precompile -o app.solid",
       "http_mode": "direct",
-      "http_summary": "Exports wasi:http/incoming-handler directly via handleRequest() returning a string response.",
+      "http_summary": "Exports wasi:http/incoming-handler directly via async handleRequest(req, res) with streaming bodies, headers, query params, JSON/Form codecs, WHATWG fetch(), and inbound/outbound WebSockets.",
       "expected_body": "Hello from Solid!\n",
       "expected_content_type": "text/plain; charset=utf-8",
       "description": "Strict zero-any TypeScript compiler with number -> f64, deep type traversal, and package.json solid manifests.",
@@ -37,7 +37,7 @@
         {
           "path": "src/index.ts",
           "url": "/quickstart/typescript/src/index.ts",
-          "content": "export function handleRequest(method: string, path: string): string {\n  const custom: string = process.env.GREETING ?? \"\";\n  if (custom.length > 0) {\n    return custom + \"\\n\";\n  }\n  return \"Hello from Solid!\\n\";\n}\n"
+          "content": "export async function handleRequest(req: Request, res: Response): Promise<void> {\n  const custom: string = process.env.GREETING ?? \"\";\n  const name: string = req.query.get(\"name\");\n  res.headers.set(\"content-type\", \"text/plain; charset=utf-8\");\n  res.headers.set(\"x-solid-lang\", \"typescript\");\n  if (custom.length > 0) {\n    res.write(custom + \"\\n\");\n    return;\n  }\n  if (name.length > 0) {\n    res.write(\"Hello, \" + name + \"!\\n\");\n    return;\n  }\n  res.write(\"Hello from Solid!\\n\");\n}\n"
         },
         {
           "path": "tsconfig.json",
@@ -85,7 +85,7 @@
       "build_cmd": "solid build --rust . -o app.solid",
       "precompile_cmd": "solid build --rust . --precompile -o app.solid",
       "http_mode": "direct",
-      "http_summary": "Exports wasi:http/incoming-handler directly via handle_request() with zero LLVM dependency.",
+      "http_summary": "Exports wasi:http/incoming-handler directly via async fn handle_request() with streaming HTTP, JSON/Form codecs, outbound fetch/HTTP, and WebSockets — zero LLVM dependency.",
       "expected_body": "Hello from Solid!\n",
       "expected_content_type": "text/plain; charset=utf-8",
       "description": "Solid-focused Rust syntax lowering directly to canonical Solid IR with zero LLVM dependency.",
@@ -99,7 +99,7 @@
         {
           "path": "src/main.rs",
           "url": "/quickstart/rust/src/main.rs",
-          "content": "pub fn handle_request() -> String {\n    let custom = getenv(\"GREETING\");\n    if custom.len() > 0 {\n        return custom + \"\\n\";\n    }\n    \"Hello from Solid!\\n\"\n}\n"
+          "content": "pub async fn handle_request() -> String {\n    let custom = getenv(\"GREETING\");\n    if custom.len() > 0 {\n        return custom + \"\\n\";\n    }\n    \"Hello from Solid!\\n\"\n}\n"
         }
       ],
       "docker_files": [
@@ -404,7 +404,7 @@
         {
           "path": "main.py",
           "url": "/quickstart/python/main.py",
-          "content": "def handle_request() -> str:\n    custom = getenv(\"GREETING\")\n    if len(custom) > 0:\n        return custom + \"\\n\"\n    return \"Hello from Solid!\\n\"\n"
+          "content": "async def handle_request() -> str:\n    custom = getenv(\"GREETING\")\n    if len(custom) > 0:\n        return custom + \"\\n\"\n    return \"Hello from Solid!\\n\"\n"
         },
         {
           "path": "pyproject.toml",

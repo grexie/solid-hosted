@@ -19,9 +19,9 @@ description: Build, run, sandbox, meter, and package portable WASI Preview 2 (wa
 Solid separates portable WebAssembly artefacts from ahead-of-time native executables:
 
 1. **Portable `.solid` component / bundle (`solid build --<lang> . -o app.solid` or `solid pkg --bundle solid.toml -o app.solid`)** — Architecture-independent WASI Preview 2 component (plus optional embedded read-only VFS and `solid.toml` manifest). Runs identically on macOS, Linux, Windows (WSL/Docker), and Solid Hosted.
-2. **Ahead-of-time native precompilation (`--precompile` / `.cwasm` / `.csolid`)** — Passing `--precompile` embeds Wasmtime ahead-of-time compiled native machine code (`.cwasm`) for the current OS and CPU architecture inside the `.solid` artefact for zero-JIT startup. Solid Hosted maintains an equivalent `.csolid` native cache on ECS Fargate ARM64.
-3. **Signed self-booting executable (`solid pkg app.solid -o dist/app --sign-key <hex>` or `solid pkg solid.toml -o dist/app`)** — Uses the **stub + trailer** pattern: appends the `.solid` bundle (including any embedded `.cwasm` native code and `EmbeddedFs` static assets) and optional Ed25519 signature to the Solid runtime stub. Supports full HTTP (`wasi:http/incoming-handler`), VFS mounts (`SOLID_MOUNT`), environment variables, `solid:db`, and runtime metering limits.
-4. **Zero-LLVM native CLI packagers (`pkg-<platform>.solid-plugin`)** — Assemble standalone machine-code executables for simple CLI-only workloads (stdout/exit code) targeting `linux/arm64`, `linux/amd64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, and `windows/arm64`. For HTTP servers, use the stub + trailer `.cwasm` path (`solid build --precompile` + `solid pkg`).
+2. **Ahead-of-time native precompilation (`--precompile` / `solid pkg` `.cwasm` / `.csolid`)** — Passing `--precompile` embeds Wasmtime ahead-of-time compiled native machine code (`.cwasm`) for the current OS and CPU architecture inside the `.solid` artefact for zero-JIT startup. `solid pkg` automatically ahead-of-time cross-compiles every bundled `.solid` component into target-architecture native CPU machine code (`.cwasm`) for ANY `--platform` (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, `windows/arm64`) while preserving all embedded VFS mounts and optional Ed25519 signatures. Solid Hosted maintains an equivalent `.csolid` native cache on ECS Fargate ARM64.
+3. **Signed self-booting native executable (`solid pkg app.solid -o dist/app [--platform linux/amd64] [--sign-key <hex>]` or `solid pkg solid.toml -o dist/app`)** — Ahead-of-time compiles all `.solid` modules into target native CPU machine code (`.cwasm`, zero JIT) and embeds them alongside any `EmbeddedFs` VFS mounts and optional Ed25519 signature onto the target platform's minimal Solid runtime binary. Supports full HTTP (`wasi:http/incoming-handler`), outbound `fetch()` (`wasi:http/outgoing-handler`), inbound & outbound WebSockets (`solid:net/websocket`), VFS mounts (`SOLID_MOUNT`), environment variables, `solid:db`, and runtime metering limits.
+4. **Zero-LLVM native CLI packagers (`pkg-<platform>.solid-plugin`)** — Assemble bare-metal standalone machine-code executables (with zero runtime stub) for simple CLI-only workloads (stdout/exit code) targeting `linux/arm64`, `linux/amd64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`, and `windows/arm64`. Apps that use HTTP, WebSockets, embedded VFS, or Ed25519 signing automatically compile to target native AOT machine code (`.cwasm`) with embedded runtime and VFS.
 
 ---
 
@@ -43,8 +43,12 @@ Honours custom `SOLID_HOME` (default `~/.solid`). On Windows, run inside WSL 2 o
 
 Solid includes zero-LLVM compiler plugins for 22 languages plus Grexie Pages (`https://solid.grexie.com/langs/`):
 
-- **Direct HTTP (`wasi:http/incoming-handler@0.2.0`):** Export a `handle_request` / `handleRequest` / `HandleRequest` / `HANDLE-REQUEST` function returning `String` (or `DISPLAY` in COBOL) and Solid automatically generates a WASI Preview 2 HTTP server component:
-  - `--typescript` (`--ts`), `--rust`, `--go`, `--c`, `--cpp`, `--java`, `--python`, `--fortran` (`--f90`), `--haskell` (`--hs`), `--ruby`, `--swift`, `--cs` (`--csharp`), `--vb` (`--visual-basic`), `--cobol` (`--cob`), `--kotlin` (`--kt`), `--zig`, `--erlang` (`--erl`), `--lua`, `--pascal` (`--pas`), `--ada`.
+- **Direct HTTP, Streaming, JSON/Form, Outbound `fetch()`, and WebSockets (All 22 Languages):** Export `async function handleRequest(req: Request, res: Response)` in TypeScript (or `async def handle_request()` in Python, `pub async fn handle_request()` in Rust, `handleRequest`/`handle_request`/`HandleRequest`/`HANDLE-REQUEST` across all languages) and Solid compiles directly to `wasi:http/incoming-handler@0.2.0`:
+  - **Streaming HTTP & Query/Headers:** `req.method`, `req.path`, `req.url`, `req.query.get(...)`, `req.headers.get(...)`, `req.body.getReader().read()`, `res.status(...)`, `res.headers.set/append(...)`, `res.write(...)` in TypeScript, and universal `http_method`, `http_path`, `http_url`, `http_query`, `http_header`, `http_body_read`, `http_set_status`, `http_set_header`, `http_append_header`, `http_write` across all 22 languages.
+  - **Body-Stream JSON & Form Codecs:** `await req.json()`, `res.json(...)`, `await req.formData()`, `res.form(...)`, `res.writeFormField(...)`, `JSON.parse`/`JSON.stringify`, `URLSearchParams`, `FormData` in TypeScript, plus `http_body_json`, `http_write_json`, `http_body_form`, `http_write_form`, `http_write_form_field`, `json_*`, `form_*`, `url_encode`/`url_decode` across all 22 languages.
+  - **Outbound HTTP (`wasi:http/outgoing-handler@0.2.0`):** Full WHATWG `fetch(input, init?)` / `Request` / `Response` / `Headers` in TypeScript, and `fetch`, `http_get`, `http_post`, `http_put`, `http_patch`, `http_delete`, `http_head`, `http_request`, `http_fetch_*` across all 22 languages (strictly governed by `NetPolicy` — blocked in the website playground except built-in mock services).
+  - **Inbound & Outbound WebSockets (`solid:net/websocket@0.1.0`):** RFC 6455 inbound handlers (`onWsConnect`, `onWsMessage`, `onWsDisconnect`, `wsBroadcast`, `wsSendTo`, `wsSetKey`) and outbound client (`new WebSocket(url, headers?)` / `ws_connect`, `ws_send`, `ws_recv`, `ws_close`) across all 22 languages.
+  - **Supported directly:** `--typescript` (`--ts`), `--rust`, `--go`, `--c`, `--cpp`, `--java`, `--python`, `--fortran` (`--f90`), `--haskell` (`--hs`), `--ruby`, `--swift`, `--cs` (`--csharp`), `--vb` (`--visual-basic`), `--cobol` (`--cob`), `--kotlin` (`--kt`), `--zig`, `--erlang` (`--erl`), `--lua`, `--pascal` (`--pas`), `--ada`.
 - **Cross-Language IR Linker (`--link <lang:path>`):** Link modules written in different languages into one WASI component. Mathematical array/logic languages (**APL** `--apl` and **Prolog** `--prolog`) serve HTTP via a minimal wrapper linked directly to their IR:
   ```bash
   solid build --typescript server.ts --link apl:calc.apl -o app.solid
@@ -168,11 +172,12 @@ assert_eq!(report.outcome, WorkerOutcome::Completed);
 
 ## 7. Optional WIT Domain Interfaces
 
-Fetch exact WIT specs from `https://solid.grexie.com/wit/{supervisor,db,crypto,ml,ui}.wit`:
+Fetch exact WIT specs from `https://solid.grexie.com/wit/{supervisor,websocket,db,crypto,ml,ui}.wit`:
 
 | Crate | WIT Interface | Key Capabilities |
 | :--- | :--- | :--- |
 | `solid-core` | `solid:supervisor/control@0.1.0` | `spawn`, `spawn-interval`, `add-fuel`, `set-deadline`, `cancel`, `status`, `send-message`, `recv-message` |
+| `solid-core` | `solid:net/websocket@0.1.0` | Outbound RFC 6455 WebSocket `connect`, `send-text`, `send-binary`, `recv`, `close` under `NetPolicy` |
 | `solid-db` | `solid:db/kv@0.1.0` | Guarded DynamoDB-style `get`, `put`, `query`, `transact-write` with RCU/WCU metering |
 | `solid-crypto` | `solid:crypto/primitives@0.1.0` | `sha256`, `sha512`, `keccak256`, `blake3`, `ed25519-verify`, `secp256k1-verify`, host-managed `sign` |
 | `solid-onnx` | `solid:ml/inference@0.1.0` | SHA-256 verified ONNX `load-model`, `set-input`, `compute`, `get-output` under `MlPolicy` |

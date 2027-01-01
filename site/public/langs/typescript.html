@@ -61,11 +61,11 @@
     </div>
     <div class="measure layout">
       <aside>
-        <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#packaging-solid-manifest">Packaging &amp; Solid Manifest</a><a href="#type-mapping-specifications">Type Mapping &amp; Specifications</a><a href="#cli-usage">CLI Usage</a><a href="#runnable-examples">Runnable Examples</a><a href="#differences-from-official-typescript-tsc-node-js">Differences from Official TypeScript (tsc / Node.js)</a></nav></details>
+        <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#packaging-solid-manifest">Packaging &amp; Solid Manifest</a><a href="#type-mapping-specifications">Type Mapping &amp; Specifications</a><a href="#async-http-server-streaming-json-form-whatwg-fetch-and-websockets">Async HTTP Server, Streaming, JSON/Form, WHATWG fetch(), and WebSockets</a><a href="#cli-usage">CLI Usage</a><a href="#runnable-examples">Runnable Examples</a><a href="#differences-from-official-typescript-tsc-node-js">Differences from Official TypeScript (tsc / Node.js)</a></nav></details>
         <div class="aside-links"><a class="back" href="/quickstart?lang=typescript">→ TypeScript Quickstart</a><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
       </aside>
       <article id="article">
-        <div class="qs-lang-banner" style="margin:0 0 22px;padding:16px 18px;border:1px solid rgba(0,113,227,0.28);border-radius:12px;background:#f4f9ff;"><div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;"><div><strong style="color:#004085;font-size:14px;">HTTP Server Support (<code>wasi:http/incoming-handler@0.2.0</code>)</strong><p style="margin:6px 0 4px;font-size:14px;color:#1d1d1f;">Exports wasi:http/incoming-handler directly via handleRequest() returning a string response.</p><p style="margin:0;font-size:13px;color:#424245;">Quickstart build: <code>solid build --typescript . -o app.solid</code></p></div><a href="/quickstart?lang=typescript" style="display:inline-flex;align-items:center;padding:8px 15px;border-radius:980px;background:#0071e3;color:#fff;font-weight:600;font-size:13px;text-decoration:none;white-space:nowrap;">Try TypeScript in 5-min Quickstart &rarr;</a></div></div>
+        <div class="qs-lang-banner" style="margin:0 0 22px;padding:16px 18px;border:1px solid rgba(0,113,227,0.28);border-radius:12px;background:#f4f9ff;"><div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;"><div><strong style="color:#004085;font-size:14px;">HTTP Server Support (<code>wasi:http/incoming-handler@0.2.0</code>)</strong><p style="margin:6px 0 4px;font-size:14px;color:#1d1d1f;">Exports wasi:http/incoming-handler directly via async handleRequest(req, res) with streaming bodies, headers, query params, JSON/Form codecs, WHATWG fetch(), and inbound/outbound WebSockets.</p><p style="margin:0;font-size:13px;color:#424245;">Quickstart build: <code>solid build --typescript . -o app.solid</code></p></div><a href="/quickstart?lang=typescript" style="display:inline-flex;align-items:center;padding:8px 15px;border-radius:980px;background:#0071e3;color:#fff;font-weight:600;font-size:13px;text-decoration:none;white-space:nowrap;">Try TypeScript in 5-min Quickstart &rarr;</a></div></div>
 <dl class="metadata"><dt>CLI Flag</dt><dd><code>--typescript</code> (alias <code>--ts</code>)</dd><dt>Packaging Standard</dt><dd>npm <code>package.json</code> (<code>exports</code>, <code>imports</code>, <code>source</code>, <code>module</code>, <code>main</code>, <code>types</code>, <code>node_modules</code>) + <code>tsconfig.json</code> (<code>paths</code>, <code>baseUrl</code>, <code>rootDir</code>, <code>extends</code>)</dd><dt>Solid Manifest Integration</dt><dd>Embedded under <code>package.json</code>&#x27;s <code>&quot;solid&quot;</code> key (JSON object or TOML string), or sibling <code>solid.toml</code></dd><dt>Strict Type Rule</dt><dd><code>any</code> is <strong>explicitly rejected</strong> (both explicit annotations and implicit unannotated parameters)</dd><dt>Numeric Representation</dt><dd><code>number</code> compiles directly to IEEE-754 <code>f64</code></dd><dt>Browser Wasm Compiler</dt><dd><code>/compilers/solid-typescript.wasm</code> (lazy-loaded on demand)</dd></dl>
 <h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
 <p>Solid&#x27;s TypeScript compiler parses an entire npm / <code>package.json</code> + <code>tsconfig.json</code> TypeScript module tree using pure Rust (<code>oxc_parser</code>), resolves imports across local files and <code>node_modules</code>, traverses and evaluates static types (interfaces, aliases, generics, utility types, discriminated unions, intersections, mapped/conditional types, classes, enums, tuples, closures), and compiles directly into a compact <code>.solid</code> WASI Preview 2 artifact — with zero Node.js, V8, or QuickJS runtime bundled.</p>
@@ -100,9 +100,42 @@
 }</code></pre></div>
 <h2 id="type-mapping-specifications">Type Mapping &amp; Specifications<a class="anchor" href="#type-mapping-specifications" aria-label="Link to Type Mapping &amp; Specifications">#</a></h2>
 <div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>TypeScript Type</th><th>Solid Canonical IR (<code>IrType</code>)</th><th>Wasm Type / Representation</th></tr></thead><tbody><tr><td><code>number</code></td><td><code>IrType::Number</code></td><td><code>f64</code> (IEEE-754 double)</td></tr><tr><td><code>bigint</code></td><td><code>IrType::BigInt</code></td><td><code>i64</code></td></tr><tr><td><code>boolean</code></td><td><code>IrType::Boolean</code></td><td><code>i32</code> (<code>0</code> or <code>1</code>)</td></tr><tr><td><code>string</code></td><td><code>IrType::String</code></td><td>UTF-8 length-prefixed heap pointer (<code>i32</code>)</td></tr><tr><td><code>T[]</code>, <code>Array&lt;T&gt;</code>, <code>ReadonlyArray&lt;T&gt;</code></td><td><code>IrType::Array(T)</code></td><td>Contiguous typed growable array (<code>i32</code>)</td></tr><tr><td><code>[T1, T2, ...]</code></td><td><code>IrType::Tuple(...)</code></td><td>Packed field record (<code>i32</code>)</td></tr><tr><td><code>interface</code> / <code>type</code> object / <code>class</code></td><td><code>IrType::Object</code> / <code>IrType::Class</code></td><td>Deterministic struct layout with class tags</td></tr><tr><td>`A \</td><td>B` (discriminated / nullable)</td><td><code>IrType::Union</code></td><td>Unboxed scalar, nullable ptr, or tagged box</td></tr><tr><td><code>any</code></td><td><strong>Compile Error</strong></td><td>Explicitly forbidden by Solid</td></tr></tbody></table></div>
+<h2 id="async-http-server-streaming-json-form-whatwg-fetch-and-websockets">Async HTTP Server, Streaming, JSON/Form, WHATWG <code>fetch()</code>, and WebSockets<a class="anchor" href="#async-http-server-streaming-json-form-whatwg-fetch-and-websockets" aria-label="Link to Async HTTP Server, Streaming, JSON/Form, WHATWG `fetch()`, and WebSockets">#</a></h2>
+<p>Export <code>async function handleRequest(req: Request, res: Response): Promise&lt;void&gt;</code> (or <code>async function handleRequest(req: Request): Promise&lt;Response&gt;</code>) to compile directly to a <code>wasi:http/incoming-handler@0.2.0</code> component:</p>
+<div class="listing"><div class="tools"><span>ts</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>export async function handleRequest(req: Request, res: Response): Promise&lt;void&gt; {
+  // URL-decoded query params &amp; headers
+  const who: string = req.query.get(&quot;name&quot;) || &quot;Solid&quot;;
+  const auth: string = req.headers.get(&quot;authorization&quot;);
+
+  // Streaming request body reader (`ReadableStream`)
+  const reader = req.body.getReader();
+  const firstChunk = await reader.read(1024);
+
+  // Body-stream JSON &amp; URL-encoded Form codecs
+  const payload = await req.json(); // or await req.formData()
+  const item: string = payload.get(&quot;item&quot;);
+
+  // Outbound WHATWG fetch() via wasi:http/outgoing-handler@0.2.0
+  const upstream = await fetch(&quot;https://api.example.com/v1/echo&quot;, {
+    method: &quot;POST&quot;,
+    headers: { &quot;content-type&quot;: &quot;application/json&quot;, &quot;x-auth&quot;: auth },
+    body: JSON.stringify({ who, item }),
+  });
+  const upData = await upstream.json();
+
+  // Streaming response status, headers, and body
+  res.status(upstream.ok ? 200 : 502);
+  res.headers.set(&quot;x-upstream-status&quot;, String(upstream.status));
+  res.json({ ok: true, who, upstream: upData.get(&quot;status&quot;), chunkBytes: firstChunk.value.length });
+}</code></pre></div>
+<h3 id="inbound-outbound-websockets">Inbound &amp; Outbound WebSockets<a class="anchor" href="#inbound-outbound-websockets" aria-label="Link to Inbound &amp; Outbound WebSockets">#</a></h3>
+<ul><li><strong>Inbound WebSockets</strong> (RFC 6455, identical across <code>solid run</code>, Docker, and Solid Hosted): export <code>onWsConnect</code>, <code>onWsMessage</code>, and <code>onWsDisconnect</code>, and use <code>wsBroadcast(msg)</code>, <code>wsSendTo(connId, msg)</code>, <code>wsSetKey(key, val)</code>, and <code>wsCloseConn()</code>.</li><li><strong>Outbound WebSockets</strong> (<code>solid:net/websocket@0.1.0</code>, gated by <code>NetPolicy</code> — blocked in the website playground): use <code>const ws = new WebSocket(&quot;wss://echo.example.com&quot;); ws.send(&quot;ping&quot;); const reply = await ws.recv(); ws.close();</code>.</li></ul>
 <h2 id="cli-usage">CLI Usage<a class="anchor" href="#cli-usage" aria-label="Link to CLI Usage">#</a></h2>
 <div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code># Build a compact .solid artifact (or portable .solid bundle if package.json has &quot;solid&quot;)
 solid build --typescript . -o app.solid
+
+# Ahead-of-time compile to native CPU machine code + embedded VFS for any target platform
+solid pkg app.solid --platform linux/amd64 -o dist/app-linux-amd64
 
 # Watch files, incrementally recompile, retain last-good build on error, and auto-reload
 solid run --typescript .
