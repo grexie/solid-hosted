@@ -323,7 +323,7 @@
             </div>
             <button class="qs-done-toggle" type="button" data-step-toggle="core-install" aria-pressed="false">Mark done</button>
           </div>
-          <p>Install the <code>solid</code> CLI and all 29 plugins (22 languages, Grexie Pages, and 6 native packagers) into <code>~/.solid</code>, linked at <code>~/.local/bin/solid</code>. You can <a href="/install.sh" target="_blank" rel="noopener noreferrer">inspect <code>install.sh</code></a> before running it.</p>
+          <p>Install the <code>solid</code> CLI, standalone <code>solid-lld</code> linker, all 23 portable language/site plugins (22 languages + Grexie Pages), and your host platform's signed composable <code>pkg-&lt;platform&gt;.solid-plugin</code> into <code>~/.solid</code>, linked at <code>~/.local/bin/solid</code>. Every download is versioned, immutable, and Ed25519-verified via <code>SHA256SUMS-&lt;ver&gt;.txt.sig</code> (pin any release with <code>SOLID_VERSION=0.9.2</code>, or install extra offline cross-targets with <code>solid plugins install pkg-windows-amd64</code>). You can <a href="/install.sh" target="_blank" rel="noopener noreferrer">inspect <code>install.sh</code></a> before running it.</p>
 
           <div class="qs-tabs" role="tablist" aria-label="Operating system and architecture">
             <button class="qs-tab is-active" type="button" role="tab" aria-selected="true" data-platform-tab="darwin-arm64">macOS Apple silicon</button>
@@ -348,8 +348,8 @@ solid --version &amp;&amp; solid plugins</code></pre>
 
           <div class="qs-expected">
             <div class="qs-expected-head">Expected output</div>
-            <pre><code id="qs-install-expected">solid 0.9.0
-29 plugins installed in ~/.solid (23 language/site + 6 native packagers)</code></pre>
+            <pre><code id="qs-install-expected">solid 0.9.2
+24 plugins installed in ~/.solid (23 language/site + host pkg-&lt;platform&gt;)</code></pre>
           </div>
 
           <div class="qs-callout">
@@ -548,7 +548,7 @@ Hello from Solid!</code></pre>
               <button class="qs-done-toggle" type="button" data-step-toggle="docker-aot" aria-pressed="false">Mark done</button>
             </div>
             <p>
-              Solid separates portable artefacts from ahead-of-time native executables: <code>app.solid</code> is a portable WASI Preview 2 component (which <code>solid run</code> compiles on startup and logs as <code>(jit)</code>); adding <code>--precompile</code> embeds ahead-of-time compiled native machine code (<code>.cwasm</code>) for the target CPU architecture (verifiable via <code>solid inspect</code> and logged as <code>(precompiled)</code>); and <code>solid pkg app.solid -o dist/solid-app --sign-key-file .solid-signing.key</code> wraps it into a <strong>signed self-booting executable</strong> that deserialises the precompiled native code at startup with zero JIT overhead and verifies its Ed25519 signature when <code>SOLID_TRUSTED_KEY</code> is set.
+              Solid separates portable artefacts from ahead-of-time native executables: <code>app.solid</code> is a portable WASI Preview 2 component (which <code>solid run</code> intentionally compiles via Wasmtime JIT and logs as <code>(jit)</code> for a fast local edit-compile-run loop); adding <code>--precompile</code> embeds ahead-of-time compiled native machine code (<code>.cwasm</code>) for the host CPU architecture (verifiable via <code>solid inspect</code> and logged as <code>(precompiled .cwasm)</code>); and <code>solid pkg app.solid -o dist/solid-app --sign-key-file .solid-signing.key</code> works <strong>100% offline</strong> by compiling every component ahead of time to native target machine code and linking <strong>only the required capability pieces</strong> embedded in the installed <code>pkg-&lt;platform&gt;.solid-plugin</code> (zero JIT fallback, zero unused networking code in CLI binaries, verifiable via <code>solid inspect --json</code> and <code>SOLID_TRUSTED_KEY</code>).
             </p>
 
             <div class="qs-code-wrap">

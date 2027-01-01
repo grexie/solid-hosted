@@ -680,14 +680,18 @@
           <div class="doc-panel active" id="doc-quickstart">
             <h3>Quickstart &amp; Unified CLI</h3>
             <p>Looking for a step-by-step walkthrough with copyable commands, Docker Compose, or an AI agent prompt? Start with the <a href="/quickstart"><strong>5-minute Solid quickstart &rarr;</strong></a>.</p>
-            <p><code>solid-pkg</code> and <code>solid-cli</code> are unified into a single <code>solid</code> binary. Compile portable <code>.solid</code> components across 22 languages plus Grexie Pages, embed ahead-of-time <code>.cwasm</code> native code with <code>--precompile</code>, or package signed self-booting executables with <code>solid pkg</code> (stub + trailer pattern; zero-LLVM <code>pkg-&lt;platform&gt;</code> plugins also assemble standalone CLI executables).</p>
+            <p><code>solid-pkg</code> and <code>solid-cli</code> are unified into a single <code>solid</code> binary. Compile portable <code>.solid</code> components across 22 languages plus Grexie Pages, iterate locally with <code>solid run</code> (Wasmtime JIT <code>(jit)</code> for portable components, or <code>(precompiled .cwasm)</code> with <code>--precompile</code>), and package offline into native ahead-of-time executables with <code>solid pkg</code> by linking only the required capability pieces embedded in the installed, signed <code>pkg-&lt;platform&gt;.solid-plugin</code>.</p>
 
-            <h4>Quick Install (CLI + All 23 Plugins — 22 Languages + Grexie Pages — into <code>~/.solid</code>)</h4>
+            <h4>Quick Install (Versioned Immutable CLI, <code>solid-lld</code>, 23 Language/Site Plugins &amp; Host Packaging Plugin)</h4>
             <div class="code-wrap">
               <button class="copy-btn" data-copy>Copy</button>
-              <pre>curl -fsSL https://solid.grexie.com/install.sh | sh</pre>
+              <pre>curl -fsSL https://solid.grexie.com/install.sh | sh
+# Pin a specific immutable release (including older versions):
+curl -fsSL https://solid.grexie.com/install.sh | SOLID_VERSION=0.9.2 sh
+# Install additional offline cross-packaging targets (matched to your CLI release):
+solid plugins install pkg-linux-amd64 pkg-windows-amd64</pre>
             </div>
-            <p>Downloads the prebuilt <code>solid</code> binary (macOS Apple silicon <code>darwin-arm64</code>, Linux ARM64 <code>linux-arm64</code>, and Linux x86_64 <code>linux-amd64</code>, with source fallback if unavailable) and all 23 portable <code>.solid-plugin</code> plugins (22 languages + Grexie Pages, plus native packagers) into <code>$SOLID_HOME</code> (default <code>~/.solid</code>), symlinking <code>~/.local/bin/solid</code> onto your <code>PATH</code>. Official multi-arch Docker images (<code>ghcr.io/grexie/solid-builder:0.9</code> and <code>ghcr.io/grexie/solid-runtime:0.9</code>) are also published for <code>linux/arm64</code> and <code>linux/amd64</code>.</p>
+            <p>Resolves <code>/downloads/latest.json</code> (or <code>SOLID_VERSION</code>), verifies Ed25519-signed <code>SHA256SUMS-&lt;ver&gt;.txt.sig</code> fail-closed, and installs the prebuilt <code>solid</code> binary + standalone <code>solid-lld</code> (macOS Apple silicon <code>darwin-arm64</code>, macOS Intel <code>darwin-amd64</code>, Linux ARM64 <code>linux-arm64</code>, and Linux x86_64 <code>linux-amd64</code>), all 23 portable <code>.solid-plugin</code> compiler/site plugins (22 languages + Grexie Pages), and your host platform's signed composable <code>pkg-&lt;platform&gt;.solid-plugin</code> into <code>$SOLID_HOME</code> (default <code>~/.solid</code>), symlinking <code>~/.local/bin/solid</code> onto your <code>PATH</code>. Official multi-arch Docker images (<code>ghcr.io/grexie/solid-builder:0.9</code>, bundling <code>solid-lld</code> and all 6 signed platform packaging plugins for offline cross-packaging, and <code>ghcr.io/grexie/solid-runtime:0.9</code>) are published for <code>linux/arm64</code> and <code>linux/amd64</code>.</p>
 
             <h4>Install &amp; Build from Source</h4>
             <div class="code-wrap">
@@ -696,7 +700,8 @@
 cd solid
 rustup target add wasm32-wasip2
 cargo build --release -p solid-cli
-./scripts/build-lang-plugins.sh ~/.solid</pre>
+./scripts/build-lang-plugins.sh ~/.solid
+./scripts/build-pkg-plugins.sh ~/.solid</pre>
             </div>
 
             <h4>Core Commands</h4>
@@ -705,19 +710,20 @@ cargo build --release -p solid-cli
                 <tr><th>Command</th><th>Purpose</th></tr>
               </thead>
               <tbody>
-                <tr><td><code>solid build input.wat -o app.solid</code></td><td>Parse <code>.wat</code> or <code>.wasm</code> into a validated <code>wasip2</code> component wrapped in a <code>.solid</code> envelope, or pass <code>solid.toml</code> to bundle one or more VFS mounts + child modules into a portable runtime-less <code>.solid</code> bundle.</td></tr>
-                <tr><td><code>solid run app.solid [args...]</code></td><td>Load and execute any single <code>.solid</code> component, multi-VFS <code>.solid</code> bundle, <code>.wasm</code>, <code>.wat</code>, or <code>solid.toml</code> in one go. Auto-detects <code>wasi:cli/run</code> vs <code>wasi:http/incoming-handler</code>.</td></tr>
-                <tr><td><code>solid pkg solid.toml -o dist/app</code></td><td>Bundle manifest, child <code>.solid</code> modules, and embedded VFS mounts into a single self-booting executable (or add <code>--bundle</code> / <code>-o app.solid</code> for a runtime-less portable bundle).</td></tr>
-                <tr><td><code>solid inspect dist/app</code></td><td>Inspect metadata, SHA-256 integrity, embedded modules, mounts, and signature state.</td></tr>
-                <tr><td><code>solid keygen</code></td><td>Generate an Ed25519 signing keypair for <code>[signing].public_key</code>.</td></tr>
+                <tr><td><code>solid build --typescript . -o app.solid</code></td><td>Compile any of the 22 languages, Grexie Pages (<code>--pages</code>), <code>.wat</code>, <code>.wasm</code>, or <code>solid.toml</code> into a portable <code>.solid</code> artefact (add <code>--precompile</code> to embed host <code>.cwasm</code> native code).</td></tr>
+                <tr><td><code>solid run app.solid [args...]</code></td><td>Load and execute any <code>.solid</code> component, bundle, <code>.wasm</code>, <code>.wat</code>, or <code>solid.toml</code> locally. Portable <code>.solid</code> files run via Wasmtime JIT (<code>(jit)</code>) for fast iteration; <code>--precompile</code> artefacts run ahead-of-time native code (<code>(precompiled .cwasm)</code>).</td></tr>
+                <tr><td><code>solid pkg app.solid -o dist/app [--platform &lt;target&gt;]</code></td><td>Offline ahead-of-time native packaging with zero network access: compiles all modules to target <code>.cwasm</code> and links only the required signed runtime pieces from <code>pkg-&lt;platform&gt;.solid-plugin</code> (or assembles zero-runtime bare-metal for simple stdout/exit CLI apps). Supports <code>--capabilities</code>, <code>--verbose</code>, verified <code>--stub</code>, and <code>--bundle</code>.</td></tr>
+                <tr><td><code>solid plugins install [--from &lt;dir&gt;] pkg-windows-amd64</code></td><td>Lazily install additional platform packaging plugins locked to your CLI's exact version (online via signed versioned downloads or air-gapped from a local directory).</td></tr>
+                <tr><td><code>solid inspect [--json] dist/app</code></td><td>Inspect target triple, <code>.cwasm</code>/AOT status, packaging mode (native AOT + embedded runtime vs bare-metal), runtime version &amp; hash, tier, capabilities, modules, mounts, and Ed25519 signature state.</td></tr>
+                <tr><td><code>solid keygen -o .solid-signing.key</code></td><td>Generate an Ed25519 signing keypair directly to a <code>0600</code> key file for <code>--sign-key-file</code> and <code>[signing].public_key</code>.</td></tr>
               </tbody>
             </table>
           </div>
 
           <!-- Manifest & Packaging -->
           <div class="doc-panel" id="doc-manifest">
-            <h3><code>solid.toml</code> &amp; Zero-Extraction Packaging</h3>
-            <p><code>solid pkg</code> implements the stub + trailer pattern. At startup, if a valid <code>SOLIDPKG</code> footer is detected on <code>std::env::current_exe()</code>, Solid verifies SHA-256 and Ed25519 integrity, mounts embedded files into read-only <code>EmbeddedFs</code> directly in memory, and boots the supervisor entry point.</p>
+            <h3><code>solid.toml</code> &amp; Offline Composable Native Packaging</h3>
+            <p><code>solid pkg</code> works 100% offline with zero network access. It inspects the WIT imports and exports of every component plus manifest settings, selects the minimal transitive set of composable runtime pieces (<code>core</code>, <code>net-tcp-tls</code>, <code>outbound-http</code>, <code>inbound-http</code>, <code>vfs</code>, <code>s3</code>, <code>crypto</code>, <code>ml-onnx</code>, <code>ui</code>) from the verified <code>pkg-&lt;platform&gt;.solid-plugin</code>, ahead-of-time compiles all modules to native <code>.cwasm</code>, and links a stripped, self-contained ELF, ad-hoc code-signed Mach-O, or PE <code>.exe</code> executable with zero unused capabilities (basic CLI binaries contain zero networking code). Pass <code>--verbose</code> to see which import selected each piece, <code>--capabilities</code> to override (refusing any omission of required imports), or <code>--stub &lt;local-path&gt;</code> for a verified local stub override.</p>
             <div class="code-wrap">
               <button class="copy-btn" data-copy>Copy</button>
               <pre>[app]

@@ -9,6 +9,7 @@
   "use strict";
 
   const compilerCache = new Map(); // lang -> Promise<{ instance, bytes }>
+  let latestVersionPromise = null;
   const encoder = new TextEncoder();
   const decoder = new TextDecoder("utf-8", { fatal: false });
 
@@ -19,14 +20,37 @@
   }
 
   /**
-   * Lazy-loads ONLY the requested language's Solid compiler Wasm module.
+   * Resolves the current immutable release version from /downloads/latest.json once per page.
+   */
+  function resolveLatestVersion() {
+    if (!latestVersionPromise) {
+      latestVersionPromise = (async () => {
+        try {
+          const resp = await fetch("/downloads/latest.json");
+          if (!resp.ok) return null;
+          const data = await resp.json();
+          if (data && typeof data.version === "string" && /^\d+\.\d+\.\d+/.test(data.version)) {
+            return data.version;
+          }
+        } catch (_) {}
+        return null;
+      })();
+    }
+    return latestVersionPromise;
+  }
+
+  /**
+   * Lazy-loads ONLY the requested language's immutable versioned Solid compiler Wasm module.
    */
   function loadCompiler(lang) {
     if (compilerCache.has(lang)) {
       return compilerCache.get(lang);
     }
-    const url = `/compilers/solid-${encodeURIComponent(lang)}.wasm`;
     const promise = (async () => {
+      const ver = await resolveLatestVersion();
+      const url = ver
+        ? `/downloads/solid-compiler-${encodeURIComponent(lang)}-${encodeURIComponent(ver)}.wasm`
+        : `/compilers/solid-${encodeURIComponent(lang)}.wasm`;
       const resp = await fetch(url);
       if (!resp.ok) {
         throw new Error(`Failed to fetch lazy compiler ${url} (HTTP ${resp.status})`);

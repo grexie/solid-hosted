@@ -17,26 +17,31 @@
 - Solid Hosted Streamable HTTP MCP Endpoint (OAuth 2.1 + PKCE & Dynamic Client Registration): https://solid.grexie.com/mcp
 - OAuth Protected Resource Metadata: https://solid.grexie.com/.well-known/oauth-protected-resource
 - OAuth Authorisation Server Metadata: https://solid.grexie.com/.well-known/oauth-authorization-server
-- Open-Source Solid Runtime & Packaging Skill: https://solid.grexie.com/skill/SKILL.md
+- Open-Source Solid Runtime & Offline Native Packaging Skill: https://solid.grexie.com/skill/SKILL.md
 - Inactivity policy: MCP and API connections inactive for 3 months (90 days) are automatically terminated and removed.
 
-## CLI, Official Docker Images & Language Host Plugins
+## CLI, Official Docker Images & Versioned Immutable Downloads
 - One-line Installer (`$SOLID_HOME`, default `~/.solid`, plus `~/.local/bin/solid`): `curl -fsSL https://solid.grexie.com/install.sh | sh`
+- Pin a specific version (including older releases): `curl -fsSL https://solid.grexie.com/install.sh | SOLID_VERSION=0.9.2 sh`
+- Install additional offline target packaging plugins (matched to CLI version): `solid plugins install pkg-windows-amd64` (or `solid plugins install --from <dir> pkg-windows-amd64` on air-gapped hosts)
 - Source Repository: https://github.com/grexie/solid
-- Prebuilt CLI Tarballs:
-  - macOS Apple silicon (`darwin-arm64`): https://solid.grexie.com/downloads/solid-darwin-arm64.tar.gz
-  - Linux ARM64 (`linux-arm64`): https://solid.grexie.com/downloads/solid-linux-arm64.tar.gz
-  - Linux x86_64 (`linux-amd64`): https://solid.grexie.com/downloads/solid-linux-amd64.tar.gz
+- Release Discovery Pointer (short TTL, `max-age=60`): https://solid.grexie.com/downloads/latest.json
+- Versioned Immutable Download Naming (served with `Cache-Control: public, max-age=31536000, immutable`, verified via Ed25519-signed `SHA256SUMS-<ver>.txt.sig`):
+  - Prebuilt CLI tarballs (`darwin-arm64`, `darwin-amd64`, `linux-arm64`, `linux-amd64` — include standalone `solid-lld`): `https://solid.grexie.com/downloads/solid-<platform>-<ver>.tar.gz`
+  - Composable signed platform packaging plugins (`linux-amd64`, `linux-arm64`, `darwin-amd64`, `darwin-arm64`, `windows-amd64`, `windows-arm64`): `https://solid.grexie.com/downloads/solid-pkg-<platform>-<ver>.tar.gz`
+  - Portable language & Grexie Pages plugin bundle (23 plugins): `https://solid.grexie.com/downloads/solid-plugins-<ver>.tar.gz`
+  - Individual portable language/site plugins: `https://solid.grexie.com/downloads/solid-plugin-<lang>-<ver>.solid-plugin`
+  - Lazy-loaded browser Wasm compilers: `https://solid.grexie.com/downloads/solid-compiler-<lang>-<ver>.wasm`
+  - Signed release checksums: `https://solid.grexie.com/downloads/SHA256SUMS-<ver>.txt` and `https://solid.grexie.com/downloads/SHA256SUMS-<ver>.txt.sig`
 - Official Multi-Architecture Docker Images (`linux/arm64` and `linux/amd64`):
-  - Builder (CLI + all 23 compiler/site plugins + packagers): `ghcr.io/grexie/solid-builder:0.9`
+  - Builder (CLI + `solid-lld` + all 23 compiler/site plugins + all 6 signed `pkg-<platform>.solid-plugin` composable runtime plugins for offline cross-packaging): `ghcr.io/grexie/solid-builder:0.9`
   - Minimal Non-Root Runtime Base: `ghcr.io/grexie/solid-runtime:0.9`
-- All 23 Portable `.solid-plugin` Compiler & Site Plugins (22 languages + Grexie Pages, architecture-independent WASI Preview 2, plus 6 zero-LLVM `pkg-<platform>.solid-plugin` native packagers):
-  - Bundle: https://solid.grexie.com/downloads/solid-plugins.tar.gz
-  - Individual plugins: https://solid.grexie.com/plugins/{typescript,rust,go,c,cpp,swift,java,python,cs,vb,ruby,fortran,haskell,apl,cobol,kotlin,zig,erlang,lua,pascal,ada,prolog,pages}.solid-plugin
+- Offline Native Packaging (`solid pkg`): Always produces native ahead-of-time machine code offline with zero network access by linking only the required composable runtime pieces embedded in the installed `pkg-<platform>.solid-plugin` (or zero-runtime bare-metal for simple stdout/exit CLI apps). Supports `--platform`, `--capabilities`, `--verbose`, verified `--stub`, and `solid inspect --json`.
 - Quickstart Project Archives (all 23 entries): https://solid.grexie.com/quickstart/{typescript,rust,go,c,cpp,java,python,fortran,haskell,ruby,swift,cs,vb,apl,cobol,kotlin,zig,erlang,lua,pascal,ada,prolog,pages}.zip
 
 ## WIT Interface Contracts
 - Supervisor Control & Loader: https://solid.grexie.com/wit/supervisor.wit
+- WebSockets (`solid:net/websocket`): https://solid.grexie.com/wit/websocket.wit
 - Guarded Database (`solid:db`): https://solid.grexie.com/wit/db.wit
 - Metered Crypto (`solid:crypto`): https://solid.grexie.com/wit/crypto.wit
 - Secured ONNX ML (`solid:ml`): https://solid.grexie.com/wit/ml.wit
@@ -57,4 +62,4 @@
 ## Solid Stacks (`solid-stack.yml`) & Free Health Sidecars
 - **Solid Stacks:** Compose multi-service `.solid` topologies in `solid-stack.yml` with public `default` HTTPS routing (`*.grexie.dev`), private internal `solid-vnet` networks (`internal: true`), persistent S3 stack volumes, write-only secrets, and two-phase atomic deploys (`solid_hosted_deploy_stack`, `solid_hosted_commit_stack_deploy`, `solid_hosted_abort_stack_deploy`, `solid_hosted_list_stacks`, `solid_hosted_delete_stack`).
 - **Free Health Sidecars:** Any app (standalone or in a stack) can attach an optional **free** `.solid` health sidecar at any time (`solid_hosted_deploy_health_sidecar`, `solid_hosted_delete_health_sidecar`, `solid_hosted_get_app_health`). Each call is free, limited to **10M gas**, and mounts **only** the target app at `http://sidecar/`. New deployments only activate publicly once the sidecar returns healthy (up to 12 auto-backoff retries); if any service fails, the deployment (including the entire stack) rolls back atomically to the previous version. Steady-state probes run automatically by tier (**Starter:** 1/hr · **Pro:** 1/min · **Scale:** 15s), with **Healthy** / **Issue** status badges in the Console.
-- **Health & Deployment Webhooks:** Configure HTTPS webhooks with custom write-only encrypted headers and optional HMAC signing via `solid_hosted_set_health_webhook` (per app or per stack). Webhooks never fire for unhealthy candidates during deployment; they fire only when a new version activates live or when a live app enters/recovers from an issue after deployment, and stack apps always deliver **one aggregated webhook for the entire stack**.
+- **Health & Deployment Webhooks:** Configure HTTPS webhooks with custom write-only encrypted headers and optional HMAC signing via `solid_hosted_set_health_webhook` (per org, per app, or per stack). Webhooks never fire for unhealthy candidates during deployment; they fire only when a new version activates live or when a live app enters/recovers from an issue after deployment, and stack apps always deliver **one aggregated webhook for the entire stack**.

@@ -2,9 +2,9 @@
 
 - **Architecture:** Shared `LanguageFrontend` trait + Canonical `IrType` / `IrProgram` + Compact WASI Preview 2 Backend
 - **Languages:** 22 pure-Rust frontends (TypeScript, Rust, Go, C, C++, Swift, Java, Python, C#, Visual Basic, Ruby, Fortran, Haskell, APL, COBOL, Kotlin, Zig, Erlang, Lua, Pascal, Ada, Prolog) + Grexie Pages
-- **Toolchain:** Zero LLVM, zero JVM, zero CLR, zero external runtimes; includes zero-LLVM native platform assembler plugins (`pkg-<platform>.solid-plugin`)
-- **Packaging:** Modern per-language packaging standards + deduplicated per-language runtime stubs in `solid pkg`
-- **Interactive Playground:** Lazy-loaded per-language browser Wasm compilers (`/compilers/solid-<lang>.wasm`) + metered backend sandbox (`/api/playground/compile`)
+- **Toolchain:** Zero LLVM, zero JVM, zero CLR, zero external runtimes; includes signed composable offline platform runtime plugins (`pkg-<platform>.solid-plugin`) + standalone `solid-lld`
+- **Packaging:** Offline ahead-of-time native packaging (`solid pkg`) linking only required runtime capability pieces + deduplicated language runtime references
+- **Interactive Playground:** Lazy-loaded immutable per-language browser Wasm compilers (`/downloads/solid-compiler-<lang>-<ver>.wasm`) + metered backend sandbox (`/api/playground/compile`)
 
 ## Overview
 
@@ -130,5 +130,5 @@ Because every frontend lowers into `IrProgram`, Solid's IR linker (`link_ir_prog
 
 Every runnable snippet on these documentation pages supports two execution modes:
 
-- **Run in Browser (Wasm):** Lazy-loads ONLY the active language's compiler binary (`/compilers/solid-<lang>.wasm`), compiles your code directly in your browser tab, and executes the resulting Wasm module locally via a lightweight JS WASI Preview 2 shim. Experimenting with Ruby never downloads the C++ or TypeScript compiler frontend.
+- **Run in Browser (Wasm):** Lazy-loads ONLY the active language's immutable versioned compiler binary (`/downloads/solid-compiler-<lang>-<ver>.wasm`, resolved from `/downloads/latest.json`), compiles your code directly in your browser tab, and executes the resulting Wasm module locally via a lightweight JS WASI Preview 2 shim. Experimenting with Ruby never downloads the C++ or TypeScript compiler frontend.
 - **Run in Metered Sandbox:** Sends your code to `POST /api/playground/compile`, compiles it to a validated WASI Preview 2 component on Solid's backend, and runs it inside an isolated `FsPolicy::Deny` + `NetPolicy::Deny` sandbox reporting exact Wasmtime fuel consumption and wall-clock execution time.

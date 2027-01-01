@@ -55,32 +55,32 @@
       cmd: `curl -fsSL https://solid.grexie.com/install.sh | sh
 export PATH="$HOME/.local/bin:$HOME/.solid:$PATH"
 solid --version && solid plugins`,
-      expected: `solid 0.9.0
-29 plugins installed in ~/.solid (23 language/site + 6 native packagers)`,
+      expected: `solid 0.9.2
+24 plugins installed in ~/.solid (23 language/site + pkg-darwin-arm64)`,
     },
     "darwin-amd64": {
       label: "zsh (macOS Intel)",
       cmd: `curl -fsSL https://solid.grexie.com/install.sh | sh
 export PATH="$HOME/.local/bin:$HOME/.solid:$PATH"
 solid --version && solid plugins`,
-      expected: `solid 0.9.0
-29 plugins installed in ~/.solid (23 language/site + 6 native packagers)`,
+      expected: `solid 0.9.2
+24 plugins installed in ~/.solid (23 language/site + pkg-darwin-amd64)`,
     },
     "linux-arm64": {
       label: "bash (Linux arm64)",
       cmd: `curl -fsSL https://solid.grexie.com/install.sh | sh
 export PATH="$HOME/.local/bin:$HOME/.solid:$PATH"
 solid --version && solid plugins`,
-      expected: `solid 0.9.0
-23 plugins installed in ~/.solid (22 languages + Grexie Pages)`,
+      expected: `solid 0.9.2
+24 plugins installed in ~/.solid (23 language/site + pkg-linux-arm64)`,
     },
     "linux-amd64": {
       label: "bash (Linux x86_64)",
       cmd: `curl -fsSL https://solid.grexie.com/install.sh | sh
 export PATH="$HOME/.local/bin:$HOME/.solid:$PATH"
 solid --version && solid plugins`,
-      expected: `solid 0.9.0
-23 plugins installed in ~/.solid (22 languages + Grexie Pages)`,
+      expected: `solid 0.9.2
+24 plugins installed in ~/.solid (23 language/site + pkg-linux-amd64)`,
     },
     source: {
       label: "bash (Build from source — requires Rust & Cargo)",
@@ -89,11 +89,12 @@ cd solid
 rustup target add wasm32-wasip2
 cargo build --release -p solid-cli
 ./scripts/build-lang-plugins.sh ~/.solid
+./scripts/build-pkg-plugins.sh ~/.solid
 mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/solid" ~/.local/bin/solid
 export PATH="$HOME/.local/bin:$HOME/.solid:$PATH"
 solid --version && solid plugins`,
-      expected: `solid 0.9.0
-23 plugins installed in ~/.solid (22 languages + Grexie Pages)`,
+      expected: `solid 0.9.2
+29 plugins installed in ~/.solid (23 language/site + 6 platform packagers)`,
     },
   };
 
