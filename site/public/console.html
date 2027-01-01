@@ -18,8 +18,8 @@
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
-  <link rel="stylesheet" href="/styles.css?v=20261224" />
-  <link rel="stylesheet" href="/hosted.css?v=20270101b" />
+  <link rel="stylesheet" href="/styles.css?v=20270101c" />
+  <link rel="stylesheet" href="/hosted.css?v=20270101c" />
   <script src="/console-guard.js"></script>
 </head>
 <body>
@@ -416,15 +416,39 @@
             <div class="slider-box" style="display:flex;flex-direction:column;gap:10px">
               <div class="slider-row" style="margin:0">
                 <span><strong>Starter</strong> <small id="bill-starter-rate" style="color:var(--ink-secondary)">$10/yr · 10M fuel · 10 MB DB · 256 MiB · 1 domain</small></span>
-                <input id="bill-qty-starter" type="number" min="0" max="100" value="1" class="tier-qty-input" />
+                <div class="qty-stepper" data-stepper-for="bill-qty-starter">
+                  <button type="button" class="qty-step-btn qty-step-dec" data-step="-1" aria-label="Decrease Starter slots">
+                    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                  </button>
+                  <input id="bill-qty-starter" type="number" min="0" max="100" value="1" inputmode="numeric" class="tier-qty-input" />
+                  <button type="button" class="qty-step-btn qty-step-inc" data-step="1" aria-label="Increase Starter slots">
+                    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 2.25v7.5M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                  </button>
+                </div>
               </div>
               <div class="slider-row" style="margin:0">
                 <span><strong>Pro</strong> <small id="bill-pro-rate" style="color:var(--ink-secondary)">$30/yr · 50M fuel · 50 MB DB · 1 GiB · 1 domain</small></span>
-                <input id="bill-qty-pro" type="number" min="0" max="100" value="0" class="tier-qty-input" />
+                <div class="qty-stepper" data-stepper-for="bill-qty-pro">
+                  <button type="button" class="qty-step-btn qty-step-dec" data-step="-1" aria-label="Decrease Pro slots">
+                    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                  </button>
+                  <input id="bill-qty-pro" type="number" min="0" max="100" value="0" inputmode="numeric" class="tier-qty-input" />
+                  <button type="button" class="qty-step-btn qty-step-inc" data-step="1" aria-label="Increase Pro slots">
+                    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 2.25v7.5M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                  </button>
+                </div>
               </div>
               <div class="slider-row" style="margin:0">
                 <span><strong>Scale</strong> <small id="bill-scale-rate" style="color:var(--ink-secondary)">$100/yr · 200M fuel · 250 MB DB · 5 GiB · 3 domains</small></span>
-                <input id="bill-qty-scale" type="number" min="0" max="100" value="0" class="tier-qty-input" />
+                <div class="qty-stepper" data-stepper-for="bill-qty-scale">
+                  <button type="button" class="qty-step-btn qty-step-dec" data-step="-1" aria-label="Decrease Scale slots">
+                    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                  </button>
+                  <input id="bill-qty-scale" type="number" min="0" max="100" value="0" inputmode="numeric" class="tier-qty-input" />
+                  <button type="button" class="qty-step-btn qty-step-inc" data-step="1" aria-label="Increase Scale slots">
+                    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 2.25v7.5M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -465,6 +489,20 @@
                 <button type="button" class="credit-pack-btn" data-credit-usd="1000" data-pack-name="Business Pack"><strong>$1,000</strong><span>Business</span></button>
                 <button type="button" class="credit-pack-btn" data-credit-usd="5000" data-pack-name="Enterprise Pack"><strong>$5,000</strong><span>Enterprise</span></button>
               </div>
+              <div class="custom-credit-row">
+                <label for="bill-custom-credit-usd">Custom amount <span class="custom-credit-hint">(min $10, max $10,000)</span></label>
+                <div class="qty-stepper qty-stepper-currency" data-stepper-for="bill-custom-credit-usd">
+                  <button type="button" class="qty-step-btn qty-step-dec" data-step="-5" aria-label="Decrease custom credit amount by $5">
+                    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                  </button>
+                  <span class="qty-currency-prefix" aria-hidden="true">$</span>
+                  <input id="bill-custom-credit-usd" type="number" min="10" max="10000" step="1" value="25" inputmode="numeric" class="tier-qty-input tier-currency-input" aria-label="Custom prepaid credit amount in USD" />
+                  <button type="button" class="qty-step-btn qty-step-inc" data-step="5" aria-label="Increase custom credit amount by $5">
+                    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 2.25v7.5M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                  </button>
+                </div>
+              </div>
+              <p id="bill-custom-credit-error" class="custom-credit-error hidden" role="alert"></p>
             </div>
 
             <ul class="check-list compact">
@@ -485,6 +523,6 @@
   </main>
 
   <div id="toast" class="toast hidden ph-no-capture" data-pii="true"></div>
-  <script src="/console.js?v=20270101"></script>
+  <script src="/console.js?v=20270101c"></script>
 </body>
 </html>

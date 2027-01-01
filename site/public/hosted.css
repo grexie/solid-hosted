@@ -1288,30 +1288,166 @@
   font-size: 13.5px;
   font-weight: 600;
 }
-.tier-qty-input {
-  width: 78px;
+
+/* Unified inline horizontal +/- stepper inside a single rounded control */
+.qty-stepper {
+  display: inline-flex;
+  align-items: stretch;
   height: 36px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(0,0,0,0.18);
-  font: 600 15px/1 inherit;
-  text-align: center;
+  border-radius: 10px;
+  border: 1px solid rgba(0, 0, 0, 0.16);
   background: #fff;
+  overflow: hidden;
+  flex-shrink: 0;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.qty-stepper:hover {
+  border-color: rgba(0, 0, 0, 0.28);
+}
+.qty-stepper:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.18);
+}
+.qty-step-btn {
+  width: 34px;
+  flex: 0 0 34px;
+  height: 100%;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.qty-step-dec {
+  border-right: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 9px 0 0 9px;
+}
+.qty-step-inc {
+  border-left: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 0 9px 9px 0;
+}
+.qty-step-btn:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.045);
+}
+.qty-step-btn:active:not(:disabled) {
+  background: rgba(0, 0, 0, 0.09);
+}
+.qty-step-btn:focus-visible {
+  outline: none;
+  background: rgba(0, 113, 227, 0.1);
+  color: var(--accent);
+}
+.qty-step-btn:disabled {
+  color: rgba(0, 0, 0, 0.22);
+  cursor: not-allowed;
+}
+.tier-qty-input {
+  width: 44px;
+  height: 100%;
+  padding: 0 2px;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  font: 600 14.5px/1 inherit;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  background: transparent;
+  color: var(--ink);
+  outline: none;
+  box-shadow: none;
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+.tier-qty-input::-webkit-outer-spin-button,
+.tier-qty-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.qty-currency-prefix {
+  display: inline-flex;
+  align-items: center;
+  padding-left: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  user-select: none;
+}
+.tier-currency-input {
+  width: 68px;
+  padding: 0 10px 0 3px;
+  text-align: left;
+}
+
+.custom-credit-row {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+  font-weight: 600;
   color: var(--ink);
 }
+.custom-credit-hint {
+  font-weight: 400;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+}
+.custom-credit-error {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  color: #c91d1d;
+  font-weight: 500;
+}
+
 .mix-checkout-bar {
   margin-top: 18px;
-  padding: 22px 26px;
+  padding: 24px 28px;
   border-radius: var(--radius-xl);
   border: 1px solid var(--hairline);
   background: var(--bg-subtle);
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 16px 24px;
+  gap: 18px 32px;
 }
-.mix-checkout-bar strong { font-size: 18px; letter-spacing: -0.02em; }
+.mix-summary-copy {
+  min-width: 0;
+}
+.mix-checkout-bar strong {
+  display: block;
+  font-size: 18px;
+  letter-spacing: -0.02em;
+}
+.mix-summary-note {
+  margin: 5px 0 0;
+  font-size: 13.5px;
+  color: var(--ink-secondary);
+  line-height: 1.5;
+}
+.mix-summary-copy .overage-links {
+  margin-top: 10px;
+  text-align: left;
+}
+.mix-summary-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+.mix-summary-actions .btn {
+  white-space: nowrap;
+}
 
 /* Home recent blog section (matches blog::render_home_recent_section classes) */
 .blog-home-head {
@@ -1356,4 +1492,17 @@
 @media (max-width: 960px) {
   .tier-grid, .blog-home-grid { grid-template-columns: minmax(0, 1fr); }
   .price-card .check-list { columns: 1 !important; }
+}
+@media (max-width: 760px) {
+  .mix-checkout-bar {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 22px;
+  }
+  .mix-summary-actions {
+    justify-content: flex-start;
+  }
+  .mix-summary-actions .btn {
+    width: 100%;
+    text-align: center;
+  }
 }

@@ -22,8 +22,8 @@
   <meta name="twitter:title" content="Solid Hosted — Prepaid Cloud for Portable .solid Apps" />
   <meta name="twitter:description" content="40-day free Starter trial (no card), sub-ms .csolid cold starts, BYO S3 VFS, Lambda-model WebSockets, Passkey RBAC, and one-click MCP." />
   <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
-  <link rel="stylesheet" href="/styles.css?v=20261224" />
-  <link rel="stylesheet" href="/hosted.css?v=20270101b" />
+  <link rel="stylesheet" href="/styles.css?v=20270101c" />
+  <link rel="stylesheet" href="/hosted.css?v=20270101c" />
   <meta name="posthog-token" content="phc_tSF2nrSdG2W2uPfxxtgde7UYxqQZSD6PSs4MvJdoETLx" />
   <meta name="posthog-host" content="https://p.grexie.com" />
   <meta name="posthog-ui-host" content="https://us.posthog.com" />
@@ -293,7 +293,15 @@ curl -fsS https://solid.grexie.com/llms.txt</pre>
           </ul>
           <div class="tier-qty-row">
             <label for="qty-starter">Starter slots</label>
-            <input type="number" id="qty-starter" min="0" max="50" value="1" class="tier-qty-input" />
+            <div class="qty-stepper" data-stepper-for="qty-starter">
+              <button type="button" class="qty-step-btn qty-step-dec" data-step="-1" aria-label="Decrease Starter slots">
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              </button>
+              <input type="number" id="qty-starter" min="0" max="50" value="1" inputmode="numeric" class="tier-qty-input" />
+              <button type="button" class="qty-step-btn qty-step-inc" data-step="1" aria-label="Increase Starter slots">
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 2.25v7.5M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              </button>
+            </div>
           </div>
         </article>
 
@@ -316,7 +324,15 @@ curl -fsS https://solid.grexie.com/llms.txt</pre>
           </ul>
           <div class="tier-qty-row">
             <label for="qty-pro">Pro slots</label>
-            <input type="number" id="qty-pro" min="0" max="50" value="0" class="tier-qty-input" />
+            <div class="qty-stepper" data-stepper-for="qty-pro">
+              <button type="button" class="qty-step-btn qty-step-dec" data-step="-1" aria-label="Decrease Pro slots">
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              </button>
+              <input type="number" id="qty-pro" min="0" max="50" value="0" inputmode="numeric" class="tier-qty-input" />
+              <button type="button" class="qty-step-btn qty-step-inc" data-step="1" aria-label="Increase Pro slots">
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 2.25v7.5M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              </button>
+            </div>
           </div>
         </article>
 
@@ -339,23 +355,26 @@ curl -fsS https://solid.grexie.com/llms.txt</pre>
           </ul>
           <div class="tier-qty-row">
             <label for="qty-scale">Scale slots</label>
-            <input type="number" id="qty-scale" min="0" max="50" value="0" class="tier-qty-input" />
+            <div class="qty-stepper" data-stepper-for="qty-scale">
+              <button type="button" class="qty-step-btn qty-step-dec" data-step="-1" aria-label="Decrease Scale slots">
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              </button>
+              <input type="number" id="qty-scale" min="0" max="50" value="0" inputmode="numeric" class="tier-qty-input" />
+              <button type="button" class="qty-step-btn qty-step-inc" data-step="1" aria-label="Increase Scale slots">
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 2.25v7.5M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              </button>
+            </div>
           </div>
         </article>
       </div>
 
       <!-- Mixed-Tier Package Summary Bar -->
       <div class="mix-checkout-bar">
-        <div>
+        <div class="mix-summary-copy">
           <strong id="mix-summary-title">1 Starter slot · $10 / year</strong>
-          <p id="mix-summary-note" style="margin:4px 0 0;font-size:13.5px;color:var(--ink-secondary)">
+          <p id="mix-summary-note" class="mix-summary-note">
             Mix tiers freely (monthly subscriptions require at least 5 combined slots across tiers, e.g. 3 Starter + 2 Pro). Reassign slots between apps at any time for free. Existing legacy Base subscriptions remain honoured until renewal.
           </p>
-        </div>
-        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:8px">
-          <a id="packages-checkout-cta" class="btn btn-primary" href="/console/?checkout=packages&amp;interval=year&amp;starter=1&amp;pro=0&amp;scale=0">
-            Continue to Billing ($10/year)
-          </a>
           <div class="overage-links">
             Org-wide non-expiring overage packs:
             <a href="/console/?checkout=credits&amp;amount_usd=5">$5</a> ·
@@ -365,6 +384,11 @@ curl -fsS https://solid.grexie.com/llms.txt</pre>
             <a href="/console/?checkout=credits&amp;amount_usd=1000">$1,000</a> ·
             <a href="/console/?checkout=credits&amp;amount_usd=5000">$5,000</a>
           </div>
+        </div>
+        <div class="mix-summary-actions">
+          <a id="packages-checkout-cta" class="btn btn-primary" href="/console/?checkout=packages&amp;interval=year&amp;starter=1&amp;pro=0&amp;scale=0">
+            Continue to Billing ($10/year)
+          </a>
         </div>
       </div>
 
@@ -385,7 +409,7 @@ curl -fsS https://solid.grexie.com/llms.txt</pre>
 
           <div class="slider-box">
             <div class="slider-row">
-              <span>Choose prepaid credit pack (never expires)</span>
+              <span>Choose a preset pack or enter a custom amount (never expires)</span>
               <strong id="payg-selected-label">$25</strong>
             </div>
             <div class="credit-pills" id="payg-pills">
@@ -397,6 +421,20 @@ curl -fsS https://solid.grexie.com/llms.txt</pre>
               <button type="button" class="credit-pill" data-usd="1000">$1,000</button>
               <button type="button" class="credit-pill" data-usd="5000">$5,000</button>
             </div>
+            <div class="custom-credit-row">
+              <label for="payg-custom-usd">Custom amount <span class="custom-credit-hint">(min $10, max $10,000)</span></label>
+              <div class="qty-stepper qty-stepper-currency" data-stepper-for="payg-custom-usd">
+                <button type="button" class="qty-step-btn qty-step-dec" data-step="-5" aria-label="Decrease custom credit amount by $5">
+                  <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                </button>
+                <span class="qty-currency-prefix" aria-hidden="true">$</span>
+                <input type="number" id="payg-custom-usd" min="10" max="10000" step="1" value="25" inputmode="numeric" class="tier-qty-input tier-currency-input" aria-label="Custom prepaid credits in USD" />
+                <button type="button" class="qty-step-btn qty-step-inc" data-step="5" aria-label="Increase custom credit amount by $5">
+                  <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 2.25v7.5M2.25 6h7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                </button>
+              </div>
+            </div>
+            <p id="payg-custom-error" class="custom-credit-error hidden" role="alert"></p>
           </div>
 
           <ul class="check-list" style="columns:2;column-gap:28px">
@@ -475,6 +513,6 @@ solid deploy app.solid</pre>
     </div>
   </footer>
 
-  <script src="/hosted.js?v=20270101"></script>
+  <script src="/hosted.js?v=20270101c"></script>
 </body>
 </html>

@@ -995,15 +995,34 @@
   let billInterval = "year";
   let billCreditUsd = 25;
 
+  const MIN_CUSTOM_CREDIT_USD = 10;
+  const MAX_CUSTOM_CREDIT_USD = 10000;
+
   function fmtUsdInt(n) {
     return `$${Number(n).toLocaleString("en-US")}`;
+  }
+
+  function syncStepperButtons(inputEl) {
+    if (!inputEl) return;
+    const wrap = inputEl.closest(".qty-stepper");
+    if (!wrap) return;
+    const min = parseInt(inputEl.min || "0", 10);
+    const max = parseInt(inputEl.max || "100", 10);
+    const val = parseInt(inputEl.value || String(min), 10);
+    const dec = wrap.querySelector(".qty-step-dec");
+    const inc = wrap.querySelector(".qty-step-inc");
+    if (dec) dec.disabled = !Number.isNaN(val) && val <= min;
+    if (inc) inc.disabled = !Number.isNaN(val) && val >= max;
   }
 
   function clampSlot(id) {
     const el = $(id);
     if (!el) return 0;
-    const v = Math.max(0, Math.min(100, parseInt(el.value || "0", 10) || 0));
+    const min = parseInt(el.min || "0", 10);
+    const max = parseInt(el.max || "100", 10);
+    const v = Math.max(min, Math.min(max, parseInt(el.value || "0", 10) || 0));
     el.value = String(v);
+    syncStepperButtons(el);
     return v;
   }
 
@@ -1031,13 +1050,43 @@
     });
   }
 
-  function selectBillingCreditPack(usd) {
-    const valid = [5, 10, 25, 50, 100, 500, 1000, 5000];
-    billCreditUsd = valid.includes(usd) ? usd : 25;
-    let packName = "Prepaid Pack";
+  function selectBillingCreditPack(usd, opts = {}) {
+    const parsed = parseInt(String(usd ?? "").trim(), 10);
+    const isPreset5 = opts.allowPresetFive && parsed === 5;
+    const isValidCustom = !Number.isNaN(parsed) && parsed >= MIN_CUSTOM_CREDIT_USD && parsed <= MAX_CUSTOM_CREDIT_USD;
+    const customInput = $("bill-custom-credit-usd");
+    const customErr = $("bill-custom-credit-error");
+
+    if (isPreset5 || isValidCustom) {
+      billCreditUsd = parsed;
+      if (customErr) {
+        customErr.textContent = "";
+        customErr.classList.add("hidden");
+      }
+      if (opts.syncInput !== false && customInput) {
+        customInput.value = String(billCreditUsd);
+      }
+    } else if (opts.clamp) {
+      billCreditUsd = Number.isNaN(parsed)
+        ? 25
+        : Math.max(MIN_CUSTOM_CREDIT_USD, Math.min(MAX_CUSTOM_CREDIT_USD, parsed));
+      if (customInput) customInput.value = String(billCreditUsd);
+      if (customErr) {
+        customErr.textContent = "";
+        customErr.classList.add("hidden");
+      }
+    } else if (customErr) {
+      customErr.textContent =
+        !Number.isNaN(parsed) && parsed > MAX_CUSTOM_CREDIT_USD
+          ? `Maximum single prepaid top-up is ${fmtUsdInt(MAX_CUSTOM_CREDIT_USD)}.`
+          : `Minimum custom prepaid credit amount is ${fmtUsdInt(MIN_CUSTOM_CREDIT_USD)}.`;
+      customErr.classList.remove("hidden");
+    }
+
+    let packName = "Custom Amount";
     document.querySelectorAll("#bill-credit-grid .credit-pack-btn").forEach((btn) => {
       const val = parseInt(btn.getAttribute("data-credit-usd") || "0", 10);
-      const isSel = val === billCreditUsd;
+      const isSel = (isPreset5 || isValidCustom || opts.clamp) && val === billCreditUsd;
       btn.classList.toggle("selected", isSel);
       if (isSel) packName = btn.getAttribute("data-pack-name") || packName;
     });
@@ -1047,6 +1096,7 @@
     if ($("btn-checkout-credits")) {
       $("btn-checkout-credits").textContent = `Buy ${formatted} Credits`;
     }
+    syncStepperButtons(customInput);
   }
 
   async function startCheckout(payload) {
@@ -1073,9 +1123,42 @@
     $(id)?.addEventListener("input", renderBillingPackages);
   });
 
+  $("bill-custom-credit-usd")?.addEventListener("input", (ev) => {
+    selectBillingCreditPack(ev.target.value, { syncInput: false, clamp: false, allowPresetFive: false });
+  });
+  $("bill-custom-credit-usd")?.addEventListener("blur", (ev) => {
+    selectBillingCreditPack(ev.target.value, { syncInput: true, clamp: true, allowPresetFive: false });
+  });
+
+  document.querySelectorAll(".qty-stepper").forEach((wrap) => {
+    const targetId = wrap.getAttribute("data-stepper-for");
+    const inputEl = targetId ? $(targetId) : wrap.querySelector("input");
+    if (!inputEl) return;
+    wrap.querySelectorAll(".qty-step-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const delta = parseInt(btn.getAttribute("data-step") || "0", 10);
+        const min = parseInt(inputEl.min || "0", 10);
+        const max = parseInt(inputEl.max || "100", 10);
+        const cur = parseInt(inputEl.value || String(min), 10);
+        const base = Number.isNaN(cur) ? min : cur;
+        const next = Math.max(min, Math.min(max, base + delta));
+        inputEl.value = String(next);
+        if (inputEl.id === "bill-custom-credit-usd") {
+          selectBillingCreditPack(next, { syncInput: true, clamp: true, allowPresetFive: false });
+        } else {
+          renderBillingPackages();
+        }
+      });
+    });
+  });
+
   document.querySelectorAll("#bill-credit-grid .credit-pack-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      selectBillingCreditPack(parseInt(btn.getAttribute("data-credit-usd") || "25", 10));
+      selectBillingCreditPack(parseInt(btn.getAttribute("data-credit-usd") || "25", 10), {
+        syncInput: true,
+        clamp: false,
+        allowPresetFive: true,
+      });
     });
   });
 
@@ -1095,9 +1178,16 @@
     startCheckout({ kind: "packages", interval: billInterval, items });
   });
 
-  $("btn-checkout-credits")?.addEventListener("click", () =>
-    startCheckout({ kind: "credits", amount_usd: billCreditUsd })
-  );
+  $("btn-checkout-credits")?.addEventListener("click", () => {
+    const raw = $("bill-custom-credit-usd")?.value;
+    const parsed = parseInt(String(raw ?? billCreditUsd).trim(), 10);
+    const chosen = billCreditUsd === 5 && parsed === 5 ? 5 : parsed;
+    if (Number.isNaN(chosen) || (chosen !== 5 && chosen < MIN_CUSTOM_CREDIT_USD) || chosen > MAX_CUSTOM_CREDIT_USD) {
+      return toast(`Custom prepaid credit amount must be between ${fmtUsdInt(MIN_CUSTOM_CREDIT_USD)} and ${fmtUsdInt(MAX_CUSTOM_CREDIT_USD)}.`, true);
+    }
+    billCreditUsd = chosen;
+    startCheckout({ kind: "credits", amount_usd: billCreditUsd });
+  });
 
   // Handle URL params (?invite=, ?checkout=packages|credits|base_apps, #mcp, #billing)
   (async function init() {
@@ -1140,7 +1230,11 @@
       }
     }
     renderBillingPackages();
-    selectBillingCreditPack(parseInt(params.get("amount_usd") || "25", 10));
+    selectBillingCreditPack(parseInt(params.get("amount_usd") || "25", 10), {
+      syncInput: true,
+      clamp: true,
+      allowPresetFive: true,
+    });
 
     await refreshAll();
     if (["packages", "base_apps", "credits"].includes(params.get("checkout") || "") || window.location.hash === "#billing") {
