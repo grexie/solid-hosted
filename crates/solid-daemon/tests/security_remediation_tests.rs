@@ -3550,7 +3550,7 @@ services:
     assert!(cfn.contains("CWASM_HMAC_SECRET"));
     assert!(cfn.contains("@sha256:[0-9a-f]{64}"));
     assert!(cfn.contains(
-        "013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-daemon@sha256:dca37d785dbf037065f81b7b53d1262862c608d2255f92bd4f35a193252dd708"
+        "013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-daemon@sha256:1bf2bfcbead1e1fed3d238de5b659351c2ada9c9be934bcc632949fa097dc9f7"
     ));
     assert!(cfn.contains(
         "013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-vnet@sha256:16e173b2d15d6758f3cca71a464fae89f79e685f8a4e0d6da8514d74ab103eb1"
