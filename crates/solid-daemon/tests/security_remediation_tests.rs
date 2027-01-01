@@ -4955,8 +4955,8 @@ async fn audit_v092_solid_009_console_and_oauth_strict_csp_and_no_third_origin_s
     let posthog_js = std::fs::read_to_string(site_dir.join("posthog.js")).unwrap();
 
     assert!(
-        !console_html.contains("hello.grexie.com/support.js"),
-        "console.html MUST NOT load hello.grexie.com/support.js"
+        console_html.contains("https://hello.grexie.com/support.js"),
+        "console.html should load first-party Grexie Support widget"
     );
     assert!(
         !console_html.contains("p.grexie.com"),
@@ -4970,12 +4970,15 @@ async fn audit_v092_solid_009_console_and_oauth_strict_csp_and_no_third_origin_s
         !console_html.contains("__grexieSupportReplay"),
         "console.html MUST NOT define or reference __grexieSupportReplay"
     );
-    // Zero third-origin `<script src="http...">` tags on console.html!
-    assert!(
-        !console_html.contains("<script src=\"https://")
-            && !console_html.contains("<script src=\"http://"),
-        "console.html must have ZERO third-origin <script> tags"
-    );
+    // Only first-party https://hello.grexie.com/support.js is permitted as an external <script> on console.html!
+    for line in console_html.lines() {
+        if line.contains("<script") && (line.contains("https://") || line.contains("http://")) {
+            assert!(
+                line.contains("https://hello.grexie.com/support.js"),
+                "unexpected external <script> on console.html: {line}"
+            );
+        }
+    }
     // Plain external support link preserved!
     assert!(
         console_html.contains(
@@ -4989,21 +4992,38 @@ async fn audit_v092_solid_009_console_and_oauth_strict_csp_and_no_third_origin_s
     assert!(!posthog_js.contains("/static/array.js"));
     assert!(!posthog_js.contains("__grexieSupportReplay"));
 
-    // 2. Unit check on `harden_platform_csp`: strips hello.grexie.com & p.grexie.com on /console.html & /oauth/authorize!
-    let permissive = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://hello.grexie.com https://p.grexie.com; connect-src 'self' https://hello.grexie.com https://p.grexie.com";
-    for sensitive in ["/console.html", "/console", "/console/", "/oauth/authorize"] {
-        let hardened = solid_daemon::harden_platform_csp(permissive, sensitive);
+    // 2. Unit check on `harden_platform_csp`:
+    // - `/oauth/authorize` strips BOTH hello.grexie.com & p.grexie.com (`script-src 'self'`).
+    // - `/console*` strips p.grexie.com & arbitrary third parties while allowing ONLY first-party hello.grexie.com.
+    let permissive = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://hello.grexie.com https://p.grexie.com https://evil.example; connect-src 'self' https://hello.grexie.com https://p.grexie.com";
+    let oauth_hardened = solid_daemon::harden_platform_csp(permissive, "/oauth/authorize");
+    assert!(
+        oauth_hardened.contains("script-src 'self'"),
+        "missing strict script-src 'self' on /oauth/authorize: {oauth_hardened}"
+    );
+    assert!(
+        !oauth_hardened.contains("hello.grexie.com"),
+        "hello.grexie.com must be stripped on /oauth/authorize: {oauth_hardened}"
+    );
+    assert!(
+        !oauth_hardened.contains("p.grexie.com"),
+        "p.grexie.com must be stripped on /oauth/authorize: {oauth_hardened}"
+    );
+    assert!(oauth_hardened.contains("frame-ancestors 'none'"));
+
+    for console_path in ["/console.html", "/console", "/console/"] {
+        let hardened = solid_daemon::harden_platform_csp(permissive, console_path);
         assert!(
-            hardened.contains("script-src 'self'"),
-            "missing strict script-src 'self' on {sensitive}: {hardened}"
+            hardened.contains("script-src 'self' https://hello.grexie.com"),
+            "missing console support script-src on {console_path}: {hardened}"
         );
         assert!(
-            !hardened.contains("hello.grexie.com"),
-            "hello.grexie.com must be stripped on {sensitive}: {hardened}"
+            hardened.contains("wss://hello.grexie.com"),
+            "missing wss://hello.grexie.com connect-src on {console_path}: {hardened}"
         );
         assert!(
-            !hardened.contains("p.grexie.com"),
-            "p.grexie.com must be stripped on {sensitive}: {hardened}"
+            !hardened.contains("p.grexie.com") && !hardened.contains("evil.example"),
+            "analytics/third-party origins must be stripped on {console_path}: {hardened}"
         );
         assert!(hardened.contains("frame-ancestors 'none'"));
     }
@@ -5044,7 +5064,7 @@ async fn audit_v092_solid_009_console_and_oauth_strict_csp_and_no_third_origin_s
     daemon.deploy_release("solid-official", bundle).await.unwrap();
 
     // Check BOTH `/console.html` (canonical 308 redirect or 200) AND `/console/` (200 HTML)
-    // serve strict `script-src 'self'` with zero third-origin scripts!
+    // serve strict console CSP allowing ONLY `'self'` + `hello.grexie.com` (and zero `p.grexie.com`)!
     let console_html_resp = daemon
         .execute_tenant_http("solid.grexie.com", "GET", "/console.html")
         .await;
@@ -5056,9 +5076,12 @@ async fn audit_v092_solid_009_console_and_oauth_strict_csp_and_no_third_origin_s
         .to_str()
         .unwrap()
         .to_string();
-    assert!(console_html_csp.contains("script-src 'self'"), "got: {console_html_csp}");
-    assert!(!console_html_csp.contains("hello.grexie.com"), "got: {console_html_csp}");
+    assert!(
+        console_html_csp.contains("script-src 'self' https://hello.grexie.com"),
+        "got: {console_html_csp}"
+    );
     assert!(!console_html_csp.contains("p.grexie.com"), "got: {console_html_csp}");
+    assert!(!console_html_csp.contains("evil.example"), "got: {console_html_csp}");
 
     let console_resp = daemon
         .execute_tenant_http("solid.grexie.com", "GET", "/console/")
@@ -5071,9 +5094,12 @@ async fn audit_v092_solid_009_console_and_oauth_strict_csp_and_no_third_origin_s
         .to_str()
         .unwrap()
         .to_string();
-    assert!(console_csp.contains("script-src 'self'"), "got: {console_csp}");
-    assert!(!console_csp.contains("hello.grexie.com"), "got: {console_csp}");
+    assert!(
+        console_csp.contains("script-src 'self' https://hello.grexie.com"),
+        "got: {console_csp}"
+    );
     assert!(!console_csp.contains("p.grexie.com"), "got: {console_csp}");
+    assert!(!console_csp.contains("evil.example"), "got: {console_csp}");
     let console_body = String::from_utf8(
         console_resp
             .into_body()
@@ -5084,7 +5110,7 @@ async fn audit_v092_solid_009_console_and_oauth_strict_csp_and_no_third_origin_s
             .to_vec(),
     )
     .unwrap();
-    assert!(!console_body.contains("hello.grexie.com/support.js"));
+    assert!(console_body.contains("https://hello.grexie.com/support.js"));
     assert!(!console_body.contains("p.grexie.com"));
 
     // Check `/oauth/authorize` serves strict `script-src 'self'` with ZERO third-origin `<script>` tags!

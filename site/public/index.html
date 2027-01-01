@@ -7,7 +7,7 @@
   <meta name="description" content="Deploy portable .solid apps to auto-scaling AWS ECS Fargate ARM64 with precompiled .csolid cold starts, automatic 40-day free Starter trial (no card), prepaid Starter/Pro/Scale packages from $10/yr, BYO S3 solid-storage, Passkey-only org RBAC, and one-click MCP OAuth 2.1." />
   <link rel="canonical" href="https://solid.grexie.com/" />
   <link rel="alternate" type="application/rss+xml" title="Solid Blog" href="https://solid.grexie.com/blog/rss.xml" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20270101e" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d" />
   <meta property="og:type" content="website" />
   <meta property="og:locale" content="en_GB" />
@@ -30,6 +30,7 @@
   <meta name="posthog-app" content="solid-hosted" />
   <script src="/console-guard.js"></script>
   <script src="/posthog.js?v=20261231" defer></script>
+  <script defer src="https://hello.grexie.com/support.js"></script>
 </head>
 <body>
   <header class="nav">
@@ -269,7 +270,7 @@ curl -fsS https://solid.grexie.com/llms.txt</pre>
       <div style="display:flex;justify-content:center;align-items:center;gap:14px;flex-wrap:wrap;margin:28px 0 22px">
         <div class="seg-toggle" role="tablist" aria-label="Billing interval">
           <button type="button" id="interval-year" class="active" data-interval="year">Annual (1+ slot · ~17% off)</button>
-          <button type="button" id="interval-month" data-interval="month">Monthly (5+ slots combined)</button>
+          <button type="button" id="interval-month" data-interval="month">Monthly ($5/mo min)</button>
         </div>
       </div>
 
@@ -373,7 +374,7 @@ curl -fsS https://solid.grexie.com/llms.txt</pre>
         <div class="mix-summary-copy">
           <strong id="mix-summary-title">1 Starter slot · $10 / year</strong>
           <p id="mix-summary-note" class="mix-summary-note">
-            Mix tiers freely (monthly subscriptions require at least 5 combined slots across tiers, e.g. 3 Starter + 2 Pro). Reassign slots between apps at any time for free. Existing legacy Base subscriptions remain honoured until renewal.
+            Mix tiers freely (monthly subscriptions require at least $5/month combined across tiers, e.g. 1 Scale, 2 Pro, 1 Pro + 2 Starter, or 5 Starter). Reassign slots between apps at any time for free. Existing legacy Base subscriptions remain honoured until renewal.
           </p>
           <div class="overage-links">
             Org-wide non-expiring overage packs:
@@ -513,6 +514,6 @@ solid deploy app.solid</pre>
     </div>
   </footer>
 
-  <script src="/hosted.js?v=20270101c"></script>
+  <script src="/hosted.js?v=20270101d"></script>
 </body>
 </html>

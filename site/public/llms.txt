@@ -47,7 +47,7 @@
 - **Starter Package:** $10/year or $1/month per app — 10M fuel/month, 10 MB `solid:db`, 256 MiB egress/month, **1 custom domain** + `*.grexie.dev` HTTPS.
 - **Pro Package:** $30/year or $3/month per app — 50M fuel/month, 50 MB `solid:db`, 1 GiB egress/month, **1 custom domain**, remote `solid-debug`.
 - **Scale Package:** $100/year or $10/month per app — 200M fuel/month, 250 MB `solid:db`, 5 GiB egress/month, **3 custom domains**, remote `solid-debug`.
-- **Flexible Inventory:** Annual purchases start from 1 slot; monthly subscriptions require a minimum of 5 slots combined across tiers (for example 3 Starter + 2 Pro). Slots can be assigned, swapped, or reassigned between apps at any time for free.
+- **Flexible Inventory:** Annual purchases start from 1 slot; monthly subscriptions require a minimum of $5/month combined across tiers (for example 1 Scale, 2 Pro, 1 Pro + 2 Starter, or 5 Starter). Slots can be assigned, swapped, or reassigned between apps at any time for free.
 - **Base (legacy):** No longer sold to new customers. Existing Base subscriptions retain their original terms until the end of their current paid period, when customers choose Starter, Pro, or Scale.
 - **Organisation-Wide Overage Packs:** Non-expiring packs ($5 / $25 / $100 / $500 / $1,000 / $5,000) shared across all paid packaged apps in the organisation.
 - **Pay-As-You-Go:** $0 base subscription; prepaid credits ($10 / $25 / $50 / $100 / $500 / $1,000 / $5,000) metered at $0.0002 / 1M fuel, $0.015 / MiB egress, $0.05 / 1k RCU, $0.25 / 1k WCU, $0.0025 / MB-month `solid:db` storage, $0.15 / month custom domain.

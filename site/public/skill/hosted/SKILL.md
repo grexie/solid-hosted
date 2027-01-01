@@ -41,7 +41,7 @@ Solid Hosted uses **WebAuthn Passkeys exclusively** (no email addresses, no pass
 
 Every new account automatically includes **one free Starter slot for 40 days from sign-up** (no card required, no automatic charge, 7-day post-expiry grace period). There is **no permanent free tier** and **no surprise bills**.
 
-| Package | Annual (1+ slot) | Monthly (5+ slots combined) | Fuel / mo | `solid:db` | Egress / mo | Custom Domains |
+| Package | Annual (1+ slot) | Monthly ($5/mo min combined) | Fuel / mo | `solid:db` | Egress / mo | Custom Domains |
 |---|---|---|---|---|---|---|
 | **Starter (trial)** — 40 days from sign-up | Free | Free | 10M | 10 MB | 256 MiB | **0** (`*.grexie.dev` only) |
 | **Starter** | **$10 / yr** | **$1 / mo** | 10M | 10 MB | 256 MiB | **1** |
@@ -82,7 +82,7 @@ Every new account automatically includes **one free Starter slot for 40 days fro
 | `solid_hosted_add_custom_domain` | `developer` | Attach a custom domain via **Cloudflare for SaaS** (`delegated_dcv`, `http`, or `txt`). Blocked for trial apps; unlocked on paid Starter (1), Pro (1), or Scale (3). |
 | `solid_hosted_manage_users` | `manager` | `list`, `invite`, `reset`, `set_enabled`, `set_role`. |
 | `solid_hosted_debug_metrics` | `viewer` | Fetch live remote `solid-debug` metrics and recent trace events for an app. |
-| `solid_hosted_create_checkout` | `manager` | Generate a Stripe Checkout URL for mixed Starter/Pro/Scale slot quantities (annual 1+ or monthly 5+ combined) or prepaid/overage credit packs. **Never call or purchase without explicit user approval.** |
+| `solid_hosted_create_checkout` | `manager` | Generate a Stripe Checkout URL for mixed Starter/Pro/Scale slot quantities (annual 1+ or monthly $5/mo min combined) or prepaid/overage credit packs. **Never call or purchase without explicit user approval.** |
 | `solid_hosted_list_stacks` | `viewer` | List deployed `solid-stack.yml` stacks, services, virtual networks, S3 volumes, and `grexie.dev` URLs. |
 | `solid_hosted_deploy_stack` | `developer` | Atomically deploy/update a `solid-stack.yml` stack (respects slot limits; cannot exceed the 1-slot trial cap). |
 | `solid_hosted_commit_stack_deploy` | `developer` | Commit a staged stack deploy transaction (`tx_id`). |

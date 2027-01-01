@@ -5706,7 +5706,7 @@ impl SolidDaemon {
     }
 }
 
-fn is_sensitive_console_or_oauth_path(path_and_query: &str) -> bool {
+fn is_console_path(path_and_query: &str) -> bool {
     let path = path_and_query
         .split('?')
         .next()
@@ -5715,17 +5715,29 @@ fn is_sensitive_console_or_oauth_path(path_and_query: &str) -> bool {
     path.eq_ignore_ascii_case("/console")
         || path.eq_ignore_ascii_case("/console.html")
         || path.to_ascii_lowercase().starts_with("/console/")
-        || path.eq_ignore_ascii_case("/oauth/authorize")
+}
+
+fn is_oauth_authorize_path(path_and_query: &str) -> bool {
+    let path = path_and_query
+        .split('?')
+        .next()
+        .unwrap_or(path_and_query)
+        .trim_end_matches('/');
+    path.eq_ignore_ascii_case("/oauth/authorize")
 }
 
 /// Hardens the `Content-Security-Policy` header served on platform hosts (`solid.grexie.com`):
 /// - Always guarantees `frame-ancestors 'none'` and `form-action 'self'`.
-/// - On `/console.html`, `/console/*`, and `/oauth/authorize` (`SOLID-009`), enforces strict
-///   `script-src 'self'` (stripping ALL third-origin script allowances including
-///   `https://hello.grexie.com` and `https://p.grexie.com`, removing any `script-src-elem`,
-///   and keeping `connect-src 'self'` clean with zero third-origin telemetry/support scripts).
+/// - On `/oauth/authorize` (`SOLID-009`), enforces strict `script-src 'self'` (stripping ALL
+///   third-origin script allowances including `https://hello.grexie.com` and `https://p.grexie.com`,
+///   and keeping `connect-src 'self'` clean with zero external scripts).
+/// - On `/console.html` and `/console/*`, strictly blocks analytics (`p.grexie.com`) and arbitrary
+///   third-party origins while allowing first-party Grexie Support (`https://hello.grexie.com` /
+///   `wss://hello.grexie.com`) for the live support chat widget.
 pub fn harden_platform_csp(raw_csp: &str, path_and_query: &str) -> String {
-    if !is_sensitive_console_or_oauth_path(path_and_query) {
+    let is_oauth = is_oauth_authorize_path(path_and_query);
+    let is_console = !is_oauth && is_console_path(path_and_query);
+    if !is_oauth && !is_console {
         return ensure_platform_csp_directives(raw_csp);
     }
 
@@ -5744,18 +5756,23 @@ pub fn harden_platform_csp(raw_csp: &str, path_and_query: &str) -> String {
         if name == "script-src" || name == "script-src-elem" || name == "script-src-attr" {
             continue;
         }
-        if name == "connect-src" {
-            let filtered: Vec<&str> = val
+        if name == "style-src" && is_console {
+            let mut tokens: Vec<String> = vec!["'self'".to_string()];
+            if val
                 .split_whitespace()
-                .filter(|tok| {
-                    let lower = tok.to_ascii_lowercase();
-                    !lower.contains("p.grexie.com") && !lower.contains("hello.grexie.com")
-                })
-                .collect();
-            let clean_val = if filtered.is_empty() {
-                "'self'".to_string()
+                .any(|t| t.eq_ignore_ascii_case("'unsafe-inline'"))
+            {
+                tokens.push("'unsafe-inline'".to_string());
+            }
+            tokens.push("https://hello.grexie.com".to_string());
+            directives.push((name, tokens.join(" ")));
+            continue;
+        }
+        if name == "connect-src" {
+            let clean_val = if is_console {
+                "'self' https://hello.grexie.com wss://hello.grexie.com".to_string()
             } else {
-                filtered.join(" ")
+                "'self'".to_string()
             };
             directives.push((name, clean_val));
             continue;
@@ -5763,9 +5780,28 @@ pub fn harden_platform_csp(raw_csp: &str, path_and_query: &str) -> String {
         directives.push((name, val));
     }
 
-    directives.push(("script-src".to_string(), "'self'".to_string()));
-    if !directives.iter().any(|(k, _)| k == "connect-src") {
-        directives.push(("connect-src".to_string(), "'self'".to_string()));
+    if is_console {
+        directives.push((
+            "script-src".to_string(),
+            "'self' https://hello.grexie.com".to_string(),
+        ));
+        if !directives.iter().any(|(k, _)| k == "style-src") {
+            directives.push((
+                "style-src".to_string(),
+                "'self' 'unsafe-inline' https://hello.grexie.com".to_string(),
+            ));
+        }
+        if !directives.iter().any(|(k, _)| k == "connect-src") {
+            directives.push((
+                "connect-src".to_string(),
+                "'self' https://hello.grexie.com wss://hello.grexie.com".to_string(),
+            ));
+        }
+    } else {
+        directives.push(("script-src".to_string(), "'self'".to_string()));
+        if !directives.iter().any(|(k, _)| k == "connect-src") {
+            directives.push(("connect-src".to_string(), "'self'".to_string()));
+        }
     }
     if !directives.iter().any(|(k, _)| k == "object-src") {
         directives.push(("object-src".to_string(), "'none'".to_string()));

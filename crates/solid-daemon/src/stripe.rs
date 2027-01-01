@@ -1,6 +1,6 @@
 //! Stripe Billing Integration for `solid-hosted`:
 //! - Mixed Multi-Tier Package Slot Checkout (`Starter` $10/yr or $1/mo, `Pro` $30/yr or $3/mo,
-//!   `Scale` $100/yr or $10/mo; annual min 1 slot, monthly min 5 slots combined across tiers)
+//!   `Scale` $100/yr or $10/mo; annual min 1 slot, monthly min $5/month combined across tiers)
 //! - Disables new purchases of legacy Base Package (`base_apps`) while honouring existing
 //!   `BaseLegacy` renewals via webhooks
 //! - Prorated immediate slot upgrades & scheduled period-end downgrades / cancellations
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use solid_hosted_common::{
     PackageSlotRecord, PackageTier, SlotInterval, BASE_APP_MONTHLY_USD_CENTS, MICROCENTS_PER_USD,
-    PACKAGE_ANNUAL_MIN_SLOTS, PACKAGE_MONTHLY_MIN_SLOTS, SECONDS_PER_DAY,
+    PACKAGE_ANNUAL_MIN_SLOTS, PACKAGE_MONTHLY_MIN_USD_CENTS, SECONDS_PER_DAY,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -57,7 +57,7 @@ pub struct CheckoutRequest {
     /// Single-tier quantity shorthand (`1..=500`).
     #[serde(default = "default_one")]
     pub app_count: u32,
-    /// `"year"` (default, min 1 total slot) or `"month"` (min 5 total slots combined across tiers).
+    /// `"year"` (default, min 1 total slot) or `"month"` (min $5/month combined across tiers).
     #[serde(default = "default_year")]
     pub interval: String,
     /// Dollar amount (`5..=10000`) for prepaid credit top-up (`kind == "credits"`).
@@ -231,17 +231,21 @@ pub fn validate_checkout_request(req: &CheckoutRequest) -> std::result::Result<O
                     "Total package slots must be between 1 and {MAX_CHECKOUT_SLOTS}."
                 ));
             }
-            if interval == SlotInterval::Month && total_slots < PACKAGE_MONTHLY_MIN_SLOTS {
-                return Err(format!(
-                    "Monthly billing requires a minimum of {PACKAGE_MONTHLY_MIN_SLOTS} total package slots combined across Starter, Pro and Scale (you selected {total_slots}). Choose annual billing (minimum {PACKAGE_ANNUAL_MIN_SLOTS} slot) for fewer than {PACKAGE_MONTHLY_MIN_SLOTS} slots."
-                ));
-            }
 
             let items: Vec<(PackageTier, u32)> = merged.into_values().collect();
             let total_cents: u64 = items
                 .iter()
                 .map(|(tier, qty)| (*qty as u64).saturating_mul(tier.unit_price_cents(interval)))
                 .sum();
+
+            if interval == SlotInterval::Month && total_cents < PACKAGE_MONTHLY_MIN_USD_CENTS {
+                let min_usd = PACKAGE_MONTHLY_MIN_USD_CENTS / 100;
+                let cur_usd = total_cents as f64 / 100.0;
+                return Err(format!(
+                    "Monthly billing requires a minimum of ${min_usd}/month combined across Starter, Pro and Scale (you selected ${cur_usd:.2}/month across {total_slots} {}). Add more slots (e.g. 1 Scale, 2 Pro, 1 Pro + 2 Starter, or 5 Starter) or choose annual billing (minimum {PACKAGE_ANNUAL_MIN_SLOTS} slot).",
+                    if total_slots == 1 { "slot" } else { "slots" }
+                ));
+            }
 
             let assign_tenant_id = req
                 .assign_tenant_id
@@ -824,9 +828,10 @@ pub fn parse_stripe_webhook_action(raw_body: &[u8]) -> Result<Option<StripeWebho
                         );
                         items.push((tier, it.quantity));
                     }
-                    if interval == SlotInterval::Month && total_slots < PACKAGE_MONTHLY_MIN_SLOTS {
+                    if interval == SlotInterval::Month && expected_cents < PACKAGE_MONTHLY_MIN_USD_CENTS {
                         bail!(
-                            "Stripe monthly packages event below minimum {PACKAGE_MONTHLY_MIN_SLOTS} slots"
+                            "Stripe monthly packages event below minimum ${}/month combined ({expected_cents}c)",
+                            PACKAGE_MONTHLY_MIN_USD_CENTS / 100
                         );
                     }
                     if let Some(total_cents) = amount_total_cents {

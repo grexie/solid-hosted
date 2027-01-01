@@ -41,7 +41,8 @@ pub const PRO_MONTHLY_USD_CENTS: u64 = 300; // $3 / month
 pub const SCALE_ANNUAL_USD_CENTS: u64 = 10_000; // $100 / year
 pub const SCALE_MONTHLY_USD_CENTS: u64 = 1_000; // $10 / month
 pub const PACKAGE_ANNUAL_MIN_SLOTS: u32 = 1;
-pub const PACKAGE_MONTHLY_MIN_SLOTS: u32 = 5; // Minimum 5 total slots combined across tiers
+pub const PACKAGE_MONTHLY_MIN_USD_CENTS: u64 = 500; // Minimum $5/month combined across tiers
+pub const PACKAGE_MONTHLY_MIN_SLOTS: u32 = 1; // Legacy alias; monthly minimum is enforced by $5/mo combined value
 
 pub const DEFAULT_TRIAL_DURATION_DAYS: u64 = 40;
 pub const DEFAULT_TRIAL_GRACE_DAYS: u64 = 7;
@@ -1316,6 +1317,7 @@ pub struct PricingCatalog {
     pub currency: String,
     pub stripe_configured: bool,
     pub annual_min_slots: u32,
+    pub monthly_min_usd_combined: f64,
     pub monthly_min_slots_combined: u32,
     pub trial: TrialCatalogInfo,
     pub packages: Vec<PackageCatalogEntry>,
@@ -1376,6 +1378,7 @@ impl PricingCatalog {
             currency: "usd".to_string(),
             stripe_configured,
             annual_min_slots: PACKAGE_ANNUAL_MIN_SLOTS,
+            monthly_min_usd_combined: PACKAGE_MONTHLY_MIN_USD_CENTS as f64 / 100.0,
             monthly_min_slots_combined: PACKAGE_MONTHLY_MIN_SLOTS,
             trial: TrialCatalogInfo {
                 enabled: !trial_cfg.require_card,

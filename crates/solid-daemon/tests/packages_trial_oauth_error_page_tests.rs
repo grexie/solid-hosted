@@ -2,7 +2,7 @@
 //! 1. Automatic 40-day Starter free trial, day-30 period reset, day-40 grace, day-47 purge,
 //!    anti-duplicate-trial & IP/global abuse limits, pre-launch account preservation.
 //! 2. Prepaid Starter / Pro / Scale package slot inventory, mixed Stripe checkout (annual min 1,
-//!    monthly min 5 combined across tiers), disabling new Base purchases, legacy Base preservation,
+//!    monthly min $5/month combined across tiers), disabling new Base purchases, legacy Base preservation,
 //!    assign/reassign/swap/unassign, anti-reset usage tracking, prorated upgrade, scheduled
 //!    downgrade, org fallback (`hard_stop` vs `payg_credits`), in-place upgrades, and stack slot counting.
 //! 3. Custom-domain enforcement across REST, MCP, stacks, and request-path (trial = 0, Starter = 1,
@@ -399,8 +399,8 @@ async fn starter_pro_scale_slots_stripe_checkout_base_rejection_assign_swap_anti
     let trial_slot_id = body["org"]["trial"]["slot_id"].as_str().unwrap().to_string();
     let trial_orig_expiry = body["org"]["trial"]["paid_through_epoch_s"].as_u64().unwrap();
 
-    // 1. Checkout validation: reject legacy `base_apps` (HTTP 400), reject monthly < 5 combined (HTTP 400),
-    //    accept monthly 5 combined (3 Starter + 2 Pro -> hits 503 only because Stripe secret key is unset, not 400!).
+    // 1. Checkout validation: reject legacy `base_apps` (HTTP 400), reject monthly < $5/mo combined (HTTP 400),
+    //    accept monthly >= $5/mo combined (2 Starter + 1 Pro = $5/mo, and 1 Scale = $10/mo -> hits 503 only because Stripe secret key is unset, not 400!).
     let base_rej = api::maybe_handle_platform_route(
         &daemon,
         &hyper::Method::POST,
@@ -414,28 +414,41 @@ async fn starter_pro_scale_slots_stripe_checkout_base_rejection_assign_swap_anti
     let base_err = resp_json(base_rej).await;
     assert!(base_err["error"].as_str().unwrap().contains("packages"));
 
-    let monthly_4 = api::maybe_handle_platform_route(
+    // 1 Starter ($1) + 1 Pro ($3) = $4/mo < $5/mo minimum -> HTTP 400
+    let monthly_4usd = api::maybe_handle_platform_route(
         &daemon,
         &hyper::Method::POST,
         "/api/billing/checkout",
         &cookie_csrf_headers(&sess),
-        Bytes::from(r#"{"kind":"packages","interval":"month","items":[{"tier":"starter","quantity":2},{"tier":"pro","quantity":2}]}"#),
+        Bytes::from(r#"{"kind":"packages","interval":"month","items":[{"tier":"starter","quantity":1},{"tier":"pro","quantity":1}]}"#),
     )
     .await
     .unwrap();
-    assert_eq!(monthly_4.status(), 400);
+    assert_eq!(monthly_4usd.status(), 400);
 
-    let monthly_5 = api::maybe_handle_platform_route(
+    // 2 Starter ($2) + 1 Pro ($3) = $5/mo -> passes validation (503 only because live Stripe key is unset)!
+    let monthly_5usd = api::maybe_handle_platform_route(
         &daemon,
         &hyper::Method::POST,
         "/api/billing/checkout",
         &cookie_csrf_headers(&sess),
-        Bytes::from(r#"{"kind":"packages","interval":"month","items":[{"tier":"starter","quantity":3},{"tier":"pro","quantity":2}]}"#),
+        Bytes::from(r#"{"kind":"packages","interval":"month","items":[{"tier":"starter","quantity":2},{"tier":"pro","quantity":1}]}"#),
     )
     .await
     .unwrap();
-    // Validation passed (503 only because live Stripe key isn't configured in unit test)!
-    assert_eq!(monthly_5.status(), 503);
+    assert_eq!(monthly_5usd.status(), 503);
+
+    // 1 Scale ($10/mo) -> passes validation (503 only because live Stripe key is unset)!
+    let monthly_scale = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::POST,
+        "/api/billing/checkout",
+        &cookie_csrf_headers(&sess),
+        Bytes::from(r#"{"kind":"packages","interval":"month","items":[{"tier":"scale","quantity":1}]}"#),
+    )
+    .await
+    .unwrap();
+    assert_eq!(monthly_scale.status(), 503);
 
     // 2. Create a trial app & simulate it stopped in grace period before purchasing paid slots via Stripe webhook.
     let app1_resp = api::maybe_handle_platform_route(

@@ -64,7 +64,7 @@
     let pr = clampQty(qtyPro);
     let sc = clampQty(qtyScale);
     const totalSlots = s + pr + sc;
-    const minSlots = interval === "month" ? 5 : 1;
+    const minMonthlyUsd = 5;
     const totalCost = s * p.starter + pr * p.pro + sc * p.scale;
 
     const parts = [];
@@ -86,13 +86,14 @@
       summaryTitle.textContent = `${parts.join(" + ")} (${totalSlots} ${totalSlots === 1 ? "slot" : "slots"}) · ${fmtUsd(totalCost)} / ${period}`;
     }
 
-    if (totalSlots < minSlots) {
+    if (interval === "month" && totalCost < minMonthlyUsd) {
+      const remaining = minMonthlyUsd - totalCost;
       if (summaryNote) {
-        summaryNote.textContent = `Monthly subscriptions require at least 5 combined slots across tiers (currently ${totalSlots} / 5). Add ${5 - totalSlots} more slot${5 - totalSlots === 1 ? "" : "s"} or switch to Annual billing (from 1 slot).`;
+        summaryNote.textContent = `Monthly subscriptions require at least $5/month combined across tiers (currently ${fmtUsd(totalCost)} / $5). Add ${fmtUsd(remaining)}/month more (e.g. 1 Scale, 2 Pro, 1 Pro + 2 Starter, or 5 Starter) or switch to Annual billing (from 1 slot).`;
         summaryNote.style.color = "#9a5b00";
       }
       if (packagesCta) {
-        packagesCta.textContent = `Add ${5 - totalSlots} more for Monthly (or pick Annual)`;
+        packagesCta.textContent = `Add ${fmtUsd(remaining)}/mo more for Monthly (or pick Annual)`;
         packagesCta.href = `/console/?checkout=packages&interval=year&starter=${s}&pro=${pr}&scale=${sc}`;
       }
     } else {

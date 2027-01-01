@@ -259,18 +259,27 @@
     });
   }
 
+  const TIER_ORDER = ["trial_starter", "starter", "pro", "scale", "base_legacy"];
+
+  function slotAssignedApp(s) {
+    return s?.assigned_app_id || s?.assigned_tenant_id || null;
+  }
+
+  function slotExpiryEpoch(s) {
+    return s?.paid_through_epoch_s || s?.expires_at_epoch_s || 0;
+  }
+
   function buildPackageOptionsHtml(app) {
     const slots = state.billing?.slots || state.me?.org?.package_slots || [];
     const activeSlots = slots.filter((s) => s.status === "active" || s.status === "grace");
     const curSlotId = app.assigned_slot_id || "";
+    const curSlot = curSlotId ? activeSlots.find((s) => s.slot_id === curSlotId) : null;
+    const curTier = curSlot?.tier || app.assigned_package_tier || "";
 
     const opts = [];
     if (curSlotId) {
-      const curSlot = activeSlots.find((s) => s.slot_id === curSlotId);
-      const curLabel = curSlot
-        ? `${TIER_LABEL[curSlot.tier] || curSlot.tier} (${curSlot.slot_id.slice(0, 8)})`
-        : `${TIER_LABEL[app.assigned_package_tier] || app.assigned_package_tier || "Assigned"}`;
-      opts.push(`<option value="slot:${escapeHtml(curSlotId)}" selected>${escapeHtml(curLabel)}</option>`);
+      const curLabel = TIER_LABEL[curTier] || curTier || "Assigned";
+      opts.push(`<option value="current" selected>${escapeHtml(curLabel)}</option>`);
     } else {
       const fb = state.billing?.apps_without_package || state.me?.org?.apps_without_package || "hard_stop";
       opts.push(
@@ -278,19 +287,32 @@
       );
     }
 
-    // Free slots available for assignment
-    activeSlots
-      .filter((s) => !s.assigned_tenant_id && s.slot_id !== curSlotId)
-      .forEach((s) => {
-        const exp = s.expires_at_epoch_s ? ` · exp ${fmtDate(s.expires_at_epoch_s)}` : "";
-        opts.push(
-          `<option value="slot:${escapeHtml(s.slot_id)}">Assign ${escapeHtml(TIER_LABEL[s.tier] || s.tier)} (${escapeHtml(s.slot_id.slice(0, 8))}${escapeHtml(exp)})</option>`
-        );
-      });
+    // Group unassigned active slots by tier (compressed to one option per tier; allocated opportunistically on the server)
+    const freeByTier = {};
+    for (const s of activeSlots) {
+      if (s.status !== "active") continue;
+      if (slotAssignedApp(s) || s.slot_id === curSlotId) continue;
+      freeByTier[s.tier] = (freeByTier[s.tier] || 0) + 1;
+    }
 
-    // Swap options with other apps that have slots
+    for (const tier of TIER_ORDER) {
+      const count = freeByTier[tier] || 0;
+      if (!count) continue;
+      if (curSlotId && curTier === tier) continue;
+      const label = TIER_LABEL[tier] || tier;
+      opts.push(
+        `<option value="tier:${escapeHtml(tier)}">Assign ${escapeHtml(label)} (${count} free)</option>`
+      );
+    }
+
+    // Offer swap options only when another app holds a tier that has no free slots available
     state.apps
-      .filter((other) => other.app_id !== app.app_id && other.assigned_slot_id)
+      .filter((other) => {
+        if (other.app_id === app.app_id || !other.assigned_slot_id) return false;
+        const otherTier = other.assigned_package_tier || "";
+        if (otherTier && otherTier === curTier) return false;
+        return !freeByTier[otherTier];
+      })
       .forEach((other) => {
         const label = TIER_LABEL[other.assigned_package_tier] || other.assigned_package_tier || "slot";
         opts.push(
@@ -420,13 +442,16 @@
       sel.addEventListener("change", async () => {
         const appId = sel.getAttribute("data-app-pkg");
         const val = sel.value;
+        if (val === "current") return;
         if (val === "buy") {
           switchTab("billing");
           await refreshAll();
           return;
         }
         let payload = {};
-        if (val.startsWith("slot:")) {
+        if (val.startsWith("tier:")) {
+          payload = { tier: val.slice(5) };
+        } else if (val.startsWith("slot:")) {
           payload = { slot_id: val.slice(5) };
         } else if (val.startsWith("swap:")) {
           payload = { swap_with_app_id: val.slice(5) };
@@ -494,14 +519,13 @@
     for (const s of slots) {
       if (!byTier[s.tier]) byTier[s.tier] = { total: 0, assigned: 0, available: 0 };
       byTier[s.tier].total += 1;
-      if (s.assigned_tenant_id) byTier[s.tier].assigned += 1;
+      if (slotAssignedApp(s)) byTier[s.tier].assigned += 1;
       else if (s.status === "active") byTier[s.tier].available += 1;
     }
 
     const sumEl = $("inventory-summary");
     if (sumEl) {
-      const order = ["trial_starter", "starter", "pro", "scale", "base_legacy"];
-      const cards = order
+      const cards = TIER_ORDER
         .filter((t) => byTier[t])
         .map((t) => {
           const c = byTier[t];
@@ -518,27 +542,86 @@
     const tbody = $("slots-tbody");
     if (tbody) {
       if (!slots.length) {
-        tbody.innerHTML = `<tr><td colspan="5" style="color:var(--ink-secondary)">No active package slots. Purchase Starter, Pro, or Scale slots below.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="4" style="color:var(--ink-secondary)">No active package slots. Purchase Starter, Pro, or Scale slots below.</td></tr>`;
       } else {
-        tbody.innerHTML = slots
-          .map((s) => {
-            const label = TIER_LABEL[s.tier] || s.tier;
-            const assigned = s.assigned_tenant_id
-              ? `<code>${escapeHtml(formatAppDisplayName(s.assigned_tenant_id))}</code>`
-              : `<span style="color:#1f8a3c;font-weight:600">Available</span>`;
-            const intervalStr = s.tier === "trial_starter" ? "40-day trial" : (s.interval || "annual");
-            const expStr = s.expires_at_epoch_s ? fmtDate(s.expires_at_epoch_s) : "—";
-            const fuelM = ((s.period_fuel_consumed || 0) / 1_000_000).toFixed(2);
-            const egMiB = ((s.period_egress_bytes || 0) / (1024 * 1024)).toFixed(1);
-            return `<tr>
-              <td><code>${escapeHtml((s.slot_id || "").slice(0, 10))}</code></td>
-              <td><strong>${escapeHtml(label)}</strong></td>
-              <td><span class="badge ${s.status === "active" ? "badge-public" : "badge-pending"}">${escapeHtml(s.status || "active")}</span> ${assigned}</td>
-              <td>${escapeHtml(intervalStr)} · exp ${escapeHtml(expStr)}</td>
-              <td>${fuelM}M fuel · ${egMiB} MiB egress</td>
-            </tr>`;
-          })
-          .join("");
+        const rows = [];
+
+        // 1. Taken (assigned) slots — one row per assigned app
+        const takenSlots = slots
+          .filter((s) => Boolean(slotAssignedApp(s)))
+          .sort((a, b) => {
+            const ta = TIER_ORDER.indexOf(a.tier);
+            const tb = TIER_ORDER.indexOf(b.tier);
+            if (ta !== tb) return (ta === -1 ? 99 : ta) - (tb === -1 ? 99 : tb);
+            return formatAppDisplayName(slotAssignedApp(a)).localeCompare(
+              formatAppDisplayName(slotAssignedApp(b))
+            );
+          });
+
+        for (const s of takenSlots) {
+          const label = TIER_LABEL[s.tier] || s.tier;
+          const appName = formatAppDisplayName(slotAssignedApp(s));
+          const intervalStr = s.tier === "trial_starter" ? "40-day trial" : (s.interval || "annual");
+          const expEpoch = slotExpiryEpoch(s);
+          const expStr = expEpoch ? fmtDate(expEpoch) : "—";
+          const fuelM = ((s.period_fuel_consumed || 0) / 1_000_000).toFixed(2);
+          const egMiB = ((s.period_egress_bytes || 0) / (1024 * 1024)).toFixed(1);
+          rows.push(`<tr>
+            <td><strong>${escapeHtml(label)}</strong></td>
+            <td><span class="badge ${s.status === "active" ? "badge-public" : "badge-pending"}">${escapeHtml(s.status || "active")}</span> <code>${escapeHtml(appName)}</code></td>
+            <td>${escapeHtml(intervalStr)} · exp ${escapeHtml(expStr)}</td>
+            <td>${fuelM}M fuel · ${egMiB} MiB egress</td>
+          </tr>`);
+        }
+
+        // 2. Free (unassigned) slots — compressed into one summary row per tier
+        const freeGroups = {};
+        for (const s of slots) {
+          if (slotAssignedApp(s)) continue;
+          const key = s.tier || "starter";
+          if (!freeGroups[key]) freeGroups[key] = [];
+          freeGroups[key].push(s);
+        }
+
+        const freeTiers = [
+          ...TIER_ORDER.filter((t) => freeGroups[t]?.length),
+          ...Object.keys(freeGroups).filter((t) => !TIER_ORDER.includes(t)),
+        ];
+
+        for (const tier of freeTiers) {
+          const grp = freeGroups[tier];
+          const label = TIER_LABEL[tier] || tier;
+          const activeCount = grp.filter((s) => s.status === "active").length;
+          const count = grp.length;
+          const intervals = Array.from(
+            new Set(grp.map((s) => (tier === "trial_starter" ? "40-day trial" : (s.interval || "annual"))))
+          );
+          const intervalStr = intervals.length === 1 ? intervals[0] : "mixed";
+          const expiries = grp.map(slotExpiryEpoch).filter((e) => e > 0);
+          const earliestExp = expiries.length ? Math.min(...expiries) : 0;
+          const latestExp = expiries.length ? Math.max(...expiries) : 0;
+          const expStr = !earliestExp
+            ? "—"
+            : earliestExp === latestExp
+              ? `exp ${fmtDate(earliestExp)}`
+              : `next exp ${fmtDate(earliestExp)}`;
+          const totalFuelM = (
+            grp.reduce((acc, s) => acc + (s.period_fuel_consumed || 0), 0) / 1_000_000
+          ).toFixed(2);
+          const totalEgMiB = (
+            grp.reduce((acc, s) => acc + (s.period_egress_bytes || 0), 0) / (1024 * 1024)
+          ).toFixed(1);
+          const statusBadge = activeCount > 0 ? "badge-public" : "badge-pending";
+          const statusText = activeCount > 0 ? "active" : (grp[0]?.status || "grace");
+          rows.push(`<tr>
+            <td><strong>${escapeHtml(label)}</strong></td>
+            <td><span class="badge ${statusBadge}">${escapeHtml(statusText)}</span> <span style="color:#1f8a3c;font-weight:600">${count} ${count === 1 ? "slot" : "slots"} available</span> <span style="color:var(--ink-secondary);font-size:12px">· auto-allocated</span></td>
+            <td>${escapeHtml(intervalStr)} · ${escapeHtml(expStr)}</td>
+            <td>${totalFuelM}M fuel · ${totalEgMiB} MiB egress</td>
+          </tr>`);
+        }
+
+        tbody.innerHTML = rows.join("");
       }
     }
 
@@ -761,7 +844,7 @@
 
       const slots = billingResp?.slots || state.me.org.package_slots || [];
       const activeSlots = slots.filter((s) => s.status === "active");
-      const assignedCount = activeSlots.filter((s) => s.assigned_tenant_id).length;
+      const assignedCount = activeSlots.filter((s) => Boolean(slotAssignedApp(s))).length;
       $("stat-slots").textContent = `${assignedCount} / ${activeSlots.length}`;
 
       const prepaidNum = parseFloat(state.me.org.prepaid_usd || "0");
@@ -1043,7 +1126,11 @@
     if ($("bill-pkg-total")) $("bill-pkg-total").textContent = fmtUsdInt(totalUsd);
     if ($("bill-pkg-unit")) $("bill-pkg-unit").textContent = `/ ${period} · ${totalSlots} ${totalSlots === 1 ? "slot" : "slots"}`;
     if ($("btn-checkout-packages")) {
-      $("btn-checkout-packages").textContent = `Checkout ${fmtUsdInt(totalUsd)} / ${period}`;
+      if (billInterval === "month" && totalSlots > 0 && totalUsd < 5) {
+        $("btn-checkout-packages").textContent = `Add ${fmtUsdInt(5 - totalUsd)}/mo more ($5/mo min)`;
+      } else {
+        $("btn-checkout-packages").textContent = `Checkout ${fmtUsdInt(totalUsd)} / ${period}`;
+      }
     }
     document.querySelectorAll("[data-bill-interval]").forEach((b) => {
       b.classList.toggle("active", b.getAttribute("data-bill-interval") === billInterval);
@@ -1170,10 +1257,12 @@
     if (s > 0) items.push({ tier: "starter", quantity: s });
     if (pr > 0) items.push({ tier: "pro", quantity: pr });
     if (sc > 0) items.push({ tier: "scale", quantity: sc });
+    const p = TIER_PRICES[billInterval] || TIER_PRICES.year;
     const total = s + pr + sc;
+    const totalUsd = s * p.starter + pr * p.pro + sc * p.scale;
     if (total === 0) return toast("Select at least 1 package slot.", true);
-    if (billInterval === "month" && total < 5) {
-      return toast("Monthly subscriptions require at least 5 combined slots across tiers (e.g. 3 Starter + 2 Pro).", true);
+    if (billInterval === "month" && totalUsd < 5) {
+      return toast("Monthly subscriptions require at least $5/month combined across tiers (e.g. 1 Scale, 2 Pro, 1 Pro + 2 Starter, or 5 Starter).", true);
     }
     startCheckout({ kind: "packages", interval: billInterval, items });
   });

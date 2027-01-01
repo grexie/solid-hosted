@@ -1409,7 +1409,7 @@ fn tool_definitions() -> serde_json::Value {
         },
         {
             "name": "solid_hosted_create_checkout",
-            "description": "Create a Stripe Checkout URL to purchase Starter ($10/yr or $1/mo), Pro ($30/yr or $3/mo) or Scale ($100/yr or $10/mo) package slots (annual min 1 slot; monthly min 5 slots combined across tiers) or prepaid overage/Pay-As-You-Go credit packs.",
+            "description": "Create a Stripe Checkout URL to purchase Starter ($10/yr or $1/mo), Pro ($30/yr or $3/mo) or Scale ($100/yr or $10/mo) package slots (annual min 1 slot; monthly min $5/month combined across tiers) or prepaid overage/Pay-As-You-Go credit packs.",
             "inputSchema": {
                 "type": "object",
                 "required": ["kind"],

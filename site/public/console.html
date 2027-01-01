@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Passkey Console — Solid Hosted</title>
   <link rel="alternate" type="application/rss+xml" title="Solid Blog" href="https://solid.grexie.com/blog/rss.xml" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20270101e" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d" />
   <meta property="og:type" content="website" />
   <meta property="og:locale" content="en_GB" />
@@ -21,6 +21,7 @@
   <link rel="stylesheet" href="/styles.css?v=20270101c" />
   <link rel="stylesheet" href="/hosted.css?v=20270101c" />
   <script src="/console-guard.js"></script>
+  <script defer src="https://hello.grexie.com/support.js"></script>
 </head>
 <body>
   <header class="nav">
@@ -388,7 +389,7 @@
 
           <div class="table-wrap">
             <table class="table-list">
-              <thead><tr><th>Slot</th><th>Tier</th><th>Status &amp; Assignment</th><th>Interval &amp; Expiry</th><th>Period Usage</th></tr></thead>
+              <thead><tr><th>Tier</th><th>Status &amp; Assignment</th><th>Interval &amp; Expiry</th><th>Period Usage</th></tr></thead>
               <tbody id="slots-tbody"></tbody>
             </table>
           </div>
@@ -404,7 +405,7 @@
               </div>
               <div class="seg-toggle" role="tablist" aria-label="Billing interval">
                 <button type="button" class="active" data-bill-interval="year">Annual (1+ min)</button>
-                <button type="button" data-bill-interval="month">Monthly (5+ combined)</button>
+                <button type="button" data-bill-interval="month">Monthly ($5/mo min)</button>
               </div>
             </div>
 
@@ -523,6 +524,6 @@
   </main>
 
   <div id="toast" class="toast hidden ph-no-capture" data-pii="true"></div>
-  <script src="/console.js?v=20270101c"></script>
+  <script src="/console.js?v=20270101e"></script>
 </body>
 </html>
