@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! `solid-daemon` — Multi-tenant AWS ECS Fargate ARM64 host daemon for `solid-hosted`.
 //!
 //! Features:
@@ -463,6 +464,7 @@ pub struct SolidDaemon {
     pub oauth: oauth::OAuthStore,
     pub stripe: stripe::StripeClient,
     pub ws_hub: ws::WsHub,
+    pub health_events: health_sidecar::HealthEventHub,
     pub replica_id: String,
     ephemeral_cwasm_hmac_key: String,
     pub(crate) target_triple: String,
@@ -549,6 +551,7 @@ impl SolidDaemon {
             oauth: oauth::OAuthStore::new(),
             stripe: stripe::StripeClient::from_env(),
             ws_hub,
+            health_events: health_sidecar::HealthEventHub::new(),
             replica_id: replica_id.clone(),
             ephemeral_cwasm_hmac_key,
             target_triple: current_target_triple(),
@@ -5146,12 +5149,17 @@ impl SolidDaemon {
             egress_fallback
         };
         // Always wrap with tenant-scoped `WsControlTunnel` so apps can query & push on their own
-        // key-filtered active WebSockets via `http://solid-ws.internal/v1/*` even with egress disabled.
-        let net_policy = NetPolicy::Tunnel(Arc::new(ws::WsControlTunnel::new(
-            rec.tenant_id.clone(),
-            self.ws_hub.clone(),
-            inner_tunnel,
-        )));
+        // key-filtered active WebSockets via `http://solid-ws.internal/v1/*` and (when opted in)
+        // connect to `ws://health.solid.internal/` / `http://health.solid.internal/*`, while
+        // keeping `inner_tunnel` (stack vnet + optional `BastionEgressTunnel`) intact for external services.
+        let net_policy = NetPolicy::Tunnel(Arc::new(
+            ws::WsControlTunnel::new(rec.tenant_id.clone(), self.ws_hub.clone(), inner_tunnel)
+                .with_health_stream(
+                    self.clone(),
+                    rec.owner_account_id.clone(),
+                    rec.enable_health_ws_endpoint,
+                ),
+        ));
 
         // Combine embedded read-only bundle mounts + platform S3 stack volumes + BYO S3 `solid-storage` mounts!
         let mut all_mounts = release.mounts.clone();
@@ -5669,6 +5677,25 @@ impl SolidDaemon {
             else {
                 return json_resp(413, r#"{"error":"internal ws payload too large"}"#);
             };
+            if path == "/v1/internal/ws/health-event" && method == hyper::Method::POST {
+                let query = pq.split_once('?').map(|(_, q)| q).unwrap_or("");
+                let mut org_id = String::new();
+                for pair in query.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if k == "org_id" {
+                            org_id = v.to_string();
+                        }
+                    }
+                }
+                if org_id.is_empty() {
+                    return json_resp(400, r#"{"error":"missing org_id"}"#);
+                }
+                let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
+                    return json_resp(400, r#"{"error":"invalid health event JSON"}"#);
+                };
+                health_sidecar::deliver_health_event_locally(self, &org_id, &payload);
+                return json_resp(200, r#"{"delivered":true}"#);
+            }
             let (st, resp_bytes) = self
                 .ws_hub
                 .handle_internal_ws_mesh_http(method.as_str(), &pq, body_bytes)

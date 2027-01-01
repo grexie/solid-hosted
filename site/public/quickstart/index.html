@@ -327,6 +327,7 @@
 
           <div class="qs-tabs" role="tablist" aria-label="Operating system and architecture">
             <button class="qs-tab is-active" type="button" role="tab" aria-selected="true" data-platform-tab="darwin-arm64">macOS Apple silicon</button>
+            <button class="qs-tab" type="button" role="tab" aria-selected="false" data-platform-tab="darwin-amd64">macOS Intel</button>
             <button class="qs-tab" type="button" role="tab" aria-selected="false" data-platform-tab="linux-arm64">Linux arm64</button>
             <button class="qs-tab" type="button" role="tab" aria-selected="false" data-platform-tab="linux-amd64">Linux x86_64</button>
             <button class="qs-tab" type="button" role="tab" aria-selected="false" data-platform-tab="source">Build from source</button>
@@ -547,7 +548,7 @@ Hello from Solid!</code></pre>
               <button class="qs-done-toggle" type="button" data-step-toggle="docker-aot" aria-pressed="false">Mark done</button>
             </div>
             <p>
-              Solid separates portable artefacts from ahead-of-time native executables: <code>app.solid</code> is a portable WASI Preview 2 component; adding <code>--precompile</code> embeds ahead-of-time compiled native machine code (<code>.cwasm</code>) for the target CPU architecture; and <code>solid pkg app.solid -o dist/solid-app --sign-key …</code> wraps it into a <strong>signed stub + trailer self-booting executable</strong> that deserialises the precompiled native code at startup with zero JIT overhead and verifies its Ed25519 signature when <code>SOLID_TRUSTED_KEY</code> is set.
+              Solid separates portable artefacts from ahead-of-time native executables: <code>app.solid</code> is a portable WASI Preview 2 component (which <code>solid run</code> compiles on startup and logs as <code>(jit)</code>); adding <code>--precompile</code> embeds ahead-of-time compiled native machine code (<code>.cwasm</code>) for the target CPU architecture (verifiable via <code>solid inspect</code> and logged as <code>(precompiled)</code>); and <code>solid pkg app.solid -o dist/solid-app --sign-key-file .solid-signing.key</code> wraps it into a <strong>signed self-booting executable</strong> that deserialises the precompiled native code at startup with zero JIT overhead and verifies its Ed25519 signature when <code>SOLID_TRUSTED_KEY</code> is set.
             </p>
 
             <div class="qs-code-wrap">

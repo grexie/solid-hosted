@@ -297,6 +297,28 @@
                 </span>
               </label>
             </div>
+            <div style="margin-top:10px;padding-top:10px;border-top:1px solid rgba(0,0,0,0.07)">
+              <label class="default-routing-toggle">
+                <input id="app-detail-health-stream-toggle" type="checkbox" />
+                <span>
+                  <strong>Enable <code>ws://health.solid.internal/</code> live event stream</strong>
+                  <span class="default-routing-desc">
+                    Streams real-time organisation &amp; app health notifications, deployments, and lifecycle events over <code>ws://health.solid.internal/</code> and <code>http://health.solid.internal/snapshot</code> (ideal for a Solid status page).
+                  </span>
+                </span>
+              </label>
+            </div>
+            <div style="margin-top:10px;padding-top:10px;border-top:1px solid rgba(0,0,0,0.07)">
+              <label class="default-routing-toggle">
+                <input id="app-detail-egress-toggle" type="checkbox" />
+                <span>
+                  <strong>Enable external outbound HTTP egress (<code>allow_egress_tunnel</code>)</strong>
+                  <span class="default-routing-desc">
+                    Allows this app to call external web services through zero-trust <code>solid-egress</code> (e.g. a status page checking both Solid Hosted apps and external third-party APIs).
+                  </span>
+                </span>
+              </label>
+            </div>
           </div>
           <div class="domain-add-bar">
             <div class="field" style="margin:0;flex:1;min-width:220px">
@@ -330,13 +352,17 @@
           </div>
 
           <div class="panel">
-            <span class="bento-tag">Live Health &amp; New-Release Notifications</span>
-            <h3 style="margin-top:6px">Health &amp; Deployment Webhook</h3>
+            <span class="bento-tag">Multi-Provider Live Health &amp; Lifecycle Notifications</span>
+            <h3 style="margin-top:6px">Health &amp; Deployment Webhooks</h3>
             <p style="font-size:13.5px;color:var(--ink-secondary);margin:0 0 12px">
-              Fires only when a new version activates live or a live app enters/recovers from an issue after deployment (never during deployment retries).
-              Apps inside a stack deliver <strong>one aggregated webhook for the entire stack</strong>.
+              Add up to 16 webhook providers per app (plus org-wide providers via API/MCP). Fires on live health transitions, new releases, and app lifecycle events (never during deployment retries).
+              Apps inside a stack deliver <strong>one aggregated webhook per provider</strong>.
             </p>
             <div id="app-detail-webhook-summary" class="sidecar-summary-box"></div>
+            <div class="field">
+              <label for="webhook-name">Provider Name (optional)</label>
+              <input id="webhook-name" type="text" placeholder="e.g. slack, pagerduty, alert-routine" />
+            </div>
             <div class="field">
               <label for="webhook-url">HTTPS Webhook URL</label>
               <input id="webhook-url" type="url" placeholder="https://hooks.example.com/solid" />
@@ -350,8 +376,8 @@
               <input id="webhook-secret" type="password" placeholder="Optional secret for X-Solid-Health-Signature" />
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button id="btn-save-webhook" class="btn btn-dark btn-sm" type="button">Save Webhook</button>
-              <button id="btn-clear-webhook" class="btn btn-ghost btn-sm" type="button">Clear Webhook</button>
+              <button id="btn-save-webhook" class="btn btn-dark btn-sm" type="button">Add / Update Webhook</button>
+              <button id="btn-clear-webhook" class="btn btn-ghost btn-sm" type="button">Clear All Webhooks</button>
             </div>
           </div>
         </div>

@@ -2948,12 +2948,22 @@ async fn maybe_handle_platform_route_with_ip_inner(
                 struct AppSettingsReq {
                     #[serde(default)]
                     expose_solid_hosted_header: Option<bool>,
+                    #[serde(default)]
+                    enable_health_ws_endpoint: Option<bool>,
+                    #[serde(default)]
+                    allow_egress_tunnel: Option<bool>,
                 }
                 let Ok(req) = serde_json::from_slice::<AppSettingsReq>(&body) else {
                     return Some(json_resp(400, r#"{"error":"invalid app settings JSON"}"#));
                 };
                 if let Some(v) = req.expose_solid_hosted_header {
                     rec.expose_solid_hosted_header = v;
+                }
+                if let Some(v) = req.enable_health_ws_endpoint {
+                    rec.enable_health_ws_endpoint = v;
+                }
+                if let Some(v) = req.allow_egress_tunnel {
+                    rec.allow_egress_tunnel = v;
                 }
                 if let Some(store) = &daemon.control_store {
                     if let Err(e) = store.save_tenant(&rec).await {
@@ -2969,7 +2979,54 @@ async fn maybe_handle_platform_route_with_ip_inner(
                     200,
                     &serde_json::json!({
                         "app_id": rec.tenant_id,
-                        "expose_solid_hosted_header": rec.expose_solid_hosted_header
+                        "expose_solid_hosted_header": rec.expose_solid_hosted_header,
+                        "enable_health_ws_endpoint": rec.enable_health_ws_endpoint,
+                        "allow_egress_tunnel": rec.allow_egress_tunnel,
+                        "health_stream_endpoint": rec.enable_health_ws_endpoint.then_some("ws://health.solid.internal/")
+                    })
+                    .to_string(),
+                ));
+            }
+            ("health-stream", &hyper::Method::PUT)
+            | ("health-stream", &hyper::Method::POST) => {
+                if !ctx.user.role.can_deploy_and_edit_apps() {
+                    return Some(json_resp(403, r#"{"error":"Developer+ role required"}"#));
+                }
+                #[derive(serde::Deserialize, Default)]
+                struct HealthStreamReq {
+                    enabled: bool,
+                    #[serde(default)]
+                    allow_egress_tunnel: Option<bool>,
+                }
+                let Ok(req) = serde_json::from_slice::<HealthStreamReq>(&body) else {
+                    return Some(json_resp(400, r#"{"error":"invalid health stream JSON"}"#));
+                };
+                rec.enable_health_ws_endpoint = req.enabled;
+                if let Some(eg) = req.allow_egress_tunnel {
+                    rec.allow_egress_tunnel = eg;
+                }
+                if let Some(store) = &daemon.control_store {
+                    if let Err(e) = store.save_tenant(&rec).await {
+                        tracing::error!("health stream update failed: {e:#}");
+                        return Some(json_resp(
+                            503,
+                            r#"{"error":"temporary control-plane store error"}"#,
+                        ));
+                    }
+                }
+                daemon.registry.upsert_tenant(rec.clone());
+                return Some(json_resp(
+                    200,
+                    &serde_json::json!({
+                        "app_id": rec.tenant_id,
+                        "enable_health_ws_endpoint": rec.enable_health_ws_endpoint,
+                        "allow_egress_tunnel": rec.allow_egress_tunnel,
+                        "endpoints": rec.enable_health_ws_endpoint.then(|| serde_json::json!({
+                            "websocket": "ws://health.solid.internal/",
+                            "snapshot_http": "http://health.solid.internal/snapshot",
+                            "events_http": "http://health.solid.internal/events",
+                            "connect_header": "X-Solid-WS-Health-Stream: 1"
+                        }))
                     })
                     .to_string(),
                 ));
@@ -4209,6 +4266,7 @@ pub(crate) fn safe_app_json_with_status(
         "default_domain_routing_enabled": t.active_default_domain_redirect_target().is_none(),
         "redirect_default_domain_to": t.active_default_domain_redirect_target(),
         "expose_solid_hosted_header": t.expose_solid_hosted_header,
+        "enable_health_ws_endpoint": t.enable_health_ws_endpoint,
         "tier": t.tier,
         "assigned_slot_id": slot.map(|s| s.slot_id.as_str()).or(t.assigned_slot_id.as_deref()),
         "assigned_package_tier": slot.map(|s| s.tier).or(t.assigned_package_tier),

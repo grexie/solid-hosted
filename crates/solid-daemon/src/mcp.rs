@@ -305,6 +305,7 @@ fn required_scope_for_tool(tool: &str, args: &serde_json::Value) -> Option<&'sta
         | "solid_hosted_unassign_package"
         | "solid_hosted_set_health_webhook"
         | "solid_hosted_delete_health_webhook"
+        | "solid_hosted_set_health_stream"
         | "solid_hosted_create_webhook_token"
         | "solid_hosted_revoke_webhook_token"
         | "solid_hosted_delete_app"
@@ -579,6 +580,7 @@ async fn execute_tool(
                 return Err(e.to_string());
             }
             let allow_egress = args["allow_egress_tunnel"].as_bool().unwrap_or(false);
+            let enable_health_ws = args["enable_health_ws_endpoint"].as_bool().unwrap_or(false);
             let mut rec = TenantRecord {
                 tenant_id: tenant_id.clone(),
                 tier: SubscriptionTier::Starter,
@@ -589,6 +591,7 @@ async fn execute_tool(
                 active_release_sha256: None,
                 debug_token: format!("dbg_{}", crate::passkey::PasskeyAuth::random_hex(16)),
                 allow_egress_tunnel: allow_egress,
+                enable_health_ws_endpoint: enable_health_ws,
                 period_egress_bytes: 0,
                 owner_account_id: Some(org.account_id.clone()),
                 storage_mounts: Vec::new(),
@@ -1653,6 +1656,44 @@ async fn execute_tool(
             }))
         }
 
+        "solid_hosted_set_health_stream" => {
+            if !ctx.user.role.can_deploy_and_edit_apps() {
+                return Err("forbidden: Developer, Manager, or Owner role required".into());
+            }
+            let app_id = args["app_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("missing required parameter 'app_id'")?;
+            ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
+            let enabled = args["enabled"]
+                .as_bool()
+                .ok_or("missing required boolean parameter 'enabled'")?;
+            let mut rec = daemon
+                .registry
+                .get_tenant(app_id)
+                .ok_or_else(|| format!("app '{app_id}' not found"))?;
+            rec.enable_health_ws_endpoint = enabled;
+            if let Some(eg) = args.get("allow_egress_tunnel").and_then(|v| v.as_bool()) {
+                rec.allow_egress_tunnel = eg;
+            }
+            daemon.registry.upsert_tenant(rec.clone());
+            if let Some(store) = &daemon.control_store {
+                store.save_tenant(&rec).await.map_err(|e| e.to_string())?;
+            }
+            Ok(serde_json::json!({
+                "app_id": app_id,
+                "enable_health_ws_endpoint": rec.enable_health_ws_endpoint,
+                "allow_egress_tunnel": rec.allow_egress_tunnel,
+                "endpoints": rec.enable_health_ws_endpoint.then(|| serde_json::json!({
+                    "websocket": "ws://health.solid.internal/",
+                    "snapshot_http": "http://health.solid.internal/snapshot",
+                    "events_http": "http://health.solid.internal/events",
+                    "connect_header": "X-Solid-WS-Health-Stream: 1"
+                }))
+            }))
+        }
+
         "solid_hosted_create_webhook_token" => {
             if !ctx.user.role.can_deploy_and_edit_apps() {
                 return Err("Forbidden: Developer, Manager, or Owner role required.".into());
@@ -2005,6 +2046,7 @@ fn tool_definitions() -> serde_json::Value {
                 "properties": {
                     "name": { "type": "string", "description": "Optional subdomain slug or 'auto' for a random 3-word grexie.dev hostname" },
                     "allow_egress_tunnel": { "type": "boolean", "description": "Enable strictly metered zero-trust external egress" },
+                    "enable_health_ws_endpoint": { "type": "boolean", "default": false, "description": "Enable the virtual ws://health.solid.internal/ live org/app health & lifecycle event stream (e.g. for a Solid status page app)." },
                     "preferred_tier": { "type": "string", "enum": ["trial_starter", "starter", "pro", "scale", "base_legacy"] }
                 }
             }
@@ -2288,6 +2330,19 @@ fn tool_definitions() -> serde_json::Value {
                     "url": { "type": "string", "description": "Specific webhook URL to delete" },
                     "name": { "type": "string", "description": "Specific provider label to delete" },
                     "all": { "type": "boolean", "default": false, "description": "Set true to remove every webhook on this scope" }
+                }
+            }
+        },
+        {
+            "name": "solid_hosted_set_health_stream",
+            "description": "Enable or disable the virtual `ws://health.solid.internal/` (and `http://health.solid.internal/snapshot` / `/events`) live event endpoint on a Solid Hosted app. Connecting to `ws://health.solid.internal/` delivers live org/app webhook events (health alerts, recoveries, deployments, new apps, package changes, funds exhausted, deletions, and daily digests) plus an initial live snapshot over WebSocket — ideal for building a Solid status page app. Optionally also sets `allow_egress_tunnel` so the app can call out to external non-Solid web services at the same time.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["app_id", "enabled"],
+                "properties": {
+                    "app_id": { "type": "string", "description": "Target app ID" },
+                    "enabled": { "type": "boolean", "description": "Set true to enable ws://health.solid.internal/ for this app, false to disable" },
+                    "allow_egress_tunnel": { "type": "boolean", "description": "Optional: enable or disable external outbound HTTP egress via solid-egress so the status page app can also check external web services" }
                 }
             }
         },

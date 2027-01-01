@@ -185,7 +185,17 @@ Fetch exact WIT specs from `https://solid.grexie.com/wit/{supervisor,websocket,d
 
 ---
 
-## 8. Security Best Practices
+## 8. Solid Hosted Observability: Free Health Sidecars, Webhooks & `ws://health.solid.internal/`
+
+When deploying `.solid` apps or `solid-stack.yml` stacks to **Solid Hosted** (`https://solid.grexie.com`, see `https://solid.grexie.com/skill/hosted/SKILL.md`):
+
+- **Free Health Sidecars (`http://sidecar/`):** Attach an optional free `.solid` health sidecar (10M gas/call, mounts only the target app at `http://sidecar/`) to gate deployments (up to 12 auto-backoff retries with automatic app/stack rollback on failure) and run cluster-distributed, strictly deduplicated live checks (Starter: 1/hr, Pro: 1/min, Scale: 15s).
+- **Multi-Provider Org, App & Stack Webhooks:** Attach up to 16 HTTPS webhook providers per organisation, app, or stack (with write-only AES-256-GCM encrypted headers, optional HMAC signing, ephemeral 15-minute `webhooks:write` keys via `solid_hosted_create_webhook_token`, 24-hour `org.health.daily_digest` reminders, and app lifecycle events: `app.created`, `deployment.activated`, `app.package_changed`, `app.funds_exhausted`, `app.deleted`).
+- **Live Internal Event Stream (`ws://health.solid.internal/`):** Opt any app in via Console or MCP (`solid_hosted_set_health_stream`) to stream live org/app health, deployment, and lifecycle events over `ws://health.solid.internal/` (plus `GET http://health.solid.internal/snapshot`, `GET http://health.solid.internal/events`, and `X-Solid-WS-Health-Stream: 1` for connected browser clients). Works alongside `allow_egress_tunnel: true` so a Solid status page app can also poll external non-Solid web services via `fetch()`.
+
+---
+
+## 9. Security Best Practices
 
 1. Never grant `FsPolicy::InheritHost` or `NetPolicy::InheritRaw` to untrusted workers — always use `CapabilityCeiling::sandboxed()`.
 2. Always enable all three metering dimensions (`fuel`, `timeout_ms`/`epoch_interval_ms`, `max_memory_bytes`).

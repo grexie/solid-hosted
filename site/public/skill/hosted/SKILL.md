@@ -81,6 +81,7 @@ Every new account automatically includes **one free Starter slot for 40 days fro
 | `solid_hosted_get_app_health` | `viewer` | Query live health sidecar status (`healthy` / `issue` / `unknown` / `none`), cadence, last probe detail, rollback info, `app_name`, `urls`, and redacted webhook provider lists (`webhooks`, `org_health_webhooks`, showing `webhook_id`, `name`, `url`, `header_names`, and `secret_set`) for an `app_id`, `stack_id`, or the whole org (pass `run_check: true` as Developer+ for an immediate free probe). |
 | `solid_hosted_set_health_webhook` | `developer` | Add or update an HTTPS webhook provider (up to 16 providers per scope, with optional `name`, write-only custom headers, and optional HMAC secret) on an entire organisation (`org: true`), a single app (`app_id`), or a stack (`stack_id`). Adding a new URL appends another provider without overwriting existing ones. |
 | `solid_hosted_delete_health_webhook` | `developer` | Delete a specific webhook provider (by `webhook_id`, `url`, or `name`) — or all webhooks (`all: true`) — from an organisation (`org: true`), an app (`app_id`), or a stack (`stack_id`), leaving other configured providers untouched. |
+| `solid_hosted_set_health_stream` | `developer` | Enable or disable the virtual `ws://health.solid.internal/` live event stream (and `http://health.solid.internal/snapshot` / `/events`) on an app (optionally also toggling `allow_egress_tunnel` so a status page can monitor external web services as well). |
 | `solid_hosted_create_webhook_token` | `developer` | Mint a short-lived ephemeral Bearer API key (`sh_wh_...`, default 15 minutes / `900s`, max `900s`) strictly scoped to `webhooks:write` for this organisation only — ideal for registering webhooks with secret headers from local shell environment variables without those secrets ever passing through chat or MCP arguments. |
 | `solid_hosted_revoke_webhook_token` | `developer` | Immediately revoke an ephemeral webhook API key minted by `solid_hosted_create_webhook_token` by `token_id`. |
 | `solid_hosted_set_app_env` | `developer` | Set/delete **public** (`secret: false`) or **write-only secret** (`secret: true`) app env vars (overrides org env vars). |
@@ -196,6 +197,15 @@ curl -fsS -X POST "https://solid.grexie.com/api/webhooks/tokens/revoke" \
 ```
 
 4. **Verify without leaking values:** Call `solid_hosted_get_app_health` — confirm `webhook.header_names` (or `org_health_webhook.header_names`) includes `"Authorization"`.
+
+### Live WebSocket Health & Lifecycle Stream (`ws://health.solid.internal/`)
+
+Any Solid Hosted app (for example, a live status page) can opt in to **`ws://health.solid.internal/`** via the Console UI (App → Enable `ws://health.solid.internal/` live event stream), REST (`PUT /api/apps/:id/health-stream` or `PUT /api/apps/:id/settings`), or MCP (`solid_hosted_set_health_stream`).
+
+- **Real-time Org & App Events Over WebSocket:** Connecting to `ws://health.solid.internal/` (optional query params `?scope=org|app`, `?snapshot=1|0`, `?replay=N`, `?events=ev1,ev2`) immediately delivers an `org.health.snapshot` JSON frame with all apps, domains, URLs, release SHAs, and health statuses in the organisation (strictly org-isolated, zero secrets), followed by every live webhook event across the cluster (`app.health.issue`, `app.health.recovered`, `stack.health.*`, `deployment.activated`, `stack.deployment.activated`, `app.created`, `app.package_changed`, `app.funds_exhausted`, `app.deleted`, `org.health.daily_digest`).
+- **HTTP Snapshot & Recent Event Ring:** When enabled, `GET http://health.solid.internal/snapshot` returns the current org/app status JSON and `GET http://health.solid.internal/events?limit=50` returns the recent 64-event ring buffer (ideal for SSR status pages).
+- **Zero-Boilerplate Browser Push (Lambda WebSocket Bridge):** In an opted-in app's `$connect` (`onWsConnect`) handler, returning header `X-Solid-WS-Health-Stream: 1` (or calling `POST http://health.solid.internal/subscribe?connection_id=<id>`) automatically subscribes that visitor's browser WebSocket to the initial snapshot and every live cluster-wide event — without needing a long-running background worker.
+- **Monitor External Services Too:** Enabling `ws://health.solid.internal/` works seamlessly alongside external outbound HTTP egress (`allow_egress_tunnel: true`, toggleable in Console or `solid_hosted_set_health_stream`), so a Solid status page app can stream Solid Hosted health & deployment events whilst also polling external non-Solid APIs and websites via `fetch()`.
 
 ---
 

@@ -20,7 +20,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper_util::rt::TokioIo;
-use solid_core::{NetworkTunnel, TunnelHttpRequest, TunnelHttpResponse};
+use solid_core::{NetworkTunnel, TunnelHttpRequest, TunnelHttpResponse, TunnelStream};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};
@@ -37,6 +37,7 @@ pub const MAX_WS_CONNS_TOTAL: usize = 2048; // SOLID-019 global per-replica conn
 pub const DEFAULT_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const WS_MAX_MESSAGES_PER_SEC: usize = 60;
 const WS_INTERNAL_HOST: &str = "solid-ws.internal";
+pub const HEALTH_INTERNAL_HOST: &str = "health.solid.internal";
 pub const WS_MESH_AUTH_HEADER: &str = "x-solid-mesh-secret";
 
 #[derive(Debug, Clone)]
@@ -51,6 +52,11 @@ pub enum OutboundWsFrame {
 struct WsConnEntry {
     tx: mpsc::Sender<OutboundWsFrame>,
     key: Option<String>,
+    /// When `true`, host automatically forwards live org/app health & lifecycle webhook frames
+    /// to this connected client WebSocket (only permitted when app enabled `health.solid.internal`).
+    health_subscribed: bool,
+    /// Optional app filter (`Some(app_id)` for app-only scope, `None` for full org scope).
+    health_scope_app_id: Option<String>,
 }
 
 /// Tracks active host-managed WebSocket connections per tenant with optional application
@@ -129,7 +135,15 @@ impl WsHub {
         if tmap.len() >= max_per_tenant {
             return Err("tenant websocket connection cap reached");
         }
-        tmap.insert(conn_id.to_string(), WsConnEntry { tx, key: None });
+        tmap.insert(
+            conn_id.to_string(),
+            WsConnEntry {
+                tx,
+                key: None,
+                health_subscribed: false,
+                health_scope_app_id: None,
+            },
+        );
         Ok(())
     }
 
@@ -160,6 +174,92 @@ impl WsHub {
         map.get(tenant_id)
             .and_then(|m| m.get(conn_id))
             .and_then(|e| e.key.clone())
+    }
+
+    pub fn set_health_subscribed(
+        &self,
+        tenant_id: &str,
+        conn_id: &str,
+        subscribed: bool,
+        scope_app_id: Option<String>,
+    ) -> bool {
+        let mut map = self.connections.write().unwrap();
+        if let Some(entry) = map.get_mut(tenant_id).and_then(|m| m.get_mut(conn_id)) {
+            entry.health_subscribed = subscribed;
+            entry.health_scope_app_id = if subscribed { scope_app_id } else { None };
+            return true;
+        }
+        false
+    }
+
+    /// Pushes a JSON text frame to every active client WebSocket on `tenant_id` that subscribed
+    /// to the `health.solid.internal` live event stream.
+    pub fn broadcast_health_subscribers(
+        &self,
+        tenant_id: &str,
+        event_app_id: Option<&str>,
+        payload_bytes: &[u8],
+    ) -> usize {
+        let targets: Vec<mpsc::Sender<OutboundWsFrame>> = {
+            let map = self.connections.read().unwrap();
+            map.get(tenant_id)
+                .map(|tmap| {
+                    tmap.values()
+                        .filter(|e| {
+                            e.health_subscribed
+                                && match (&e.health_scope_app_id, event_app_id) {
+                                    (Some(wanted), Some(ev_id)) => wanted == ev_id,
+                                    (Some(_), None) => false,
+                                    (None, _) => true,
+                                }
+                        })
+                        .map(|e| e.tx.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut sent = 0usize;
+        for tx in targets {
+            if tx
+                .try_send(OutboundWsFrame::Text(payload_bytes.to_vec()))
+                .is_ok()
+            {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    /// Fans out an org/app health or lifecycle webhook event to all live sibling ECS replicas
+    /// over the authenticated internal mesh (`/v1/internal/ws/health-event`).
+    pub async fn fanout_health_event_to_mesh_peers(&self, org_id: &str, payload_bytes: Vec<u8>) {
+        let peers = self.mesh_peers();
+        if peers.is_empty() {
+            return;
+        }
+        let secret = self.mesh_secret();
+        let pq = format!(
+            "/v1/internal/ws/health-event?org_id={}",
+            percent_encode_query_val(org_id, false)
+        );
+        let mut join_set = tokio::task::JoinSet::new();
+        for peer in peers {
+            let p_pq = pq.clone();
+            let p_sec = secret.clone();
+            let p_body = payload_bytes.clone();
+            join_set.spawn(async move {
+                let _ = mesh_http_call(
+                    &peer,
+                    "POST",
+                    &p_pq,
+                    &p_sec,
+                    p_body,
+                    Duration::from_millis(800),
+                )
+                .await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
     }
 
     pub fn unregister(&self, tenant_id: &str, conn_id: &str) {
@@ -807,14 +907,26 @@ async fn mesh_http_call(
     .map_err(|_| anyhow::anyhow!("mesh peer call timed out"))?
 }
 
-/// Tenant-scoped in-process virtual HTTP control plane (`http://solid-ws.internal/v1/...`)
+/// Context enabling the virtual `ws://health.solid.internal/` & `http://health.solid.internal/`
+/// live event stream for an opted-in Solid Hosted app (e.g. a status page).
+#[derive(Clone)]
+struct HealthStreamCtx {
+    daemon: SolidDaemon,
+    org_id: Option<String>,
+    enabled: bool,
+}
+
+/// Tenant-scoped in-process virtual control plane (`http://solid-ws.internal/v1/*` and, when
+/// opted-in for an app, `ws://health.solid.internal/` + `http://health.solid.internal/*`)
 /// allowing ANY Solid WASI Preview 2 guest app (even with `allow_egress_tunnel: false`)
-/// to query active WebSocket connections filtered by key, tag connections, push outbound
-/// frames, and await fast RPC replies on its own tenant's active sockets.
+/// to manage its own WebSockets and subscribe to live org/app health & deployment streams,
+/// while transparently forwarding all other hosts to `inner` (stack vnet / `BastionEgressTunnel`)
+/// so status page apps can simultaneously monitor external web services.
 pub struct WsControlTunnel {
     tenant_id: String,
     ws_hub: WsHub,
     inner: Option<Arc<dyn NetworkTunnel>>,
+    health_stream: Option<HealthStreamCtx>,
 }
 
 impl WsControlTunnel {
@@ -827,7 +939,22 @@ impl WsControlTunnel {
             tenant_id,
             ws_hub,
             inner,
+            health_stream: None,
         }
+    }
+
+    pub fn with_health_stream(
+        mut self,
+        daemon: SolidDaemon,
+        org_id: Option<String>,
+        enabled: bool,
+    ) -> Self {
+        self.health_stream = Some(HealthStreamCtx {
+            daemon,
+            org_id,
+            enabled,
+        });
+        self
     }
 
     fn json_response(status: u16, body: serde_json::Value) -> TunnelHttpResponse {
@@ -890,14 +1017,360 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Runs an in-process RFC 6455 WebSocket server over a `tokio::io::DuplexStream` backing
+/// `ws://health.solid.internal/` for an opted-in Solid Hosted app.
+async fn serve_health_internal_ws(
+    io: tokio::io::DuplexStream,
+    daemon: SolidDaemon,
+    org_id: String,
+    app_id: String,
+) {
+    let (mut reader, mut writer) = tokio::io::split(io);
+
+    // 1. Read HTTP/1.1 WebSocket Upgrade request headers (up to 16 KiB).
+    let mut req_buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        match tokio::time::timeout(Duration::from_secs(5), reader.read(&mut tmp)).await {
+            Ok(Ok(0)) | Err(_) => return,
+            Ok(Ok(n)) => {
+                req_buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if req_buf.len() > 16 * 1024 {
+                    return;
+                }
+            }
+            Ok(Err(_)) => return,
+        }
+    };
+
+    let Ok(hdr_text) = std::str::from_utf8(&req_buf[..header_end - 4]) else {
+        return;
+    };
+    let mut lines = hdr_text.lines();
+    let Some(req_line) = lines.next() else {
+        return;
+    };
+    let req_target = req_line.split_whitespace().nth(1).unwrap_or("/");
+    let query_str = req_target.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let params = parse_query_params(query_str);
+
+    let mut ws_key: Option<String> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                ws_key = Some(v.trim().to_string());
+            }
+        }
+    }
+    let Some(ws_key) = ws_key.filter(|k| !k.is_empty()) else {
+        let _ = writer
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+
+    let scope_app_id = params
+        .get("scope")
+        .filter(|s| s.eq_ignore_ascii_case("app"))
+        .map(|_| app_id.clone());
+    let send_snapshot = params
+        .get("snapshot")
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+        .unwrap_or(true);
+    let replay_count: usize = params
+        .get("replay")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(64);
+    let event_filter: Option<std::collections::HashSet<String>> = params
+        .get("events")
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_ascii_lowercase())
+                .filter(|x| !x.is_empty())
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .filter(|s| !s.is_empty());
+
+    // Subscribe BEFORE building the snapshot so no event is lost between snapshot and live stream.
+    let mut rx = daemon.health_events.subscribe(&org_id);
+
+    // 2. Complete RFC 6455 Upgrade handshake.
+    let accept = compute_ws_accept(&ws_key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nX-Solid-Health-Stream: org\r\n\r\n"
+    );
+    if writer.write_all(resp.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+        return;
+    }
+
+    // 3. Send initial live org/app snapshot frame (redacted, zero secrets).
+    if send_snapshot {
+        let snap = crate::health_sidecar::build_org_health_snapshot(
+            &daemon,
+            &org_id,
+            scope_app_id.as_deref(),
+        );
+        if let Ok(bytes) = serde_json::to_vec(&snap) {
+            if write_ws_frame(&mut writer, 0x1, &bytes).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    let matches_filters = |val: &serde_json::Value| -> bool {
+        if let Some(ref only_app) = scope_app_id {
+            if val.get("app_id").and_then(|v| v.as_str()) != Some(only_app.as_str()) {
+                return false;
+            }
+        }
+        if let Some(ref allowed) = event_filter {
+            let ev = val
+                .get("event")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !allowed.contains(&ev) {
+                return false;
+            }
+        }
+        true
+    };
+
+    // 4. Optional recent event replay.
+    if replay_count > 0 {
+        for ev in daemon.health_events.recent_events(&org_id, replay_count) {
+            if matches_filters(&ev) {
+                if let Ok(bytes) = serde_json::to_vec(&ev) {
+                    if write_ws_frame(&mut writer, 0x1, &bytes).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Stream live events and handle client control frames (`Ping`, `Close`, `"snapshot"`).
+    loop {
+        tokio::select! {
+            recv_res = rx.recv() => {
+                match recv_res {
+                    Ok(frame_text) => {
+                        let send_it = if scope_app_id.is_some() || event_filter.is_some() {
+                            serde_json::from_str::<serde_json::Value>(&frame_text)
+                                .map(|v| matches_filters(&v))
+                                .unwrap_or(false)
+                        } else {
+                            true
+                        };
+                        if send_it && write_ws_frame(&mut writer, 0x1, frame_text.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            client_frame = read_ws_frame(&mut reader) => {
+                match client_frame {
+                    Ok(Some(f)) => match f.opcode {
+                        0x8 => {
+                            let _ = write_ws_frame(&mut writer, 0x8, &1000u16.to_be_bytes()).await;
+                            break;
+                        }
+                        0x9 => {
+                            let capped = &f.payload[..f.payload.len().min(MAX_WS_CONTROL_PAYLOAD_BYTES)];
+                            if write_ws_frame(&mut writer, 0xA, capped).await.is_err() {
+                                break;
+                            }
+                        }
+                        0x1 => {
+                            let txt = String::from_utf8_lossy(&f.payload);
+                            if txt.trim().eq_ignore_ascii_case("snapshot")
+                                || txt.contains("\"snapshot\"")
+                            {
+                                let snap = crate::health_sidecar::build_org_health_snapshot(
+                                    &daemon,
+                                    &org_id,
+                                    scope_app_id.as_deref(),
+                                );
+                                if let Ok(bytes) = serde_json::to_vec(&snap) {
+                                    if write_ws_frame(&mut writer, 0x1, &bytes).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl NetworkTunnel for WsControlTunnel {
+    async fn connect_tcp(&self, host: &str, port: u16) -> anyhow::Result<Box<dyn TunnelStream>> {
+        let clean_host = solid_core::net::normalize_host(host);
+        if clean_host == HEALTH_INTERNAL_HOST {
+            let Some(ref hctx) = self.health_stream else {
+                anyhow::bail!("ws://health.solid.internal/ is not available for this app");
+            };
+            if !hctx.enabled {
+                anyhow::bail!(
+                    "ws://health.solid.internal/ is disabled for app '{}'; enable it in the Solid Hosted Console or via MCP solid_hosted_set_health_stream",
+                    self.tenant_id
+                );
+            }
+            if port != 80 {
+                anyhow::bail!(
+                    "ws://health.solid.internal/ only supports ws:// on port 80 (port {port} denied)"
+                );
+            }
+            let Some(org_id) = hctx.org_id.clone() else {
+                anyhow::bail!("app '{}' does not belong to an organisation", self.tenant_id);
+            };
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let daemon = hctx.daemon.clone();
+            let app_id = self.tenant_id.clone();
+            tokio::spawn(async move {
+                serve_health_internal_ws(server_io, daemon, org_id, app_id).await;
+            });
+            return Ok(Box::new(client_io));
+        }
+        match &self.inner {
+            Some(inner) => inner.connect_tcp(host, port).await,
+            None => anyhow::bail!("outbound TCP/WebSocket egress is disabled for tenant '{}'", self.tenant_id),
+        }
+    }
+
     async fn send_http(&self, req: TunnelHttpRequest) -> anyhow::Result<TunnelHttpResponse> {
         let parsed: hyper::Uri = req
             .uri
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid outgoing URI: {e}"))?;
         let host = parsed.host().unwrap_or("").to_ascii_lowercase();
+        if host == HEALTH_INTERNAL_HOST {
+            let Some(ref hctx) = self.health_stream else {
+                return Ok(Self::json_response(
+                    403,
+                    serde_json::json!({ "error": "health.solid.internal is not available for this app" }),
+                ));
+            };
+            if !hctx.enabled {
+                return Ok(Self::json_response(
+                    403,
+                    serde_json::json!({
+                        "error": "health.solid.internal is disabled for this app; enable it in the Solid Hosted Console or via MCP solid_hosted_set_health_stream"
+                    }),
+                ));
+            }
+            let Some(ref org_id) = hctx.org_id else {
+                return Ok(Self::json_response(
+                    404,
+                    serde_json::json!({ "error": "app is not owned by an organisation" }),
+                ));
+            };
+            let path = parsed.path();
+            let params = parse_query_params(parsed.query().unwrap_or(""));
+            let method = req.method.to_ascii_uppercase();
+            return match (method.as_str(), path) {
+                ("GET", "/") | ("GET", "/snapshot") | ("GET", "/v1/snapshot") => {
+                    let scope_app = params
+                        .get("scope")
+                        .filter(|s| s.eq_ignore_ascii_case("app"))
+                        .map(|_| self.tenant_id.as_str());
+                    let snap = crate::health_sidecar::build_org_health_snapshot(
+                        &hctx.daemon,
+                        org_id,
+                        scope_app,
+                    );
+                    Ok(Self::json_response(200, snap))
+                }
+                ("GET", "/events") | ("GET", "/v1/events") => {
+                    let limit = params
+                        .get("limit")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(50)
+                        .clamp(1, 64);
+                    let mut events = hctx.daemon.health_events.recent_events(org_id, limit);
+                    if params
+                        .get("scope")
+                        .map(|s| s.eq_ignore_ascii_case("app"))
+                        .unwrap_or(false)
+                    {
+                        events.retain(|e| {
+                            e.get("app_id").and_then(|v| v.as_str())
+                                == Some(self.tenant_id.as_str())
+                        });
+                    }
+                    Ok(Self::json_response(
+                        200,
+                        serde_json::json!({ "org_id": org_id, "events": events }),
+                    ))
+                }
+                ("POST", "/subscribe") | ("POST", "/v1/subscribe") => {
+                    let cid = params
+                        .get("connection_id")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let scope_app = params
+                        .get("scope")
+                        .filter(|s| s.eq_ignore_ascii_case("app"))
+                        .map(|_| self.tenant_id.clone());
+                    let ok = self.ws_hub.set_health_subscribed(
+                        &self.tenant_id,
+                        cid,
+                        true,
+                        scope_app.clone(),
+                    );
+                    if ok
+                        && params
+                            .get("snapshot")
+                            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                            .unwrap_or(true)
+                    {
+                        let snap = crate::health_sidecar::build_org_health_snapshot(
+                            &hctx.daemon,
+                            org_id,
+                            scope_app.as_deref(),
+                        );
+                        if let Ok(bytes) = serde_json::to_vec(&snap) {
+                            let _ = self
+                                .ws_hub
+                                .send_to(&self.tenant_id, cid, OutboundWsFrame::Text(bytes));
+                        }
+                    }
+                    Ok(Self::json_response(
+                        if ok { 200 } else { 404 },
+                        serde_json::json!({ "subscribed": ok, "connection_id": cid }),
+                    ))
+                }
+                ("POST", "/unsubscribe") | ("POST", "/v1/unsubscribe") => {
+                    let cid = params
+                        .get("connection_id")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let ok = self
+                        .ws_hub
+                        .set_health_subscribed(&self.tenant_id, cid, false, None);
+                    Ok(Self::json_response(
+                        if ok { 200 } else { 404 },
+                        serde_json::json!({ "subscribed": false, "ok": ok }),
+                    ))
+                }
+                _ => Ok(Self::json_response(
+                    404,
+                    serde_json::json!({ "error": "unknown health.solid.internal endpoint" }),
+                )),
+            };
+        }
+
         if host != WS_INTERNAL_HOST {
             return match &self.inner {
                 Some(inner) => inner.send_http(req).await,
@@ -1251,6 +1724,42 @@ async fn run_ws_connection(
         daemon
             .ws_hub
             .set_key(&tenant_id, &conn_id, ws_key_hdr.to_string());
+    }
+    // Optional automatic org/app health event subscription for connected client sockets when
+    // the app has opted in to `ws://health.solid.internal/` and returns `X-Solid-WS-Health-Stream: 1|org|app`.
+    if let Some(sub_hdr) = connect_resp
+        .headers()
+        .get("x-solid-ws-health-stream")
+        .and_then(|v| v.to_str().ok())
+    {
+        let lower = sub_hdr.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "1" | "true" | "org" | "app") {
+            if let Some(rec_now) = daemon.registry.get_tenant(&tenant_id) {
+                if rec_now.enable_health_ws_endpoint {
+                    let scope_app = if lower == "app" {
+                        Some(tenant_id.clone())
+                    } else {
+                        None
+                    };
+                    daemon.ws_hub.set_health_subscribed(
+                        &tenant_id,
+                        &conn_id,
+                        true,
+                        scope_app.clone(),
+                    );
+                    if let Some(ref oid) = rec_now.owner_account_id {
+                        let snap = crate::health_sidecar::build_org_health_snapshot(
+                            &daemon,
+                            oid,
+                            scope_app.as_deref(),
+                        );
+                        if let Ok(bytes) = serde_json::to_vec(&snap) {
+                            let _ = tx.send(OutboundWsFrame::Text(bytes)).await;
+                        }
+                    }
+                }
+            }
+        }
     }
     {
         let connect_target_key = connect_resp

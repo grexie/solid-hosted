@@ -1220,6 +1220,10 @@ pub async fn commit_stack_tx(
                             .as_ref()
                             .map(|t| t.last_funds_alert_epoch_s)
                             .unwrap_or(0),
+                        enable_health_ws_endpoint: existing_tenant
+                            .as_ref()
+                            .map(|t| t.enable_health_ws_endpoint)
+                            .unwrap_or(false),
                     };
 
                     new_tenants.push(tenant);

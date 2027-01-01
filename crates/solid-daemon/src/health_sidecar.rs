@@ -65,6 +65,205 @@ const PERIODIC_UNCHANGED_PERSIST_SECS: u64 = 300;
 pub const ORG_HEALTH_DIGEST_INTERVAL_SECS: u64 = 86_400;
 /// Cooldown between `app.funds_exhausted` lifecycle webhooks for the same app (6 hours).
 pub const FUNDS_ALERT_COOLDOWN_SECS: u64 = 6 * 3_600;
+/// Bounded recent event history retained per organisation for `ws://health.solid.internal/?replay=N`
+/// and `GET http://health.solid.internal/events`.
+const HEALTH_EVENT_RING_CAP: usize = 64;
+const HEALTH_EVENT_BROADCAST_CAP: usize = 256;
+
+/// Per-organisation real-time pub/sub hub backing `ws://health.solid.internal/` and
+/// `http://health.solid.internal/events` across live Solid Hosted apps (e.g. status pages).
+#[derive(Clone, Default)]
+pub struct HealthEventHub {
+    channels: Arc<std::sync::RwLock<HashMap<String, tokio::sync::broadcast::Sender<Arc<String>>>>>,
+    recent: Arc<std::sync::RwLock<HashMap<String, std::collections::VecDeque<serde_json::Value>>>>,
+}
+
+impl HealthEventHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn subscribe(&self, org_id: &str) -> tokio::sync::broadcast::Receiver<Arc<String>> {
+        let mut map = self.channels.write().unwrap();
+        let tx = map
+            .entry(org_id.to_string())
+            .or_insert_with(|| tokio::sync::broadcast::channel(HEALTH_EVENT_BROADCAST_CAP).0);
+        tx.subscribe()
+    }
+
+    pub fn recent_events(&self, org_id: &str, limit: usize) -> Vec<serde_json::Value> {
+        let cap = limit.min(HEALTH_EVENT_RING_CAP);
+        if cap == 0 {
+            return Vec::new();
+        }
+        let map = self.recent.read().unwrap();
+        let Some(ring) = map.get(org_id) else {
+            return Vec::new();
+        };
+        let skip = ring.len().saturating_sub(cap);
+        ring.iter().skip(skip).cloned().collect()
+    }
+
+    pub fn publish_local(&self, org_id: &str, payload: &serde_json::Value) {
+        {
+            let mut recent_map = self.recent.write().unwrap();
+            let ring = recent_map.entry(org_id.to_string()).or_default();
+            ring.push_back(payload.clone());
+            while ring.len() > HEALTH_EVENT_RING_CAP {
+                ring.pop_front();
+            }
+        }
+        let tx_opt = { self.channels.read().unwrap().get(org_id).cloned() };
+        if let Some(tx) = tx_opt {
+            if tx.receiver_count() > 0 {
+                if let Ok(text) = serde_json::to_string(payload) {
+                    let _ = tx.send(Arc::new(text));
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` if at least one app in `org_id` has enabled `ws://health.solid.internal/`.
+pub fn org_has_health_ws_endpoint(daemon: &SolidDaemon, org_id: Option<&str>) -> bool {
+    let Some(oid) = org_id else {
+        return false;
+    };
+    daemon.registry.list_tenants().into_iter().any(|t| {
+        t.owner_account_id.as_deref() == Some(oid) && t.enable_health_ws_endpoint
+    })
+}
+
+/// Builds a redacted, secret-free live snapshot of an organisation's apps, stacks, and health
+/// statuses for `ws://health.solid.internal/` initial greeting and `GET http://health.solid.internal/snapshot`.
+pub fn build_org_health_snapshot(
+    daemon: &SolidDaemon,
+    org_id: &str,
+    scope_app_id: Option<&str>,
+) -> serde_json::Value {
+    let org_name = daemon
+        .accounts
+        .get_account(org_id)
+        .map(|a| a.handle.clone());
+    let mut apps_raw: Vec<TenantRecord> = daemon
+        .registry
+        .list_tenants()
+        .into_iter()
+        .filter(|t| {
+            t.owner_account_id.as_deref() == Some(org_id)
+                && scope_app_id.map(|aid| aid == t.tenant_id).unwrap_or(true)
+        })
+        .collect();
+    apps_raw.sort_by(|a, b| a.tenant_id.cmp(&b.tenant_id));
+    let apps: Vec<serde_json::Value> = apps_raw
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "app_id": t.tenant_id,
+                "app_name": app_display_name(t),
+                "domains": t.domains,
+                "urls": app_urls(t),
+                "stack_id": t.stack_id,
+                "stack_service": t.stack_service,
+                "release_sha256": t.active_release_sha256,
+                "subscription_active": t.subscription_active,
+                "assigned_package_tier": t.assigned_package_tier,
+                "health": health_state_json(daemon, t),
+            })
+        })
+        .collect();
+
+    let stacks: Vec<serde_json::Value> = if scope_app_id.is_some() {
+        Vec::new()
+    } else {
+        let mut list: Vec<StackRecord> = daemon
+            .stacks
+            .list_all()
+            .into_iter()
+            .filter(|s| s.org_id == org_id)
+            .collect();
+        list.sort_by(|a, b| a.stack_id.cmp(&b.stack_id));
+        list.into_iter()
+            .map(|s| {
+                let svcs: Vec<serde_json::Value> = s
+                    .services
+                    .iter()
+                    .map(|(name, svc)| {
+                        let t = daemon.registry.get_tenant(&svc.tenant_id);
+                        serde_json::json!({
+                            "service": name,
+                            "app_id": svc.tenant_id,
+                            "urls": t.as_ref().map(app_urls).unwrap_or_default(),
+                            "release_sha256": svc.release_sha256,
+                            "health": t.as_ref().map(|r| health_state_json(daemon, r)),
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "stack_id": s.stack_id,
+                    "stack_name": s.name,
+                    "version": s.version,
+                    "services": svcs,
+                })
+            })
+            .collect()
+    };
+
+    serde_json::json!({
+        "event": "org.health.snapshot",
+        "timestamp_epoch_s": now_epoch_s(),
+        "org_id": org_id,
+        "org_name": org_name,
+        "scope": if scope_app_id.is_some() { "app" } else { "org" },
+        "apps": apps,
+        "stacks": stacks,
+    })
+}
+
+/// Delivers an org/app health or lifecycle webhook payload to all local `ws://health.solid.internal/`
+/// sockets AND to any subscribed inbound client WebSockets on apps in `org_id` with
+/// `enable_health_ws_endpoint == true`.
+pub fn deliver_health_event_locally(
+    daemon: &SolidDaemon,
+    org_id: &str,
+    payload: &serde_json::Value,
+) {
+    daemon.health_events.publish_local(org_id, payload);
+
+    let event_app_id = payload.get("app_id").and_then(|v| v.as_str());
+    let Ok(raw_bytes) = serde_json::to_vec(payload) else {
+        return;
+    };
+    for t in daemon.registry.list_tenants() {
+        if t.owner_account_id.as_deref() == Some(org_id) && t.enable_health_ws_endpoint {
+            daemon
+                .ws_hub
+                .broadcast_health_subscribers(&t.tenant_id, event_app_id, &raw_bytes);
+        }
+    }
+}
+
+/// Publishes an org/app health or lifecycle event to local `ws://health.solid.internal/`
+/// subscribers, local subscribed app client WebSockets, AND across all live sibling ECS
+/// replicas via the authenticated internal mesh (`/v1/internal/ws/health-event`).
+pub async fn publish_org_health_event(
+    daemon: &SolidDaemon,
+    org_id: Option<&str>,
+    payload: &serde_json::Value,
+) {
+    let Some(oid) = org_id.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    deliver_health_event_locally(daemon, oid, payload);
+    if org_has_health_ws_endpoint(daemon, Some(oid)) {
+        if let Ok(raw_bytes) = serde_json::to_vec(payload) {
+            daemon
+                .ws_hub
+                .fanout_health_event_to_mesh_peers(oid, raw_bytes)
+                .await;
+        }
+    }
+}
 
 /// S3 release subdirectory ID for a tenant's health sidecar (`tenants/<id>/releases/sidecar-<sha>/`).
 pub fn sidecar_release_key(sha256: &str) -> String {
@@ -1175,7 +1374,8 @@ pub async fn maybe_send_org_daily_health_digests(daemon: &SolidDaemon, now_s: u6
 
     for org in accounts {
         let webhooks = org.all_health_webhooks();
-        if webhooks.is_empty() {
+        let has_ws_stream = org_has_health_ws_endpoint(daemon, Some(&org.account_id));
+        if webhooks.is_empty() && !has_ws_stream {
             continue;
         }
         if select_health_owner_replica(&replicas, &format!("org-digest:{}", org.account_id), day_bucket)
@@ -1247,7 +1447,7 @@ pub async fn maybe_send_org_daily_health_digests(daemon: &SolidDaemon, now_s: u6
         let claimed = if let Some(store) = &daemon.control_store {
             match store
                 .update_account_cas(&org.account_id, |acc| {
-                    if acc.all_health_webhooks().is_empty() {
+                    if acc.all_health_webhooks().is_empty() && !has_ws_stream {
                         anyhow::bail!("webhook_removed");
                     }
                     if acc.last_health_digest_epoch_s > 0
@@ -1270,7 +1470,7 @@ pub async fn maybe_send_org_daily_health_digests(daemon: &SolidDaemon, now_s: u6
         } else {
             match daemon.accounts.get_account(&org.account_id) {
                 Some(mut latest)
-                    if !latest.all_health_webhooks().is_empty()
+                    if (!latest.all_health_webhooks().is_empty() || has_ws_stream)
                         && (latest.last_health_digest_epoch_s == 0
                             || now_s.saturating_sub(latest.last_health_digest_epoch_s)
                                 >= ORG_HEALTH_DIGEST_INTERVAL_SECS) =>
@@ -1300,7 +1500,8 @@ pub async fn maybe_send_org_daily_health_digests(daemon: &SolidDaemon, now_s: u6
             "unconfigured_apps": unconfigured_apps,
         });
 
-        let mut any_delivered = false;
+        publish_org_health_event(daemon, Some(&org.account_id), &payload).await;
+        let mut any_delivered = has_ws_stream;
         for wh in &webhooks {
             match deliver_health_webhook(
                 daemon,
@@ -1703,7 +1904,8 @@ pub async fn notify_standalone_app_deployed(
         return;
     }
     let (org_id, org_name, webhooks) = collect_standalone_webhooks(daemon, rec);
-    if webhooks.is_empty() {
+    let has_ws_stream = org_has_health_ws_endpoint(daemon, org_id.as_deref());
+    if webhooks.is_empty() && !has_ws_stream {
         return;
     }
     let payload = serde_json::json!({
@@ -1720,6 +1922,7 @@ pub async fn notify_standalone_app_deployed(
         "health_sidecar_deployed": rec.health_sidecar_sha256.is_some(),
         "health": health_state_json(daemon, rec),
     });
+    publish_org_health_event(daemon, org_id.as_deref(), &payload).await;
     for wh in webhooks {
         if let Err(e) = deliver_health_webhook(
             daemon,
@@ -1778,7 +1981,8 @@ pub async fn notify_stack_deployed(
     previous_version: Option<u64>,
 ) {
     let (org_id, org_name, webhooks) = collect_stack_webhooks(daemon, stack, tenants);
-    if webhooks.is_empty() {
+    let has_ws_stream = org_has_health_ws_endpoint(daemon, org_id.as_deref());
+    if webhooks.is_empty() && !has_ws_stream {
         return;
     }
     let mut services = serde_json::Map::new();
@@ -1823,6 +2027,7 @@ pub async fn notify_stack_deployed(
         "previous_version": previous_version,
         "services": services,
     });
+    publish_org_health_event(daemon, org_id.as_deref(), &payload).await;
     for wh in webhooks {
         if let Err(e) = deliver_health_webhook(
             daemon,
@@ -1862,7 +2067,8 @@ async fn notify_standalone_live_health(
     prev_status: AppHealthStatus,
 ) {
     let (org_id, org_name, webhooks) = collect_standalone_webhooks(daemon, rec);
-    if webhooks.is_empty() {
+    let has_ws_stream = org_has_health_ws_endpoint(daemon, org_id.as_deref());
+    if webhooks.is_empty() && !has_ws_stream {
         return;
     }
     let event = if rec.health_state.status == AppHealthStatus::Issue {
@@ -1884,6 +2090,7 @@ async fn notify_standalone_live_health(
         "status": rec.health_state.status.as_str(),
         "health": health_state_json(daemon, rec),
     });
+    publish_org_health_event(daemon, org_id.as_deref(), &payload).await;
     for wh in webhooks {
         if let Err(e) = deliver_health_webhook(
             daemon,
@@ -1916,7 +2123,8 @@ async fn notify_stack_live_health(
         .filter_map(|svc| daemon.registry.get_tenant(&svc.tenant_id))
         .collect();
     let (org_id, org_name, webhooks) = collect_stack_webhooks(daemon, stack, &tenants);
-    if webhooks.is_empty() {
+    let has_ws_stream = org_has_health_ws_endpoint(daemon, org_id.as_deref());
+    if webhooks.is_empty() && !has_ws_stream {
         return;
     }
     let any_issue = tenants
@@ -1970,6 +2178,7 @@ async fn notify_stack_live_health(
         "changed_app_ids": changed_app_ids,
         "services": services,
     });
+    publish_org_health_event(daemon, org_id.as_deref(), &payload).await;
     for wh in webhooks {
         if let Err(e) = deliver_health_webhook(
             daemon,
@@ -2001,7 +2210,8 @@ pub async fn notify_app_lifecycle(
     details: serde_json::Value,
 ) {
     let (org_id, org_name, webhooks) = collect_standalone_webhooks(daemon, rec);
-    if webhooks.is_empty() {
+    let has_ws_stream = org_has_health_ws_endpoint(daemon, org_id.as_deref());
+    if webhooks.is_empty() && !has_ws_stream {
         return;
     }
     let payload = serde_json::json!({
@@ -2019,6 +2229,7 @@ pub async fn notify_app_lifecycle(
         "release_sha256": rec.active_release_sha256,
         "details": details,
     });
+    publish_org_health_event(daemon, org_id.as_deref(), &payload).await;
     for wh in webhooks {
         if let Err(e) = deliver_health_webhook(
             daemon,
@@ -2049,8 +2260,8 @@ pub async fn notify_app_funds_exhausted(
     detail: &str,
     now_s: u64,
 ) -> bool {
-    let (_, _, webhooks) = collect_standalone_webhooks(daemon, rec);
-    if webhooks.is_empty() {
+    let (org_id, _, webhooks) = collect_standalone_webhooks(daemon, rec);
+    if webhooks.is_empty() && !org_has_health_ws_endpoint(daemon, org_id.as_deref()) {
         return false;
     }
     let Some(mut latest) = daemon.registry.get_tenant(&rec.tenant_id) else {
@@ -2088,8 +2299,8 @@ pub fn spawn_notify_app_funds_exhausted(
     detail: String,
     now_s: u64,
 ) {
-    let (_, _, webhooks) = collect_standalone_webhooks(daemon, rec);
-    if webhooks.is_empty() {
+    let (org_id, _, webhooks) = collect_standalone_webhooks(daemon, rec);
+    if webhooks.is_empty() && !org_has_health_ws_endpoint(daemon, org_id.as_deref()) {
         return;
     }
     let Some(mut latest) = daemon.registry.get_tenant(&rec.tenant_id) else {
@@ -2147,6 +2358,10 @@ pub fn health_state_json(daemon: &SolidDaemon, rec: &TenantRecord) -> serde_json
         "last_rollback_reason": st.last_rollback_reason,
         "webhook": webhook_views.first(),
         "webhooks": webhook_views,
+        "enable_health_ws_endpoint": rec.enable_health_ws_endpoint,
+        "health_stream_endpoint": rec
+            .enable_health_ws_endpoint
+            .then_some("ws://health.solid.internal/"),
     })
 }
 

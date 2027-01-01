@@ -643,6 +643,11 @@ pub struct TenantRecord {
     /// (rate-limited to avoid alert storms while an app is unavailable).
     #[serde(default)]
     pub last_funds_alert_epoch_s: u64,
+    /// When `true`, enables the virtual `ws://health.solid.internal/` (and `http://health.solid.internal/snapshot`)
+    /// live event endpoint for this app, delivering org/app health notifications, deployments,
+    /// and app lifecycle events over WebSocket while preserving external egress when enabled.
+    #[serde(default)]
+    pub enable_health_ws_endpoint: bool,
 }
 
 impl Default for TenantRecord {
@@ -682,6 +687,7 @@ impl Default for TenantRecord {
             redirect_default_domain_to: None,
             expose_solid_hosted_header: false,
             last_funds_alert_epoch_s: 0,
+            enable_health_ws_endpoint: false,
         }
     }
 }

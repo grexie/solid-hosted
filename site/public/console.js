@@ -714,6 +714,14 @@
     if (hdrToggle) {
       hdrToggle.checked = Boolean(app.expose_solid_hosted_header);
     }
+    const healthStreamToggle = $("app-detail-health-stream-toggle");
+    if (healthStreamToggle) {
+      healthStreamToggle.checked = Boolean(app.enable_health_ws_endpoint);
+    }
+    const egressToggle = $("app-detail-egress-toggle");
+    if (egressToggle) {
+      egressToggle.checked = Boolean(app.allow_egress_tunnel);
+    }
 
     // Health Sidecar summary
     const sidecarBox = $("app-detail-sidecar-summary");
@@ -741,21 +749,43 @@
     if ($("btn-check-health")) $("btn-check-health").disabled = !h.sidecar_deployed;
     if ($("btn-remove-sidecar")) $("btn-remove-sidecar").disabled = !h.sidecar_deployed;
 
-    // Health Webhook summary
+    // Health Webhooks summary (multi-provider list with individual removal)
     const whBox = $("app-detail-webhook-summary");
-    const wh = h.webhook;
+    const whList = Array.isArray(h.webhooks) && h.webhooks.length
+      ? h.webhooks
+      : (h.webhook && h.webhook.url ? [h.webhook] : []);
     if (whBox) {
-      if (wh && wh.url) {
-        const hdrs = (wh.header_names || []).length
-          ? `Headers: ${(wh.header_names || []).map((n) => `<code>${escapeHtml(n)}</code>`).join(", ")}`
-          : "No custom headers";
-        const hmacStr = wh.secret_set ? "HMAC-SHA256 enabled" : "Unsigned";
-        whBox.innerHTML = `
-          <div><strong>Active webhook:</strong> <code>${escapeHtml(wh.url)}</code></div>
-          <div style="margin-top:4px">${hdrs} &middot; ${hmacStr}</div>
-        `;
+      if (whList.length) {
+        whBox.innerHTML = whList.map((wh) => {
+          const hdrs = (wh.header_names || []).length
+            ? `Headers: ${(wh.header_names || []).map((n) => `<code>${escapeHtml(n)}</code>`).join(", ")}`
+            : "No custom headers";
+          const hmacStr = wh.secret_set ? "HMAC-SHA256 enabled" : "Unsigned";
+          const label = wh.name ? `<strong>${escapeHtml(wh.name)}</strong> &middot; ` : "";
+          const wid = wh.webhook_id || "";
+          return `
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:6px 0;border-bottom:1px solid rgba(0,0,0,0.06)">
+              <div style="min-width:0;word-break:break-all">
+                <div>${label}<code>${escapeHtml(wh.url)}</code></div>
+                <div style="margin-top:3px;font-size:12px;color:var(--ink-secondary)">${hdrs} &middot; ${hmacStr}${wid ? ` &middot; <code>${escapeHtml(wid)}</code>` : ""}</div>
+              </div>
+              ${wid ? `<button class="btn btn-ghost btn-sm" type="button" data-del-webhook-id="${escapeHtml(wid)}">Remove</button>` : ""}
+            </div>
+          `;
+        }).join("");
+        whBox.querySelectorAll("[data-del-webhook-id]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const wid = btn.getAttribute("data-del-webhook-id");
+            if (!wid || !state.selectedAppId) return;
+            try {
+              await api(`/api/apps/${encodeURIComponent(state.selectedAppId)}/health-webhooks/${encodeURIComponent(wid)}`, { method: "DELETE" });
+              toast("Removed webhook provider");
+              await refreshAll();
+            } catch (e) { toast(e.message, true); }
+          });
+        });
       } else {
-        whBox.innerHTML = `No webhook configured for this app.`;
+        whBox.innerHTML = `No app-level webhooks configured. Add one or more providers below (or configure org-wide webhooks via API/MCP).`;
       }
     }
     if (state.lastWebhookAppId !== app.app_id) {
@@ -1420,6 +1450,38 @@
       await refreshAll();
     }
   });
+  $("app-detail-health-stream-toggle")?.addEventListener("change", async (ev) => {
+    const appId = state.selectedAppId;
+    if (!appId) return;
+    const enabled = Boolean(ev.target.checked);
+    try {
+      await api(`/api/apps/${encodeURIComponent(appId)}/settings`, {
+        method: "PUT",
+        body: JSON.stringify({ enable_health_ws_endpoint: enabled }),
+      });
+      toast(enabled ? "Enabled ws://health.solid.internal/ live event stream." : "Disabled ws://health.solid.internal/ live event stream.");
+      await refreshAll();
+    } catch (e) {
+      toast(e.message, true);
+      await refreshAll();
+    }
+  });
+  $("app-detail-egress-toggle")?.addEventListener("change", async (ev) => {
+    const appId = state.selectedAppId;
+    if (!appId) return;
+    const enabled = Boolean(ev.target.checked);
+    try {
+      await api(`/api/apps/${encodeURIComponent(appId)}/settings`, {
+        method: "PUT",
+        body: JSON.stringify({ allow_egress_tunnel: enabled }),
+      });
+      toast(enabled ? "Enabled external outbound HTTP egress." : "Disabled external outbound HTTP egress.");
+      await refreshAll();
+    } catch (e) {
+      toast(e.message, true);
+      await refreshAll();
+    }
+  });
 
   // Free Health Sidecar & Webhooks (per-app)
   $("btn-deploy-sidecar")?.addEventListener("click", async () => {
@@ -1467,6 +1529,7 @@
 
   $("btn-save-webhook")?.addEventListener("click", async () => {
     const appId = state.selectedAppId;
+    const name = $("webhook-name")?.value?.trim() || null;
     const url = $("webhook-url")?.value?.trim();
     const rawHeaders = $("webhook-headers")?.value?.trim();
     const secret = $("webhook-secret")?.value?.trim();
@@ -1484,17 +1547,20 @@
       }
     }
     try {
-      await api(`/api/apps/${encodeURIComponent(appId)}/health-webhook`, {
-        method: "PUT",
+      await api(`/api/apps/${encodeURIComponent(appId)}/health-webhooks`, {
+        method: "POST",
         body: JSON.stringify({
+          name,
           url,
           headers: headersObj,
           secret: secret || null,
         }),
       });
+      if ($("webhook-name")) $("webhook-name").value = "";
+      $("webhook-url").value = "";
       $("webhook-headers").value = "";
       $("webhook-secret").value = "";
-      toast("Saved health & deployment webhook (headers & secret encrypted at rest)");
+      toast("Added/updated webhook provider (headers & secret encrypted at rest)");
       await refreshAll();
     } catch (e) { toast(e.message, true); }
   });

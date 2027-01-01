@@ -192,15 +192,17 @@ services:
         </article>
 
         <article class="bento-card" id="health-sidecars">
-          <span class="bento-tag" style="color:#1f8a3c">Free Health Sidecars &amp; Webhooks</span>
-          <h3>Zero-Cost Probes &amp; Automatic Rollback.</h3>
+          <span class="bento-tag" style="color:#1f8a3c">Free Health Sidecars, Webhooks &amp; ws://health.solid.internal/</span>
+          <h3>Zero-Cost Probes, Automatic Rollback &amp; Live Status Streams.</h3>
           <p>
             Attach an optional <strong>free</strong> Wasm health sidecar to any app at any time (10M gas/call; mounts
             <strong>only</strong> the target app at <code>http://sidecar/</code>). New deployments only reach public
             traffic once the sidecar returns healthy (up to 12 auto-backoff retries, rolling back the app or entire stack
-            on failure). Steady-state checks run automatically (<strong>Starter:</strong> 1/hr · <strong>Pro:</strong>
-            1/min · <strong>Scale:</strong> 15s) with live <strong>Healthy</strong> / <strong>Issue</strong> console
-            status and custom-header HTTPS webhooks (one aggregated webhook per stack).
+            on failure). Steady-state checks are cluster-distributed and deduplicated across replicas
+            (<strong>Starter:</strong> 1/hr · <strong>Pro:</strong> 1/min · <strong>Scale:</strong> 15s), with
+            multi-provider org, app, and stack webhooks (custom write-only headers, daily unconfigured/failing digests,
+            and app lifecycle events) plus an opt-in <code>ws://health.solid.internal/</code> live WebSocket stream
+            for building Solid status pages that can also monitor external web services.
           </p>
         </article>
 

@@ -56,7 +56,15 @@
 export PATH="$HOME/.local/bin:$HOME/.solid:$PATH"
 solid --version && solid plugins`,
       expected: `solid 0.9.0
-23 plugins installed in ~/.solid (22 languages + Grexie Pages)`,
+29 plugins installed in ~/.solid (23 language/site + 6 native packagers)`,
+    },
+    "darwin-amd64": {
+      label: "zsh (macOS Intel)",
+      cmd: `curl -fsSL https://solid.grexie.com/install.sh | sh
+export PATH="$HOME/.local/bin:$HOME/.solid:$PATH"
+solid --version && solid plugins`,
+      expected: `solid 0.9.0
+29 plugins installed in ~/.solid (23 language/site + 6 native packagers)`,
     },
     "linux-arm64": {
       label: "bash (Linux arm64)",
@@ -585,14 +593,13 @@ ${entry.expected_body.trimEnd()}`;
     // Docker Step 6: AOT precompile + signing
     const aotCmdEl = document.getElementById("qs-docker-aot-cmd");
     if (aotCmdEl) {
-      aotCmdEl.textContent = `# 1. Generate an Ed25519 signing keypair (keep the private key out of Git!)
-solid keygen
-# Save signing_key_hex to a mode-0600 file ignored by .dockerignore:
-printf '%s' 'YOUR_64_HEX_SIGNING_KEY' > .solid-signing.key && chmod 600 .solid-signing.key
+      aotCmdEl.textContent = `# 1. Generate an Ed25519 signing keypair directly into a mode-0600 file (private seed is never printed; ignored by .gitignore & .dockerignore)
+solid keygen --out .solid-signing.key
 
 # 2. Precompile ahead of time (.cwasm embedded) and sign a self-booting executable locally
 ${entry.precompile_cmd}
-solid pkg app.solid -o dist/solid-app --sign-key "$(cat .solid-signing.key)"`;
+solid inspect app.solid
+solid pkg app.solid -o dist/solid-app --sign-key-file .solid-signing.key`;
     }
 
     // Docker Step 7: Docker build commands & downloadable Dockerfile/.dockerignore

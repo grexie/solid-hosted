@@ -2079,3 +2079,314 @@ async fn multi_provider_webhooks_per_app_and_org_add_deliver_and_delete() {
     assert_eq!(app_cap_c.lock().await.len(), 1, "remaining app provider C must receive events");
     assert_eq!(app_cap_d.lock().await.len(), 0, "deleted app provider D must not receive events");
 }
+
+// ============================================================================
+// 11. Opt-in `ws://health.solid.internal/` & `http://health.solid.internal/`
+//     live event stream (status pages) + external egress coexistence + mesh
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_internal_ws_stream_delivers_live_events_snapshot_and_allows_external_egress() {
+    use solid_core::{NetworkTunnel, TunnelHttpRequest, TunnelHttpResponse};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct ExternalStubTunnel;
+    #[async_trait::async_trait]
+    impl NetworkTunnel for ExternalStubTunnel {
+        async fn send_http(&self, req: TunnelHttpRequest) -> anyhow::Result<TunnelHttpResponse> {
+            Ok(TunnelHttpResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from(
+                    serde_json::json!({
+                        "external_service": true,
+                        "uri": req.uri,
+                        "status": "operational"
+                    })
+                    .to_string(),
+                ),
+            })
+        }
+    }
+
+    let daemon = new_test_daemon();
+    let ctx_a = seed_org_and_owner(
+        &daemon,
+        "org_status_a",
+        vec![(PackageTier::Pro, "slot_sa1"), (PackageTier::Pro, "slot_sa2")],
+    );
+    let ctx_b = seed_org_and_owner(&daemon, "org_status_b", vec![(PackageTier::Pro, "slot_sb1")]);
+
+    // Status page app in Org A (default: enable_health_ws_endpoint = false)
+    daemon.registry.upsert_tenant(TenantRecord {
+        tenant_id: "app_status-page_11111111".into(),
+        tier: SubscriptionTier::Pro,
+        subscription_active: true,
+        domains: vec!["status.example.com".into()],
+        owner_account_id: Some(ctx_a.org.account_id.clone()),
+        assigned_slot_id: Some("slot_sa1".into()),
+        assigned_package_tier: Some(PackageTier::Pro),
+        ..TenantRecord::default()
+    });
+    // Monitored app in Org A (NO external HTTPS webhooks configured!)
+    daemon.registry.upsert_tenant(TenantRecord {
+        tenant_id: "app_billing-api_22222222".into(),
+        tier: SubscriptionTier::Pro,
+        subscription_active: true,
+        domains: vec!["billing.example.com".into()],
+        owner_account_id: Some(ctx_a.org.account_id.clone()),
+        assigned_slot_id: Some("slot_sa2".into()),
+        assigned_package_tier: Some(PackageTier::Pro),
+        ..TenantRecord::default()
+    });
+    // Separate app in Org B (must NEVER leak into Org A's stream!)
+    daemon.registry.upsert_tenant(TenantRecord {
+        tenant_id: "app_secret-org-b_33333333".into(),
+        tier: SubscriptionTier::Pro,
+        subscription_active: true,
+        domains: vec!["orgb.grexie.dev".into()],
+        owner_account_id: Some(ctx_b.org.account_id.clone()),
+        assigned_slot_id: Some("slot_sb1".into()),
+        assigned_package_tier: Some(PackageTier::Pro),
+        ..TenantRecord::default()
+    });
+
+    // 1. Disabled by default: both `ws://health.solid.internal/` and `http://health.solid.internal/snapshot` MUST fail!
+    let disabled_tunnel = solid_daemon::ws::WsControlTunnel::new(
+        "app_status-page_11111111".into(),
+        daemon.ws_hub.clone(),
+        Some(Arc::new(ExternalStubTunnel)),
+    )
+    .with_health_stream(daemon.clone(), Some(ctx_a.org.account_id.clone()), false);
+    assert!(
+        disabled_tunnel
+            .connect_tcp("health.solid.internal", 80)
+            .await
+            .is_err(),
+        "ws://health.solid.internal/ must be denied until explicitly enabled"
+    );
+    let snap_403 = disabled_tunnel
+        .send_http(TunnelHttpRequest {
+            method: "GET".into(),
+            uri: "http://health.solid.internal/snapshot".into(),
+            headers: vec![],
+            body: Bytes::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(snap_403.status, 403);
+
+    // 2. Enable via MCP `solid_hosted_set_health_stream` (together with `allow_egress_tunnel: true`!)
+    let (st, mcp_out) = call_mcp(
+        &daemon,
+        &ctx_a,
+        "solid_hosted_set_health_stream",
+        serde_json::json!({
+            "app_id": "app_status-page_11111111",
+            "enabled": true,
+            "allow_egress_tunnel": true
+        }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let enabled_json = parse_mcp_tool_json(&mcp_out);
+    assert_eq!(enabled_json["enable_health_ws_endpoint"], true);
+    assert_eq!(enabled_json["allow_egress_tunnel"], true);
+    assert_eq!(
+        enabled_json["endpoints"]["websocket"],
+        "ws://health.solid.internal/"
+    );
+
+    let enabled_tunnel = solid_daemon::ws::WsControlTunnel::new(
+        "app_status-page_11111111".into(),
+        daemon.ws_hub.clone(),
+        Some(Arc::new(ExternalStubTunnel)),
+    )
+    .with_health_stream(daemon.clone(), Some(ctx_a.org.account_id.clone()), true);
+
+    // 3. Connect an RFC 6455 WebSocket client to `ws://health.solid.internal/`!
+    let mut stream = enabled_tunnel
+        .connect_tcp("health.solid.internal", 80)
+        .await
+        .expect("connect ws://health.solid.internal/");
+    let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let upgrade_req = format!(
+        "GET / HTTP/1.1\r\nHost: health.solid.internal\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(upgrade_req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    // Read 101 Switching Protocols response + leftover frame bytes
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let hdr_end = loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let hdr_str = std::str::from_utf8(&buf[..hdr_end]).unwrap();
+    assert!(hdr_str.starts_with("HTTP/1.1 101"), "{hdr_str}");
+    let expected_accept = solid_daemon::ws::compute_ws_accept(ws_key);
+    assert!(hdr_str.contains(&expected_accept), "{hdr_str}");
+    let mut pending = buf[hdr_end..].to_vec();
+
+    // Helper to read one unmasked server RFC 6455 text frame from `(pending, stream)`
+    async fn read_next_json_frame(
+        pending: &mut Vec<u8>,
+        stream: &mut Box<dyn solid_core::TunnelStream>,
+    ) -> serde_json::Value {
+        let mut tmp = [0u8; 4096];
+        loop {
+            if pending.len() >= 2 {
+                let len0 = (pending[1] & 0x7F) as usize;
+                let (hdr_len, payload_len) = if len0 < 126 {
+                    (2, len0)
+                } else if len0 == 126 && pending.len() >= 4 {
+                    (4, u16::from_be_bytes([pending[2], pending[3]]) as usize)
+                } else if len0 == 127 && pending.len() >= 10 {
+                    (
+                        10,
+                        u64::from_be_bytes(pending[2..10].try_into().unwrap()) as usize,
+                    )
+                } else {
+                    (usize::MAX, 0)
+                };
+                if hdr_len != usize::MAX && pending.len() >= hdr_len + payload_len {
+                    let payload = pending[hdr_len..hdr_len + payload_len].to_vec();
+                    pending.drain(..hdr_len + payload_len);
+                    return serde_json::from_slice(&payload).unwrap();
+                }
+            }
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp))
+                .await
+                .expect("timed out waiting for ws://health.solid.internal/ frame")
+                .unwrap();
+            assert!(n > 0, "ws://health.solid.internal/ stream closed unexpectedly");
+            pending.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    // 3a. First frame is the live `org.health.snapshot` containing ONLY Org A's apps (never Org B)!
+    let snap_frame = read_next_json_frame(&mut pending, &mut stream).await;
+    assert_eq!(snap_frame["event"], "org.health.snapshot");
+    assert_eq!(snap_frame["org_id"], "org_status_a");
+    let snap_apps = snap_frame["apps"].as_array().unwrap();
+    assert_eq!(snap_apps.len(), 2);
+    assert!(
+        !snap_frame.to_string().contains("app_secret-org-b_33333333"),
+        "Org B apps MUST NEVER appear in Org A's snapshot"
+    );
+
+    // 3b. Register an inbound browser client on the status page app and subscribe via `POST http://health.solid.internal/subscribe`!
+    let (browser_tx, mut browser_rx) = tokio::sync::mpsc::channel(16);
+    daemon
+        .ws_hub
+        .register("app_status-page_11111111", "ws_visitor_1", browser_tx);
+    let sub_resp = enabled_tunnel
+        .send_http(TunnelHttpRequest {
+            method: "POST".into(),
+            uri: "http://health.solid.internal/subscribe?connection_id=ws_visitor_1".into(),
+            headers: vec![],
+            body: Bytes::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(sub_resp.status, 200);
+    // Browser client immediately receives snapshot frame too!
+    let browser_snap = browser_rx.recv().await.unwrap();
+    if let solid_daemon::ws::OutboundWsFrame::Text(b) = browser_snap {
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["event"], "org.health.snapshot");
+    } else {
+        panic!("expected text frame on subscribed browser websocket");
+    }
+
+    // 4. Trigger Org B deployment -> must NOT leak to Org A!
+    daemon
+        .deploy_release("app_secret-org-b_33333333", build_test_solid(APP_V1_WAT, "b1"))
+        .await
+        .unwrap();
+
+    // 5. Trigger Org A deployment (`deployment.activated`) AND failing health sidecar (`app.health.issue`)
+    //    AND new app creation (`app.created`) — even with ZERO external HTTPS webhooks configured!
+    daemon
+        .deploy_release("app_billing-api_22222222", build_test_solid(APP_V1_WAT, "a1"))
+        .await
+        .unwrap();
+    let f1 = read_next_json_frame(&mut pending, &mut stream).await;
+    assert_eq!(f1["event"], "deployment.activated");
+    assert_eq!(f1["app_id"], "app_billing-api_22222222");
+    assert_eq!(f1["app_name"], "billing-api");
+    assert_eq!(f1["urls"], serde_json::json!(["https://billing.example.com"]));
+
+    // Subscribed browser client ALSO received `deployment.activated`!
+    let b_ev1 = browser_rx.recv().await.unwrap();
+    if let solid_daemon::ws::OutboundWsFrame::Text(b) = b_ev1 {
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["event"], "deployment.activated");
+        assert_eq!(v["app_id"], "app_billing-api_22222222");
+    } else {
+        panic!("expected text frame");
+    }
+
+    health_sidecar::deploy_health_sidecar(
+        &daemon,
+        "app_billing-api_22222222",
+        build_test_solid(SIDECAR_UNHEALTHY_WAT, "fail_sc"),
+    )
+    .await
+    .unwrap();
+    let f2 = read_next_json_frame(&mut pending, &mut stream).await;
+    assert_eq!(f2["event"], "app.health.issue");
+    assert_eq!(f2["app_id"], "app_billing-api_22222222");
+
+    // 6. Verify cross-replica mesh delivery (`deliver_health_event_locally` as invoked by `/v1/internal/ws/health-event`)!
+    health_sidecar::deliver_health_event_locally(
+        &daemon,
+        "org_status_a",
+        &serde_json::json!({
+            "event": "app.created",
+            "org_id": "org_status_a",
+            "app_id": "app_new-svc_99999999",
+            "app_name": "new-svc",
+            "urls": ["https://new-svc.grexie.dev"]
+        }),
+    );
+    let f3 = read_next_json_frame(&mut pending, &mut stream).await;
+    assert_eq!(f3["event"], "app.created");
+    assert_eq!(f3["app_name"], "new-svc");
+
+    // 7. Verify HTTP snapshot & recent events ring (`http://health.solid.internal/snapshot` & `/events`)
+    let http_events = enabled_tunnel
+        .send_http(TunnelHttpRequest {
+            method: "GET".into(),
+            uri: "http://health.solid.internal/events?limit=10".into(),
+            headers: vec![],
+            body: Bytes::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(http_events.status, 200);
+    let ev_json: serde_json::Value = serde_json::from_slice(&http_events.body).unwrap();
+    assert!(ev_json["events"].as_array().unwrap().len() >= 3);
+
+    // 8. Verify external non-Solid web service calls STILL work through the same tunnel (not restricted to Solid apps!)
+    let ext_resp = enabled_tunnel
+        .send_http(TunnelHttpRequest {
+            method: "GET".into(),
+            uri: "https://status.external-service.example/health".into(),
+            headers: vec![],
+            body: Bytes::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ext_resp.status, 200);
+    let ext_json: serde_json::Value = serde_json::from_slice(&ext_resp.body).unwrap();
+    assert_eq!(ext_json["external_service"], true);
+    assert_eq!(ext_json["status"], "operational");
+}
