@@ -4,20 +4,20 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Solid — Composable WASI Preview 2 Runtime &amp; Self-Packaging Toolchain</title>
-  <meta name="description" content="Pure-Rust WASI Preview 2 runtime, 13 language compiler plugins, deterministic fuel &amp; epoch metering, pluggable VirtualFs &amp; NetworkTunnel, Desktop/Mobile/DOM UI, and single-binary cross-platform packaging." />
+  <meta name="description" content="Pure-Rust WASI Preview 2 runtime, 22 language compiler plugins, deterministic fuel &amp; epoch metering, pluggable VirtualFs &amp; NetworkTunnel, Desktop/Mobile/DOM UI, and single-binary cross-platform packaging." />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Solid Runtime" />
   <meta property="og:url" content="https://solid.grexie.com/runtime/" />
   <meta property="og:title" content="Solid — Composable WASI Preview 2 Runtime &amp; Self-Packaging Toolchain" />
-  <meta property="og:description" content="Pure-Rust WASI Preview 2 runtime, 13 language compiler plugins (including TypeScript, Rust, Go, C/C++, Java, Python, Ruby, Fortran &amp; Haskell), and cross-platform single-binary packaging." />
+  <meta property="og:description" content="Pure-Rust WASI Preview 2 runtime, 22 language compiler plugins (including TypeScript, Rust, Go, C/C++, Java, Python, Ruby, Fortran, Haskell, Kotlin &amp; Zig), and cross-platform single-binary packaging." />
   <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Solid — Composable WASI Preview 2 Runtime" />
-  <meta name="twitter:description" content="13 language compiler plugins, deterministic metering, pluggable VirtualFs &amp; NetworkTunnel, and cross-platform single-binary packaging." />
+  <meta name="twitter:description" content="22 language compiler plugins, deterministic metering, pluggable VirtualFs &amp; NetworkTunnel, and cross-platform single-binary packaging." />
   <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
   <link rel="stylesheet" href="/styles.css?v=20261224c" />
   <meta name="posthog-token" content="phc_tSF2nrSdG2W2uPfxxtgde7UYxqQZSD6PSs4MvJdoETLx" />
@@ -61,17 +61,17 @@
       </p>
       <div class="hero-actions">
         <a class="btn btn-primary" href="#playground">Launch Metered Sandbox</a>
-        <a class="btn btn-secondary" href="/langs/">14 Language Compilers</a>
+        <a class="btn btn-secondary" href="/langs/">22 Language Compilers</a>
         <a class="btn btn-secondary" href="#docs">Read Documentation</a>
       </div>
 
       <div class="hero-terminal" aria-label="Unified Solid CLI">
         <div class="win-chrome">
           <div class="traffic"><span></span><span></span><span></span></div>
-          <span>solid — unified 14-language plugin compiler, watch runner &amp; packager</span>
+          <span>solid — unified 22-language plugin compiler, watch runner &amp; packager</span>
           <span>wasip2</span>
         </div>
-        <pre><span class="tok-dim"># 1. Compile TypeScript, Rust, Go, Java, Python, Ruby, Fortran, Haskell, APL, C/C++, Swift, C#, VB</span>
+        <pre><span class="tok-dim"># 1. Compile any of 22 languages (TypeScript, Rust, Go, Python, Kotlin, Zig, ...)</span>
 <span class="tok-cmd">solid build</span> <span class="tok-arg">--typescript . -o app.solid</span>
 
 <span class="tok-dim"># 2. Incremental watch-and-reload (retains last successful build on error)</span>
@@ -130,11 +130,11 @@
     </div>
   </section>
 
-  <!-- Embedded 13-Language Compiler Plugins & Bindings -->
+  <!-- Embedded 22-Language Compiler Plugins & Bindings -->
   <section id="languages" class="section section-subtle">
     <div class="container">
       <div class="section-head centered">
-        <div class="eyebrow">One Compiler Infrastructure · 14 Language Host Plugins · Zero LLVM</div>
+        <div class="eyebrow">One Compiler Infrastructure · 22 Language Host Plugins · Zero LLVM</div>
         <h2>Write in your language. Compile to one canonical Solid IR.</h2>
         <p>Each language compiler ships as a standalone <code>.solid-plugin</code> WASI Preview 2 language host (cached on demand as <code>.csolid</code> in <code>tmp</code>), lowers modern packaging standards into Solid's shared <code>IrType</code>/<code>IrProgram</code>, deduplicates runtime stubs in <code>solid pkg</code>, and runs directly in the browser via lazy-loaded Wasm.</p>
       </div>
@@ -493,12 +493,12 @@
             <h3>Quickstart &amp; Unified CLI</h3>
             <p><code>solid-pkg</code> and <code>solid-cli</code> are unified into a single <code>solid</code> binary. Run <code>.solid</code> artifacts directly during development without needing a packaging step, or bundle them into standalone executables for distribution.</p>
 
-            <h4>Quick Install (CLI + All 11 Language Host Plugins into <code>~/.solid</code>)</h4>
+            <h4>Quick Install (CLI + All 22 Language Host Plugins into <code>~/.solid</code>)</h4>
             <div class="code-wrap">
               <button class="copy-btn" data-copy>Copy</button>
               <pre>curl -fsSL https://solid.grexie.com/install.sh | sh</pre>
             </div>
-            <p>Downloads the prebuilt <code>solid</code> binary (macOS ARM64 &amp; Linux ARM64, with automatic source fallback) and all 11 portable <code>.solid-plugin</code> language hosts into <code>~/.solid</code>, symlinking <code>~/.local/bin/solid</code> onto your <code>PATH</code>.</p>
+            <p>Downloads the prebuilt <code>solid</code> binary (macOS ARM64 &amp; Linux ARM64, with automatic source fallback) and all 22 portable <code>.solid-plugin</code> language hosts (plus Grexie Pages &amp; native packagers) into <code>~/.solid</code>, symlinking <code>~/.local/bin/solid</code> onto your <code>PATH</code>.</p>
 
             <h4>Install &amp; Build from Source</h4>
             <div class="code-wrap">

@@ -44,11 +44,11 @@ else
   chmod +x "$SOLID_HOME/solid"
 fi
 
-# 2. Install all portable `.solid-plugin` plugins (11 languages + Grexie Pages)
+# 2. Install all portable `.solid-plugin` plugins (22 languages + Grexie Pages)
 if curl -fsSL "$BASE_URL/downloads/solid-plugins.tar.gz?v=${CACHE_BUST}" -o "$TMP_DIR/solid-plugins.tar.gz" 2>/dev/null; then
   tar -xzf "$TMP_DIR/solid-plugins.tar.gz" -C "$SOLID_HOME"
 else
-  for p in typescript rust go c cpp swift java python cs vb ruby pages; do
+  for p in typescript rust go c cpp swift java python cs vb ruby fortran haskell apl cobol kotlin zig erlang lua pascal ada prolog pages; do
     curl -fsSL "$BASE_URL/plugins/${p}.solid-plugin" -o "$SOLID_HOME/${p}.solid-plugin"
   done
 fi

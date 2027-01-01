@@ -21,16 +21,14 @@ Click any language specification below to inspect its packaging standard, type m
 ## Unified Compiler Architecture
 
 ```text
-  TypeScript (.ts / package.json)  ─┐
-  Rust (.rs / Cargo.toml)          ─┤
-  Go (.go / go.mod)                ─┤
-  C / C++ (CMake / Meson / vcpkg)  ─┤
-  Swift (.swift / Package.swift)   ─┼─► LanguageFrontend ─► Canonical IrProgram
-  Java (.java / Gradle)            ─┤                           │
-  Python (.py / pyproject.toml)    ─┤                 Cross-Language IR Linker
-  C# (.cs / *.csproj)              ─┤                           │
-  Visual Basic (.vb / *.vbproj)    ─┤                 Compact Core Wasm Codegen
-  Ruby (.rb / Gemfile / gemspec)   ─┘                           │
+  TypeScript, Rust, Go, Zig        ─┐
+  C, C++, Swift, Kotlin, Java      ─┤
+  Python, Ruby, Lua, C#, VB        ─┼─► LanguageFrontend ─► Canonical IrProgram
+  Fortran, Haskell, Erlang, APL    ─┤                           │
+  COBOL, Pascal, Ada, Prolog       ─┘                 Cross-Language IR Linker
+                                                                │
+                                                      Compact Core Wasm Codegen
+                                                                │
                                                      WASI Preview 2 Component
                                                                 │
                                                   .solid Artifact + Runtime Stub
@@ -39,7 +37,7 @@ Click any language specification below to inspect its packaging standard, type m
 
 ### Shared Canonical Type System (`IrType`)
 
-All eleven languages map their native primitive and composite types onto one canonical ABI so modules written in different languages can interoperate without marshaling across multiple language runtimes:
+All twenty-two languages map their native primitive and composite types onto one canonical ABI so modules written in different languages can interoperate without marshaling across multiple language runtimes:
 
 | Canonical Solid IR Type | Core Wasm Representation | Notes |
 | --- | --- | --- |
@@ -54,22 +52,19 @@ All eleven languages map their native primitive and composite types onto one can
 
 ## Plugin Architecture: `.solid-plugin` Language Hosts & `.csolid` Cache
 
-Each of the 11 language compilers is individually compiled into a standalone WASI Preview 2 **Language Host Plugin** (`<lang>.solid-plugin`) placed in the same directory as the `solid` runtime binary:
+Each of the 22 language compilers is individually compiled into a standalone WASI Preview 2 **Language Host Plugin** (`<lang>.solid-plugin`) placed in the same directory as the `solid` runtime binary:
 
 ```text
 bin/
 ├── solid
-├── typescript.solid-plugin
-├── rust.solid-plugin
-├── go.solid-plugin
-├── c.solid-plugin
-├── cpp.solid-plugin
-├── swift.solid-plugin
-├── java.solid-plugin
-├── python.solid-plugin
-├── cs.solid-plugin
-├── vb.solid-plugin
-└── ruby.solid-plugin
+├── typescript.solid-plugin   ├── rust.solid-plugin      ├── go.solid-plugin
+├── c.solid-plugin            ├── cpp.solid-plugin       ├── swift.solid-plugin
+├── java.solid-plugin         ├── python.solid-plugin    ├── cs.solid-plugin
+├── vb.solid-plugin           ├── ruby.solid-plugin      ├── fortran.solid-plugin
+├── haskell.solid-plugin      ├── apl.solid-plugin       ├── cobol.solid-plugin
+├── kotlin.solid-plugin       ├── zig.solid-plugin       ├── erlang.solid-plugin
+├── lua.solid-plugin          ├── pascal.solid-plugin    ├── ada.solid-plugin
+├── prolog.solid-plugin       └── pages.solid-plugin
 ```
 
 Solid cleanly separates **plugin discovery** from **on-demand Wasmtime compilation and execution**:

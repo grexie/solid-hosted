@@ -99,38 +99,33 @@
 <a class="lang-card" href="/langs/pages"><div class="lang-card-top"><div class="lang-card-icon" style="background:rgba(85,142,255,0.14);" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg></div><div class="lang-card-meta"><span class="lang-code">SOL-PG</span><span class="lang-flag">solid build --pages</span></div></div><h3>Grexie Pages</h3><p>Compile a directory of GitHub Markdown, header/sidebar/footer layouts, cascading CSS, social embeds, and [login] into a portable .solid site.</p><div class="lang-pkg">GitHub Markdown + Cascading CSS (pages.grexie.com)</div></a>
 </div>
 <h2 id="unified-compiler-architecture">Unified Compiler Architecture<a class="anchor" href="#unified-compiler-architecture" aria-label="Link to Unified Compiler Architecture">#</a></h2>
-<div class="listing"><div class="tools"><span>text</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>  TypeScript (.ts / package.json)  ─┐
-  Rust (.rs / Cargo.toml)          ─┤
-  Go (.go / go.mod)                ─┤
-  C / C++ (CMake / Meson / vcpkg)  ─┤
-  Swift (.swift / Package.swift)   ─┼─► LanguageFrontend ─► Canonical IrProgram
-  Java (.java / Gradle)            ─┤                           │
-  Python (.py / pyproject.toml)    ─┤                 Cross-Language IR Linker
-  C# (.cs / *.csproj)              ─┤                           │
-  Visual Basic (.vb / *.vbproj)    ─┤                 Compact Core Wasm Codegen
-  Ruby (.rb / Gemfile / gemspec)   ─┘                           │
+<div class="listing"><div class="tools"><span>text</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>  TypeScript, Rust, Go, Zig        ─┐
+  C, C++, Swift, Kotlin, Java      ─┤
+  Python, Ruby, Lua, C#, VB        ─┼─► LanguageFrontend ─► Canonical IrProgram
+  Fortran, Haskell, Erlang, APL    ─┤                           │
+  COBOL, Pascal, Ada, Prolog       ─┘                 Cross-Language IR Linker
+                                                                │
+                                                      Compact Core Wasm Codegen
+                                                                │
                                                      WASI Preview 2 Component
                                                                 │
                                                   .solid Artifact + Runtime Stub
                                                    (deduped on `solid pkg`)</code></pre></div>
 <h3 id="shared-canonical-type-system-irtype">Shared Canonical Type System (<code>IrType</code>)<a class="anchor" href="#shared-canonical-type-system-irtype" aria-label="Link to Shared Canonical Type System (`IrType`)">#</a></h3>
-<p>All eleven languages map their native primitive and composite types onto one canonical ABI so modules written in different languages can interoperate without marshaling across multiple language runtimes:</p>
+<p>All twenty-two languages map their native primitive and composite types onto one canonical ABI so modules written in different languages can interoperate without marshaling across multiple language runtimes:</p>
 <div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Canonical Solid IR Type</th><th>Core Wasm Representation</th><th>Notes</th></tr></thead><tbody><tr><td><code>IrType::Number</code></td><td><code>f64</code></td><td>IEEE-754 double precision (<code>number</code> in TS, <code>f64</code>/<code>float64</code>/<code>double</code>/<code>float</code> across languages)</td></tr><tr><td><code>IrType::BigInt</code></td><td><code>i64</code></td><td>64-bit signed integer (<code>bigint</code>, <code>i64</code>, <code>int64</code>, <code>long</code>, <code>Long</code>)</td></tr><tr><td><code>IrType::Int32</code></td><td><code>i32</code></td><td>32-bit signed integer (<code>i32</code>, <code>int32</code>, <code>int</code>, <code>Integer</code>)</td></tr><tr><td><code>IrType::Boolean</code></td><td><code>i32</code> (<code>0</code> or <code>1</code>)</td><td>Strict boolean semantics</td></tr><tr><td><code>IrType::String</code></td><td><code>i32</code> (len-prefixed UTF-8 heap ptr)</td><td>Immutable UTF-8 strings in shared bump-allocated linear memory</td></tr><tr><td><code>IrType::Array&lt;T&gt;</code></td><td><code>i32</code> (<code>[len, cap, data_ptr]</code>)</td><td>Contiguous typed growable arrays</td></tr><tr><td><code>IrType::Object</code> / <code>IrType::Class</code></td><td><code>i32</code> (aligned field record)</td><td>Deterministic field offsets and class tags</td></tr><tr><td><code>IrType::Union</code></td><td>Unboxed scalar, nullable ptr, or tagged box</td><td>Discriminated unions &amp; optionals with zero dynamic <code>any</code></td></tr></tbody></table></div>
 <h2 id="plugin-architecture-solid-plugin-language-hosts-csolid-cache">Plugin Architecture: <code>.solid-plugin</code> Language Hosts &amp; <code>.csolid</code> Cache<a class="anchor" href="#plugin-architecture-solid-plugin-language-hosts-csolid-cache" aria-label="Link to Plugin Architecture: `.solid-plugin` Language Hosts &amp; `.csolid` Cache">#</a></h2>
-<p>Each of the 11 language compilers is individually compiled into a standalone WASI Preview 2 <strong>Language Host Plugin</strong> (<code>&lt;lang&gt;.solid-plugin</code>) placed in the same directory as the <code>solid</code> runtime binary:</p>
+<p>Each of the 22 language compilers is individually compiled into a standalone WASI Preview 2 <strong>Language Host Plugin</strong> (<code>&lt;lang&gt;.solid-plugin</code>) placed in the same directory as the <code>solid</code> runtime binary:</p>
 <div class="listing"><div class="tools"><span>text</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>bin/
 ├── solid
-├── typescript.solid-plugin
-├── rust.solid-plugin
-├── go.solid-plugin
-├── c.solid-plugin
-├── cpp.solid-plugin
-├── swift.solid-plugin
-├── java.solid-plugin
-├── python.solid-plugin
-├── cs.solid-plugin
-├── vb.solid-plugin
-└── ruby.solid-plugin</code></pre></div>
+├── typescript.solid-plugin   ├── rust.solid-plugin      ├── go.solid-plugin
+├── c.solid-plugin            ├── cpp.solid-plugin       ├── swift.solid-plugin
+├── java.solid-plugin         ├── python.solid-plugin    ├── cs.solid-plugin
+├── vb.solid-plugin           ├── ruby.solid-plugin      ├── fortran.solid-plugin
+├── haskell.solid-plugin      ├── apl.solid-plugin       ├── cobol.solid-plugin
+├── kotlin.solid-plugin       ├── zig.solid-plugin       ├── erlang.solid-plugin
+├── lua.solid-plugin          ├── pascal.solid-plugin    ├── ada.solid-plugin
+├── prolog.solid-plugin       └── pages.solid-plugin</code></pre></div>
 <p>Solid cleanly separates <strong>plugin discovery</strong> from <strong>on-demand Wasmtime compilation and execution</strong>:</p>
 <ol><li><strong>Fast Header-Only Enumeration:</strong> Every <code>.solid-plugin</code> embeds a compact JSON <code>PluginManifestMeta</code> header (<code>protocol</code>, <code>kind</code>, <code>language</code>, <code>cli_flags</code>, <code>extensions</code>, <code>manifests</code>, <code>description</code>) at the front of the file. Running <code>solid --help</code> never touches plugins at all, and <code>solid plugins</code> enumerates all installed plugins in microseconds by reading only ~300 bytes per header — <strong>without reading Wasm payloads or initializing Wasmtime</strong>.</li><li><strong>On-Demand Wasmtime Compilation &amp; <code>.csolid</code> Cache in <code>tmp</code>:</strong> When <code>solid build --&lt;lang&gt;</code> or <code>solid run --&lt;lang&gt;</code> actually invokes a language host, Solid compiles ONLY that plugin with Wasmtime and atomically caches the precompiled native artifact as <code>&lt;name&gt;-&lt;sha16&gt;-&lt;os&gt;-&lt;arch&gt;-wt50.csolid</code> (with <code>CSOLID01</code> magic + source &amp; payload SHA-256 verification) in <code>tmp/solid-csolid-cache/</code>. Subsequent invocations deserialize the <code>.csolid</code> in milliseconds; watch mode keeps the component hot in memory across every incremental rebuild.</li><li><strong>Sandboxed &amp; Extensible for Future Plugins:</strong> Every <code>.solid-plugin</code> executes inside Solid&#x27;s own Wasmtime <code>Supervisor</code> with <code>NetPolicy::Deny</code> (a compiler plugin can never make outbound network calls). Future plugin kinds (linters, formatters, deployers, code generators) use the exact same <code>.solid-plugin</code> envelope, header enumeration, <code>.csolid</code> cache, and <code>solid plugins &lt;name&gt; [args...]</code> execution path.</li></ol>
 <div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code># Fast header-only enumeration of all installed .solid-plugin files
@@ -162,8 +157,8 @@ solid run --ruby .</code></pre></div>
     </div>
   </main>
   <footer class="measure">
-    <a href="/langs/">Solid Language Compilers (11 Languages)</a>
-    <a href="/#playground">Live Metered Sandbox</a>
+    <a href="/langs/">Solid Language Compilers (22 Languages)</a>
+    <a href="/runtime/#playground">Live Metered Sandbox</a>
     <a href="#top">Back to top ↑</a>
   </footer>
 </body>

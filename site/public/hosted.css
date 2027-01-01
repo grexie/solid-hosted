@@ -519,20 +519,18 @@
 }
 
 .check-list li {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
+  position: relative;
+  padding-left: 22px;
+  line-height: 1.5;
 }
 
 .check-list li::before {
   content: "✓";
+  position: absolute;
+  left: 0;
+  top: 0;
   color: var(--green);
   font-weight: 700;
-  flex-shrink: 0;
-}
-
-.check-list li > span {
-  min-width: 0;
 }
 
 .credit-pills {
