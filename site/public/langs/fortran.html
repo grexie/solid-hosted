@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="en" id="top">
+<html lang="en-GB" id="top">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Fortran (`solid build --fortran`) · Solid</title>
+  <link rel="alternate" type="application/rss+xml" title="Solid Blog" href="https://solid.grexie.com/blog/rss.xml">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
   <meta property="og:type" content="article">
@@ -18,12 +19,6 @@
   <link rel="stylesheet" href="/styles.css?v=20261224c">
   <link rel="stylesheet" href="/reader.css?v=20261224d">
   <script defer src="/lang-runner.js"></script>
-  <meta name="posthog-token" content="phc_tSF2nrSdG2W2uPfxxtgde7UYxqQZSD6PSs4MvJdoETLx" />
-  <meta name="posthog-host" content="https://p.grexie.com" />
-  <meta name="posthog-ui-host" content="https://us.posthog.com" />
-  <meta name="posthog-app" content="solid-hosted" />
-  <script src="/console-guard.js"></script>
-  <script src="/posthog.js?v=20261231" defer></script>
 </head>
 <body class="reader">
   <a class="skip" href="#article">Skip to content</a>
@@ -33,7 +28,9 @@
         <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
         <span>Solid</span>
       </a>
+      <a class="catalog" href="/quickstart">Quickstart</a>
       <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="catalog" href="/blog/">Blog</a>
       <a class="raw" href="/langs/fortran.md?raw=1" type="text/markdown">
         <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
         <span>View </span>Markdown
@@ -64,10 +61,11 @@
     <div class="measure layout">
       <aside>
         <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#packaging-standard-fpm-toml">Packaging Standard (fpm.toml)</a><a href="#type-mapping">Type Mapping</a><a href="#cli-usage">CLI Usage</a><a href="#runnable-examples">Runnable Examples</a></nav></details>
-        <div class="aside-links"><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
+        <div class="aside-links"><a class="back" href="/quickstart?lang=fortran">→ Fortran Quickstart</a><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
       </aside>
       <article id="article">
-        <dl class="metadata"><dt>CLI Flag</dt><dd><code>--fortran</code> (alias <code>--f90</code>)</dd><dt>Packaging Standard</dt><dd>Fortran Package Manager (<code>fpm.toml</code>, recursive <code>**/*.f90</code>, <code>*.f95</code>, <code>*.f03</code>, <code>*.f08</code>, <code>*.f</code>, <code>*.for</code>)</dd><dt>Solid Manifest Integration</dt><dd>Sibling <code>solid.toml</code> in project root</dd><dt>Compiler Backend</dt><dd>Pure-Rust Solid frontend -&gt; Canonical <code>IrProgram</code> -&gt; Compact WASI P2 (Zero gfortran / LLVM)</dd><dt>Browser Wasm Compiler</dt><dd><code>/compilers/solid-fortran.wasm</code> (lazy-loaded on demand)</dd></dl>
+        <div class="qs-lang-banner" style="margin:0 0 22px;padding:16px 18px;border:1px solid rgba(0,113,227,0.28);border-radius:12px;background:#f4f9ff;"><div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;"><div><strong style="color:#004085;font-size:14px;">HTTP Server Support (<code>wasi:http/incoming-handler@0.2.0</code>)</strong><p style="margin:6px 0 4px;font-size:14px;color:#1d1d1f;">Exports wasi:http/incoming-handler directly via character function handle_request() compiled to compact WASI P2.</p><p style="margin:0;font-size:13px;color:#424245;">Quickstart build: <code>solid build --fortran . -o app.solid</code></p></div><a href="/quickstart?lang=fortran" style="display:inline-flex;align-items:center;padding:8px 15px;border-radius:980px;background:#0071e3;color:#fff;font-weight:600;font-size:13px;text-decoration:none;white-space:nowrap;">Try Fortran in 5-min Quickstart &rarr;</a></div></div>
+<dl class="metadata"><dt>CLI Flag</dt><dd><code>--fortran</code> (alias <code>--f90</code>)</dd><dt>Packaging Standard</dt><dd>Fortran Package Manager (<code>fpm.toml</code>, recursive <code>**/*.f90</code>, <code>*.f95</code>, <code>*.f03</code>, <code>*.f08</code>, <code>*.f</code>, <code>*.for</code>)</dd><dt>Solid Manifest Integration</dt><dd>Sibling <code>solid.toml</code> in project root</dd><dt>Compiler Backend</dt><dd>Pure-Rust Solid frontend -&gt; Canonical <code>IrProgram</code> -&gt; Compact WASI P2 (Zero gfortran / LLVM)</dd><dt>Browser Wasm Compiler</dt><dd><code>/compilers/solid-fortran.wasm</code> (lazy-loaded on demand)</dd></dl>
 <h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
 <p>Solid&#x27;s <code>--fortran</code> compiler brings modern free-form Fortran 90/95/2003/2008 (<code>program</code>, <code>module</code>, <code>contains</code>, <code>function</code> / <code>result(...)</code>, <code>subroutine</code>, <code>type :: ...</code>, <code>do</code> loops, <code>select case</code>, 1-based arrays, math intrinsics, and <code>print *</code>) directly to Solid&#x27;s canonical IR and compact WASI Preview 2 component pipeline.</p>
 <h2 id="packaging-standard-fpm-toml">Packaging Standard (<code>fpm.toml</code>)<a class="anchor" href="#packaging-standard-fpm-toml" aria-label="Link to Packaging Standard (`fpm.toml`)">#</a></h2>
@@ -121,7 +119,10 @@ end program demo</textarea><div class="runnable-output" hidden><div class="runna
     </div>
   </main>
   <footer class="measure">
-    <a href="/langs/">Solid Language Compilers (22 Languages)</a>
+    <a href="/quickstart">5-Minute Quickstart</a>
+    <a href="/langs/">Solid Language Compilers (22 Languages + Grexie Pages)</a>
+    <a href="/blog/">Solid Blog</a>
+    <a href="/blog/rss.xml">RSS</a>
     <a href="/runtime/#playground">Live Metered Sandbox</a>
     <a href="#top">Back to top ↑</a>
   </footer>

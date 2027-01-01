@@ -1,0 +1,8 @@
+cabal-version: 3.0
+name: solid-quickstart-haskell
+version: 0.1.0.0
+
+executable solid-quickstart-haskell
+  main-is: Main.hs
+  hs-source-dirs: src
+  default-language: Haskell2010

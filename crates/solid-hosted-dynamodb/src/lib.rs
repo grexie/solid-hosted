@@ -16,8 +16,9 @@ use solid_db::{
 };
 use solid_hosted_common::{
     allow_unsealed_secrets_dev, now_epoch_s, AccountRecord, AccountStore, BillingError,
-    BillingMode, CustomHostnameRecord, EnvVarEntry, McpTokenRecord, OrgUser, OverageDebitor,
-    PasskeyCredential, PasskeyInvite, SecretsCipher, SessionRecord, StackRecord, TenantRecord,
+    BillingMode, CustomHostnameRecord, EnvVarEntry, McpTokenRecord, OrgAuditEvent, OrgUser,
+    OverageDebitor, PackageSlotRecord, PackageTier, PasskeyCredential, PasskeyInvite,
+    SecretsCipher, SessionRecord, SlotStatus, StackRecord, TenantRecord, TrialClaimRecord,
     UsageDelta, MICROCENTS_PER_USD,
 };
 use std::collections::HashMap;
@@ -141,6 +142,18 @@ impl ControlVersionBump {
 fn is_conditional_check_failed<E: std::fmt::Debug>(err: &E) -> bool {
     let dbg = format!("{err:?}");
     dbg.contains("ConditionalCheckFailed") || dbg.contains("TransactionCanceledException")
+}
+
+/// Jittered exponential backoff (5 ms..=120 ms) between DynamoDB CAS retry attempts
+/// so concurrent burst writes spread cleanly instead of colliding synchronously.
+async fn cas_backoff_sleep(attempt: usize) {
+    let max_ms = 5u64.saturating_mul(1u64 << attempt.min(5)).min(120);
+    let mut rnd = [0u8; 2];
+    let _ = getrandom::getrandom(&mut rnd);
+    let span = max_ms.saturating_sub(5).max(1);
+    let jitter = (u16::from_le_bytes(rnd) as u64) % span;
+    let delay_ms = 5u64.saturating_add(jitter).min(120);
+    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
 }
 
 fn is_gsi_unavailable_error<E: std::fmt::Debug>(err: &E) -> bool {
@@ -1172,7 +1185,8 @@ impl ControlPlaneStore {
         Ok(map)
     }
 
-    /// Atomically debits prepaid microcents from `ACCOUNT#<account_id>` via CAS (`SOLID-007`).
+    /// Atomically debits prepaid microcents from `ACCOUNT#<account_id>` via CAS (`SOLID-007`)
+    /// with 12 retries and jittered exponential backoff (5 ms..=120 ms).
     pub async fn debit_account_overage_atomic(
         &self,
         account_id: &str,
@@ -1181,7 +1195,7 @@ impl ControlPlaneStore {
         if debit_microcents == 0 {
             return self.load_account(account_id).await;
         }
-        const MAX_CAS_RETRIES: usize = 6;
+        const MAX_CAS_RETRIES: usize = 12;
         let pk = format!("ACCOUNT#{account_id}");
         for attempt in 0..MAX_CAS_RETRIES {
             let out = self
@@ -1233,6 +1247,7 @@ impl ControlPlaneStore {
                     return Ok(Some(unsealed));
                 }
                 Err(e) if is_conditional_check_failed(&e) && attempt + 1 < MAX_CAS_RETRIES => {
+                    cas_backoff_sleep(attempt).await;
                     continue;
                 }
                 Err(e) => return Err(e).context("debit_account_overage_atomic failed"),
@@ -1242,14 +1257,14 @@ impl ControlPlaneStore {
     }
 
     /// Atomically debits prepaid microcents (and optionally updates DB storage billing metadata)
-    /// on a standalone `TENANT#<tenant_id>` via CAS (`SOLID-005`).
+    /// on a standalone `TENANT#<tenant_id>` via CAS (`SOLID-005`) with 12 retries and jittered backoff.
     pub async fn debit_tenant_overage_atomic(
         &self,
         tenant_id: &str,
         debit_microcents: u64,
         storage_meta: Option<(u64, u64, u64)>,
     ) -> Result<Option<TenantRecord>> {
-        const MAX_CAS_RETRIES: usize = 6;
+        const MAX_CAS_RETRIES: usize = 12;
         let pk = format!("TENANT#{tenant_id}");
         for attempt in 0..MAX_CAS_RETRIES {
             let out = self
@@ -1308,12 +1323,90 @@ impl ControlPlaneStore {
                     return Ok(Some(unsealed));
                 }
                 Err(e) if is_conditional_check_failed(&e) && attempt + 1 < MAX_CAS_RETRIES => {
+                    cas_backoff_sleep(attempt).await;
                     continue;
                 }
                 Err(e) => return Err(e).context("debit_tenant_overage_atomic failed"),
             }
         }
         anyhow::bail!("debit_tenant_overage_atomic exceeded CAS retries for {tenant_id}")
+    }
+
+    /// Strongly consistent O(1) `GetItem` lookup for a `TenantRecord`.
+    pub async fn load_tenant_consistent(&self, tenant_id: &str) -> Result<Option<TenantRecord>> {
+        let Some(rec) = self
+            .load_json_item_consistent::<TenantRecord>(&format!("TENANT#{tenant_id}"), "META")
+            .await?
+        else {
+            return Ok(None);
+        };
+        if let Some(c) = &self.secrets_cipher {
+            Ok(Some(c.unseal_tenant_record(&rec)?))
+        } else {
+            Ok(Some(rec))
+        }
+    }
+
+    /// Generic optimistic CAS mutation on `ACCOUNT#<account_id>` with 12 retries + jittered backoff.
+    pub async fn update_account_cas<F>(
+        &self,
+        account_id: &str,
+        mut mutate: F,
+    ) -> Result<Option<AccountRecord>>
+    where
+        F: FnMut(&mut AccountRecord) -> Result<()>,
+    {
+        const MAX_CAS_RETRIES: usize = 12;
+        let pk = format!("ACCOUNT#{account_id}");
+        for attempt in 0..MAX_CAS_RETRIES {
+            let out = self
+                .client
+                .get_item()
+                .table_name(&self.table_name)
+                .key("pk", AttributeValue::S(pk.clone()))
+                .key("sk", AttributeValue::S("ACCOUNT".to_string()))
+                .consistent_read(true)
+                .send()
+                .await
+                .with_context(|| format!("load ACCOUNT#{account_id} for CAS update failed"))?;
+            let Some(row) = out.item() else {
+                return Ok(None);
+            };
+            let Some(Ok(expected_json)) = row.get("record_json").map(|v| v.as_s()) else {
+                return Ok(None);
+            };
+            let expected_json = expected_json.clone();
+            let mut updated = self.deserialize_account(&expected_json)?;
+            mutate(&mut updated)?;
+            let new_json = self.serialize_account(&updated)?;
+            let res = self
+                .client
+                .put_item()
+                .table_name(&self.table_name)
+                .item("pk", AttributeValue::S(pk.clone()))
+                .item("sk", AttributeValue::S("ACCOUNT".to_string()))
+                .item("record_json", AttributeValue::S(new_json))
+                .condition_expression("attribute_exists(pk) AND record_json = :expected_json")
+                .expression_attribute_values(
+                    ":expected_json",
+                    AttributeValue::S(expected_json),
+                )
+                .send()
+                .await;
+            match res {
+                Ok(_) => {
+                    self.bump_control_version_best_effort(ControlVersionBump::accounts())
+                        .await;
+                    return Ok(Some(updated));
+                }
+                Err(e) if is_conditional_check_failed(&e) && attempt + 1 < MAX_CAS_RETRIES => {
+                    cas_backoff_sleep(attempt).await;
+                    continue;
+                }
+                Err(e) => return Err(e).context("update_account_cas failed"),
+            }
+        }
+        anyhow::bail!("update_account_cas exceeded CAS retries for {account_id}")
     }
 
     /// Atomically updates `TENANT#<tenant_id>.subscription_active` via CAS (`SOLID-005`).
@@ -1377,15 +1470,18 @@ impl ControlPlaneStore {
         anyhow::bail!("set_tenant_subscription_active_atomic exceeded CAS retries for {tenant_id}")
     }
 
-    /// Atomically checks app slot/PAYG capacity on `ACCOUNT#<org_id>`, attaches `tenant.tenant_id`,
-    /// inserts `TENANT#<tenant_id>`, and claims all `DOMAIN#<host>` locks in a single CAS transaction (`SOLID-007`).
-    pub async fn create_app_atomic(
+    /// Atomically checks app slot/PAYG capacity on `ACCOUNT#<org_id>`, auto-assigns an active
+    /// `PackageSlotRecord` if present, attaches `tenant.tenant_id`, inserts `TENANT#<tenant_id>`,
+    /// and claims all `DOMAIN#<host>` locks in a single CAS transaction (`SOLID-007`).
+    pub async fn create_app_with_slot_atomic(
         &self,
         account_id: &str,
         tenant: &TenantRecord,
-    ) -> Result<AccountRecord> {
-        const MAX_CAS_RETRIES: usize = 6;
+        preferred_tier: Option<PackageTier>,
+    ) -> Result<(AccountRecord, TenantRecord)> {
+        const MAX_CAS_RETRIES: usize = 12;
         let acc_pk = format!("ACCOUNT#{account_id}");
+        let now_s = now_epoch_s();
         for attempt in 0..MAX_CAS_RETRIES {
             let out = self
                 .client
@@ -1405,15 +1501,28 @@ impl ControlPlaneStore {
             };
             let expected_json = expected_json.clone();
             let mut updated_acc: AccountRecord = serde_json::from_str(&expected_json)?;
+            let mut tenant_to_save = tenant.clone();
             if !updated_acc
                 .owned_tenants
                 .iter()
                 .any(|t| t == &tenant.tenant_id)
             {
-                if let Err(msg) = updated_acc.can_create_app() {
+                if let Err(msg) = updated_acc.can_create_app_at(now_s) {
                     anyhow::bail!("{msg}");
                 }
                 updated_acc.owned_tenants.push(tenant.tenant_id.clone());
+                if let Some(sid) =
+                    updated_acc.find_unassigned_active_slot_id(now_s, preferred_tier)
+                {
+                    if let Some(slot) = updated_acc.slot_by_id_mut(&sid) {
+                        slot.assigned_tenant_id = Some(tenant.tenant_id.clone());
+                        tenant_to_save.assigned_slot_id = Some(slot.slot_id.clone());
+                        tenant_to_save.assigned_package_tier = Some(slot.tier);
+                        if tenant_to_save.period_start_epoch_s == 0 {
+                            tenant_to_save.period_start_epoch_s = slot.period_start_epoch_s;
+                        }
+                    }
+                }
             }
             let new_acc_json = serde_json::to_string(&updated_acc)?;
 
@@ -1425,12 +1534,12 @@ impl ControlPlaneStore {
             let mut t_item = HashMap::new();
             t_item.insert(
                 "pk".into(),
-                AttributeValue::S(format!("TENANT#{}", tenant.tenant_id)),
+                AttributeValue::S(format!("TENANT#{}", tenant_to_save.tenant_id)),
             );
             t_item.insert("sk".into(), AttributeValue::S("META".to_string()));
             t_item.insert(
                 "record_json".into(),
-                AttributeValue::S(self.serialize_tenant(tenant)?),
+                AttributeValue::S(self.serialize_tenant(&tenant_to_save)?),
             );
 
             let mut tx_items = vec![
@@ -1459,7 +1568,7 @@ impl ControlPlaneStore {
                     )
                     .build(),
             ];
-            for dom in &tenant.domains {
+            for dom in &tenant_to_save.domains {
                 let clean = dom.trim().trim_end_matches('.').to_ascii_lowercase();
                 if clean.is_empty() {
                     continue;
@@ -1467,7 +1576,10 @@ impl ControlPlaneStore {
                 let mut d_item = HashMap::new();
                 d_item.insert("pk".into(), AttributeValue::S(format!("DOMAIN#{clean}")));
                 d_item.insert("sk".into(), AttributeValue::S("LOCK".to_string()));
-                d_item.insert("tenant_id".into(), AttributeValue::S(tenant.tenant_id.clone()));
+                d_item.insert(
+                    "tenant_id".into(),
+                    AttributeValue::S(tenant_to_save.tenant_id.clone()),
+                );
                 d_item.insert("org_id".into(), AttributeValue::S(account_id.to_string()));
                 tx_items.push(
                     TransactWriteItem::builder()
@@ -1480,7 +1592,7 @@ impl ControlPlaneStore {
                                 )
                                 .expression_attribute_values(
                                     ":tid",
-                                    AttributeValue::S(tenant.tenant_id.clone()),
+                                    AttributeValue::S(tenant_to_save.tenant_id.clone()),
                                 )
                                 .build()?,
                         )
@@ -1507,7 +1619,7 @@ impl ControlPlaneStore {
                     } else {
                         updated_acc
                     };
-                    return Ok(unsealed);
+                    return Ok((unsealed, tenant_to_save));
                 }
                 Err(sdk_err) if is_conditional_check_failed(&sdk_err) => {
                     if let Some(
@@ -1521,6 +1633,7 @@ impl ControlPlaneStore {
                             .map(|c| c == "ConditionalCheckFailed")
                             .unwrap_or(false);
                         if acc_failed && attempt + 1 < MAX_CAS_RETRIES {
+                            cas_backoff_sleep(attempt).await;
                             continue;
                         }
                     }
@@ -1530,6 +1643,16 @@ impl ControlPlaneStore {
             }
         }
         anyhow::bail!("create_app_atomic exceeded CAS retries for {account_id}")
+    }
+
+    pub async fn create_app_atomic(
+        &self,
+        account_id: &str,
+        tenant: &TenantRecord,
+    ) -> Result<AccountRecord> {
+        self.create_app_with_slot_atomic(account_id, tenant, None)
+            .await
+            .map(|(acc, _)| acc)
     }
 
     /// Persists a batch of usage deltas to the control-plane ledger table with a 7-day TTL
@@ -1631,9 +1754,11 @@ impl ControlPlaneStore {
                 .cloned();
             let acc_to_write = if let Some(ref exp_json) = expected_acc_json {
                 let mut cur: AccountRecord = serde_json::from_str(exp_json)?;
+                let now_s = now_epoch_s();
                 let mut net_new = 0u32;
                 for tid in tenants_to_delete {
                     cur.owned_tenants.retain(|t| t != tid);
+                    cur.unassign_tenant_slot(tid);
                 }
                 for t in tenants_to_upsert {
                     if !cur.owned_tenants.iter().any(|x| x == &t.tenant_id) {
@@ -1641,19 +1766,24 @@ impl ControlPlaneStore {
                     }
                 }
                 if net_new > 0 {
-                    let projected = (cur.owned_tenants.len() as u32).saturating_add(net_new);
-                    if projected > cur.paid_app_slots
-                        && cur.prepaid_microcents < solid_hosted_common::MICROCENTS_PER_USD
-                    {
-                        anyhow::bail!(
-                            "payment required: insufficient paid app slots ({}) or prepaid credits",
-                            cur.paid_app_slots
-                        );
+                    if let Err(msg) = cur.can_create_additional_apps_at(net_new, now_s) {
+                        anyhow::bail!("{msg}");
                     }
                 }
                 for t in tenants_to_upsert {
                     if !cur.owned_tenants.iter().any(|x| x == &t.tenant_id) {
                         cur.owned_tenants.push(t.tenant_id.clone());
+                    }
+                    if let Some(slot_id) = t.assigned_slot_id.as_deref() {
+                        if let Some(slot) = cur.slot_by_id_mut(slot_id) {
+                            slot.assigned_tenant_id = Some(t.tenant_id.clone());
+                        }
+                    } else if cur.slot_for_tenant(&t.tenant_id).is_none() {
+                        if let Some(sid) = cur.find_unassigned_active_slot_id(now_s, None) {
+                            if let Some(slot) = cur.slot_by_id_mut(&sid) {
+                                slot.assigned_tenant_id = Some(t.tenant_id.clone());
+                            }
+                        }
                     }
                 }
                 serde_json::to_string(&cur)?
@@ -2034,6 +2164,7 @@ impl ControlPlaneStore {
                 let mut cur: AccountRecord = serde_json::from_str(exp_json)?;
                 for tid in tenants_to_delete {
                     cur.owned_tenants.retain(|t| t != tid);
+                    cur.unassign_tenant_slot(tid);
                 }
                 serde_json::to_string(&cur)?
             } else {
@@ -2149,6 +2280,7 @@ impl ControlPlaneStore {
             let acc_to_write = if let Some(ref exp_json) = expected_acc_json {
                 let mut cur: AccountRecord = serde_json::from_str(exp_json)?;
                 cur.owned_tenants.retain(|t| t != tenant_id);
+                cur.unassign_tenant_slot(tenant_id);
                 serde_json::to_string(&cur)?
             } else {
                 self.serialize_account(account)?
@@ -2771,9 +2903,30 @@ impl ControlPlaneStore {
         slots_to_remove: Option<u32>,
         ttl_epoch_s: u64,
     ) -> Result<StripeApplyOutcome> {
-        const MAX_CAS_RETRIES: usize = 6;
+        self.revoke_stripe_slots_with_sub_atomic(
+            event_id,
+            account_id,
+            slots_to_remove,
+            None,
+            false,
+            ttl_epoch_s,
+        )
+        .await
+    }
+
+    pub async fn revoke_stripe_slots_with_sub_atomic(
+        &self,
+        event_id: &str,
+        account_id: &str,
+        slots_to_remove: Option<u32>,
+        stripe_subscription_id: Option<&str>,
+        mark_grace: bool,
+        ttl_epoch_s: u64,
+    ) -> Result<StripeApplyOutcome> {
+        const MAX_CAS_RETRIES: usize = 12;
         let acc_pk = format!("ACCOUNT#{account_id}");
         let evt_pk = format!("STRIPE_EVENT#{event_id}");
+        let now_s = now_epoch_s();
         for attempt in 0..MAX_CAS_RETRIES {
             let out = self
                 .client
@@ -2792,9 +2945,37 @@ impl ControlPlaneStore {
             };
             let expected_json = expected_json.clone();
             let mut updated: AccountRecord = serde_json::from_str(&expected_json)?;
-            match slots_to_remove {
-                Some(n) => updated.paid_app_slots = updated.paid_app_slots.saturating_sub(n),
-                None => updated.paid_app_slots = 0,
+            let mut matched_sub = false;
+            if let Some(sub_id) = stripe_subscription_id.filter(|s| !s.is_empty()) {
+                for slot in &mut updated.package_slots {
+                    if slot.stripe_subscription_id.as_deref() == Some(sub_id) {
+                        slot.status = if mark_grace {
+                            SlotStatus::Grace
+                        } else {
+                            SlotStatus::Cancelled
+                        };
+                        matched_sub = true;
+                    }
+                }
+            }
+            if matched_sub {
+                updated.sync_paid_app_slots_counter(now_s);
+            } else {
+                match slots_to_remove {
+                    Some(n) => updated.paid_app_slots = updated.paid_app_slots.saturating_sub(n),
+                    None => {
+                        updated.paid_app_slots = 0;
+                        for slot in &mut updated.package_slots {
+                            if slot.tier.is_paid() {
+                                slot.status = if mark_grace {
+                                    SlotStatus::Grace
+                                } else {
+                                    SlotStatus::Cancelled
+                                };
+                            }
+                        }
+                    }
+                }
             }
             if updated.paid_app_slots == 0 && updated.prepaid_microcents > 0 {
                 updated.billing_mode = BillingMode::Payg;
@@ -3066,6 +3247,462 @@ impl ControlPlaneStore {
         anyhow::bail!("apply_stripe_refund_atomic exceeded CAS retries for {account_id}")
     }
 
+    /// Atomically claims `STRIPE_EVENT#<event_id>`, inserts newly purchased Starter/Pro/Scale
+    /// `PackageSlotRecord`s onto `ACCOUNT#<account_id>`, and optionally assigns the first slot
+    /// in-place to `assign_tenant_id` (reactivating a stopped/grace app and releasing any trial slot
+    /// without extending its 40-day expiry).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_stripe_packages_atomic(
+        &self,
+        event_id: &str,
+        account_id: &str,
+        new_slots: &[PackageSlotRecord],
+        stripe_customer_id: Option<&str>,
+        assign_tenant_id: Option<&str>,
+        now_s: u64,
+        ttl_epoch_s: u64,
+    ) -> Result<StripeApplyOutcome> {
+        const MAX_CAS_RETRIES: usize = 12;
+        let acc_pk = format!("ACCOUNT#{account_id}");
+        let evt_pk = format!("STRIPE_EVENT#{event_id}");
+
+        for attempt in 0..MAX_CAS_RETRIES {
+            let out = self
+                .client
+                .get_item()
+                .table_name(&self.table_name)
+                .key("pk", AttributeValue::S(acc_pk.clone()))
+                .key("sk", AttributeValue::S("ACCOUNT".to_string()))
+                .consistent_read(true)
+                .send()
+                .await
+                .with_context(|| format!("load ACCOUNT#{account_id} for Stripe packages failed"))?;
+            let Some(row) = out.item() else {
+                return Ok(StripeApplyOutcome::AccountNotFound);
+            };
+            let Some(Ok(expected_json)) = row.get("record_json").map(|v| v.as_s()) else {
+                return Ok(StripeApplyOutcome::AccountNotFound);
+            };
+            let expected_json = expected_json.clone();
+            let mut updated: AccountRecord = serde_json::from_str(&expected_json)?;
+            if let Some(cid) = stripe_customer_id {
+                updated.stripe_customer_id = Some(cid.to_string());
+            }
+            let first_slot = new_slots.first().cloned();
+            let added_summary: Vec<serde_json::Value> = new_slots
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "slot_id": s.slot_id,
+                        "tier": s.tier,
+                        "interval": s.interval
+                    })
+                })
+                .collect();
+            updated.package_slots.extend_from_slice(new_slots);
+            updated.sync_paid_app_slots_counter(now_s);
+            updated.billing_mode = BillingMode::BaseApps;
+            updated.record_audit(
+                None,
+                None,
+                "slot_purchased",
+                serde_json::json!({ "stripe_event_id": event_id, "slots": added_summary }),
+                now_s,
+            );
+
+            let mut assigned_pair: Option<(String, PackageSlotRecord)> = None;
+            if let (Some(tid), Some(first)) = (assign_tenant_id, first_slot) {
+                if updated.owned_tenants.iter().any(|t| t == tid) {
+                    if let Ok((slot, _)) = updated.assign_slot_to_tenant(&first.slot_id, tid, None, now_s) {
+                        updated.record_audit(
+                            None,
+                            None,
+                            "slot_assigned",
+                            serde_json::json!({ "slot_id": slot.slot_id, "app_id": tid, "source": "stripe_checkout" }),
+                            now_s,
+                        );
+                        assigned_pair = Some((tid.to_string(), slot));
+                    }
+                }
+            }
+
+            let new_json = serde_json::to_string(&updated)?;
+            let mut evt_item = HashMap::new();
+            evt_item.insert("pk".into(), AttributeValue::S(evt_pk.clone()));
+            evt_item.insert("sk".into(), AttributeValue::S("EVENT".to_string()));
+            evt_item.insert("account_id".into(), AttributeValue::S(account_id.to_string()));
+            evt_item.insert("ttl_epoch_s".into(), AttributeValue::N(ttl_epoch_s.to_string()));
+
+            let mut acc_item = HashMap::new();
+            acc_item.insert("pk".into(), AttributeValue::S(acc_pk.clone()));
+            acc_item.insert("sk".into(), AttributeValue::S("ACCOUNT".to_string()));
+            acc_item.insert("record_json".into(), AttributeValue::S(new_json));
+
+            let mut tx_items = vec![
+                TransactWriteItem::builder()
+                    .put(
+                        Put::builder()
+                            .table_name(&self.table_name)
+                            .set_item(Some(evt_item))
+                            .condition_expression("attribute_not_exists(pk)")
+                            .build()?,
+                    )
+                    .build(),
+                TransactWriteItem::builder()
+                    .put(
+                        Put::builder()
+                            .table_name(&self.table_name)
+                            .set_item(Some(acc_item))
+                            .condition_expression(
+                                "attribute_exists(pk) AND record_json = :expected_json",
+                            )
+                            .expression_attribute_values(
+                                ":expected_json",
+                                AttributeValue::S(expected_json),
+                            )
+                            .build()?,
+                    )
+                    .build(),
+            ];
+
+            let mut updated_tenant = false;
+            if let Some((ref tid, ref slot)) = assigned_pair {
+                let t_pk = format!("TENANT#{tid}");
+                let t_out = self
+                    .client
+                    .get_item()
+                    .table_name(&self.table_name)
+                    .key("pk", AttributeValue::S(t_pk.clone()))
+                    .key("sk", AttributeValue::S("META".to_string()))
+                    .consistent_read(true)
+                    .send()
+                    .await?;
+                if let Some(t_exp_json) = t_out
+                    .item()
+                    .and_then(|r| r.get("record_json"))
+                    .and_then(|v| v.as_s().ok())
+                    .cloned()
+                {
+                    let mut t_rec: TenantRecord = serde_json::from_str(&t_exp_json)?;
+                    t_rec.subscription_active = true;
+                    t_rec.assigned_slot_id = Some(slot.slot_id.clone());
+                    t_rec.assigned_package_tier = Some(slot.tier);
+                    let mut t_item = HashMap::new();
+                    t_item.insert("pk".into(), AttributeValue::S(t_pk));
+                    t_item.insert("sk".into(), AttributeValue::S("META".to_string()));
+                    t_item.insert(
+                        "record_json".into(),
+                        AttributeValue::S(serde_json::to_string(&t_rec)?),
+                    );
+                    tx_items.push(
+                        TransactWriteItem::builder()
+                            .put(
+                                Put::builder()
+                                    .table_name(&self.table_name)
+                                    .set_item(Some(t_item))
+                                    .condition_expression(
+                                        "attribute_exists(pk) AND record_json = :expected_json",
+                                    )
+                                    .expression_attribute_values(
+                                        ":expected_json",
+                                        AttributeValue::S(t_exp_json),
+                                    )
+                                    .build()?,
+                            )
+                            .build(),
+                    );
+                    updated_tenant = true;
+                }
+            }
+
+            match self
+                .client
+                .transact_write_items()
+                .set_transact_items(Some(tx_items))
+                .send()
+                .await
+            {
+                Ok(_) => {
+                    self.bump_control_version_best_effort(ControlVersionBump {
+                        tenants: updated_tenant,
+                        accounts: true,
+                        ..ControlVersionBump::default()
+                    })
+                    .await;
+                    let unsealed = if let Some(c) = &self.secrets_cipher {
+                        c.unseal_account_record(&updated)?
+                    } else {
+                        updated
+                    };
+                    return Ok(StripeApplyOutcome::Applied(unsealed));
+                }
+                Err(sdk_err) => {
+                    if let Some(
+                        aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::TransactionCanceledException(tce),
+                    ) = sdk_err.as_service_error()
+                    {
+                        let reasons = tce.cancellation_reasons();
+                        if reasons
+                            .first()
+                            .and_then(|r| r.code())
+                            .map(|c| c == "ConditionalCheckFailed")
+                            .unwrap_or(false)
+                        {
+                            return Ok(StripeApplyOutcome::Duplicate);
+                        }
+                        if reasons
+                            .iter()
+                            .skip(1)
+                            .any(|r| r.code() == Some("ConditionalCheckFailed"))
+                            && attempt + 1 < MAX_CAS_RETRIES
+                        {
+                            cas_backoff_sleep(attempt).await;
+                            continue;
+                        }
+                    }
+                    return Err(sdk_err).context("apply_stripe_packages_atomic failed");
+                }
+            }
+        }
+        anyhow::bail!("apply_stripe_packages_atomic exceeded CAS retries for {account_id}")
+    }
+
+    /// Atomically handles `customer.subscription.updated` webhooks (renewal extension,
+    /// scheduled period-end downgrade application, `cancel_at_period_end`, and status changes),
+    /// strictly preserving `BaseLegacy` slots without auto-converting them.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_stripe_subscription_atomic(
+        &self,
+        event_id: &str,
+        account_id: &str,
+        subscription_id: &str,
+        stripe_status: &str,
+        current_period_end: Option<u64>,
+        cancel_at_period_end: bool,
+        grace_days: u64,
+        ttl_epoch_s: u64,
+    ) -> Result<StripeApplyOutcome> {
+        const MAX_CAS_RETRIES: usize = 12;
+        let acc_pk = format!("ACCOUNT#{account_id}");
+        let evt_pk = format!("STRIPE_EVENT#{event_id}");
+        let now_s = now_epoch_s();
+
+        for attempt in 0..MAX_CAS_RETRIES {
+            let out = self
+                .client
+                .get_item()
+                .table_name(&self.table_name)
+                .key("pk", AttributeValue::S(acc_pk.clone()))
+                .key("sk", AttributeValue::S("ACCOUNT".to_string()))
+                .consistent_read(true)
+                .send()
+                .await?;
+            let Some(row) = out.item() else {
+                return Ok(StripeApplyOutcome::AccountNotFound);
+            };
+            let Some(Ok(expected_json)) = row.get("record_json").map(|v| v.as_s()) else {
+                return Ok(StripeApplyOutcome::AccountNotFound);
+            };
+            let expected_json = expected_json.clone();
+            let mut updated: AccountRecord = serde_json::from_str(&expected_json)?;
+            for slot in &mut updated.package_slots {
+                if slot.stripe_subscription_id.as_deref() != Some(subscription_id) {
+                    continue;
+                }
+                slot.cancel_at_period_end = cancel_at_period_end;
+                if let Some(cpe) = current_period_end {
+                    let rolled_over = cpe > slot.paid_through_epoch_s && slot.paid_through_epoch_s > 0;
+                    slot.paid_through_epoch_s = cpe;
+                    slot.grace_until_epoch_s =
+                        cpe.saturating_add(grace_days.saturating_mul(solid_hosted_common::SECONDS_PER_DAY));
+                    // Apply scheduled period-end downgrade ONLY when the new period actually starts
+                    // (and never auto-convert BaseLegacy unless explicitly scheduled).
+                    if rolled_over {
+                        if let Some(next_tier) = slot.scheduled_downgrade_tier.take() {
+                            slot.tier = next_tier;
+                        }
+                    }
+                }
+                slot.status = match stripe_status {
+                    "active" | "trialing" => SlotStatus::Active,
+                    "past_due" | "unpaid" => SlotStatus::Grace,
+                    "canceled" | "incomplete_expired" => SlotStatus::Cancelled,
+                    _ => slot.status,
+                };
+            }
+            updated.sync_paid_app_slots_counter(now_s);
+            let new_json = serde_json::to_string(&updated)?;
+            let mut evt_item = HashMap::new();
+            evt_item.insert("pk".into(), AttributeValue::S(evt_pk.clone()));
+            evt_item.insert("sk".into(), AttributeValue::S("EVENT".to_string()));
+            evt_item.insert("account_id".into(), AttributeValue::S(account_id.to_string()));
+            evt_item.insert("ttl_epoch_s".into(), AttributeValue::N(ttl_epoch_s.to_string()));
+            let mut acc_item = HashMap::new();
+            acc_item.insert("pk".into(), AttributeValue::S(acc_pk.clone()));
+            acc_item.insert("sk".into(), AttributeValue::S("ACCOUNT".to_string()));
+            acc_item.insert("record_json".into(), AttributeValue::S(new_json));
+            let tx_items = vec![
+                TransactWriteItem::builder()
+                    .put(
+                        Put::builder()
+                            .table_name(&self.table_name)
+                            .set_item(Some(evt_item))
+                            .condition_expression("attribute_not_exists(pk)")
+                            .build()?,
+                    )
+                    .build(),
+                TransactWriteItem::builder()
+                    .put(
+                        Put::builder()
+                            .table_name(&self.table_name)
+                            .set_item(Some(acc_item))
+                            .condition_expression(
+                                "attribute_exists(pk) AND record_json = :expected_json",
+                            )
+                            .expression_attribute_values(
+                                ":expected_json",
+                                AttributeValue::S(expected_json),
+                            )
+                            .build()?,
+                    )
+                    .build(),
+            ];
+            match self
+                .client
+                .transact_write_items()
+                .set_transact_items(Some(tx_items))
+                .send()
+                .await
+            {
+                Ok(_) => {
+                    self.bump_control_version_best_effort(ControlVersionBump::accounts())
+                        .await;
+                    let unsealed = if let Some(c) = &self.secrets_cipher {
+                        c.unseal_account_record(&updated)?
+                    } else {
+                        updated
+                    };
+                    return Ok(StripeApplyOutcome::Applied(unsealed));
+                }
+                Err(sdk_err) => {
+                    if let Some(
+                        aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::TransactionCanceledException(tce),
+                    ) = sdk_err.as_service_error()
+                    {
+                        let reasons = tce.cancellation_reasons();
+                        if reasons
+                            .first()
+                            .and_then(|r| r.code())
+                            .map(|c| c == "ConditionalCheckFailed")
+                            .unwrap_or(false)
+                        {
+                            return Ok(StripeApplyOutcome::Duplicate);
+                        }
+                        if reasons
+                            .get(1)
+                            .and_then(|r| r.code())
+                            .map(|c| c == "ConditionalCheckFailed")
+                            .unwrap_or(false)
+                            && attempt + 1 < MAX_CAS_RETRIES
+                        {
+                            cas_backoff_sleep(attempt).await;
+                            continue;
+                        }
+                    }
+                    return Err(sdk_err).context("update_stripe_subscription_atomic failed");
+                }
+            }
+        }
+        anyhow::bail!("update_stripe_subscription_atomic exceeded CAS retries for {account_id}")
+    }
+
+    /// Permanently records a privacy-conscious salted SHA-256 anti-duplicate-trial claim.
+    /// Returns `Ok(true)` if newly claimed, `Ok(false)` if already claimed.
+    pub async fn claim_trial_unique(&self, rec: &TrialClaimRecord) -> Result<bool> {
+        let res = self
+            .client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(format!("TRIAL_CLAIM#{}", rec.claim_hash)))
+            .item("sk", AttributeValue::S("TRIAL_CLAIM".to_string()))
+            .item("record_json", AttributeValue::S(serde_json::to_string(rec)?))
+            .condition_expression("attribute_not_exists(pk)")
+            .send()
+            .await;
+        match res {
+            Ok(_) => Ok(true),
+            Err(e) if is_conditional_check_failed(&e) => Ok(false),
+            Err(e) => Err(e).context("control-plane claim_trial_unique failed"),
+        }
+    }
+
+    pub async fn has_trial_claim(&self, claim_hash: &str) -> Result<bool> {
+        let out = self
+            .client
+            .get_item()
+            .table_name(&self.table_name)
+            .consistent_read(true)
+            .key("pk", AttributeValue::S(format!("TRIAL_CLAIM#{claim_hash}")))
+            .key("sk", AttributeValue::S("TRIAL_CLAIM".to_string()))
+            .send()
+            .await
+            .context("control-plane has_trial_claim failed")?;
+        Ok(out.item().is_some())
+    }
+
+    /// Atomically checks and increments the daily IP signup rate-limit counter (`TRIAL_IP#<day>#<hash>`).
+    pub async fn try_consume_ip_signup_atomic(
+        &self,
+        day_bucket: u64,
+        ip_hash: &str,
+        max_per_day: usize,
+        ttl_epoch_s: u64,
+    ) -> Result<bool> {
+        if max_per_day == 0 {
+            return Ok(false);
+        }
+        let pk = format!("TRIAL_IP#{day_bucket}#{ip_hash}");
+        let res = self
+            .client
+            .update_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(pk))
+            .key("sk", AttributeValue::S("RATE".to_string()))
+            .update_expression("SET ttl_epoch_s = :ttl ADD signup_count :one")
+            .condition_expression("attribute_not_exists(signup_count) OR signup_count < :max")
+            .expression_attribute_values(":one", AttributeValue::N("1".to_string()))
+            .expression_attribute_values(":max", AttributeValue::N(max_per_day.to_string()))
+            .expression_attribute_values(":ttl", AttributeValue::N(ttl_epoch_s.to_string()))
+            .send()
+            .await;
+        match res {
+            Ok(_) => Ok(true),
+            Err(e) if is_conditional_check_failed(&e) => Ok(false),
+            Err(e) => Err(e).context("control-plane try_consume_ip_signup_atomic failed"),
+        }
+    }
+
+    /// Persists an org billing/slot/trial audit event (`PK = AUDIT#<org_id>`, 90-day TTL).
+    pub async fn save_audit_event(&self, ev: &OrgAuditEvent) -> Result<()> {
+        let ttl = ev
+            .timestamp_epoch_s
+            .saturating_add(90 * solid_hosted_common::SECONDS_PER_DAY);
+        self.client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(format!("AUDIT#{}", ev.org_id)))
+            .item(
+                "sk",
+                AttributeValue::S(format!("TS#{}#{}", ev.timestamp_epoch_s, ev.event_id)),
+            )
+            .item("record_json", AttributeValue::S(serde_json::to_string(ev)?))
+            .item("ttl_epoch_s", AttributeValue::N(ttl.to_string()))
+            .send()
+            .await
+            .context("control-plane save_audit_event failed")?;
+        Ok(())
+    }
+
     /// Atomically claims a Stripe webhook event ID across all ECS replicas (`SOLID-013`).
     /// Returns `Ok(true)` if newly claimed, `Ok(false)` if already processed on ANY replica.
     pub async fn claim_stripe_event_atomic(
@@ -3131,25 +3768,169 @@ impl ControlPlaneStore {
         Ok(())
     }
 
-    pub async fn save_mcp_token(&self, tok: &McpTokenRecord) -> Result<()> {
-        let pk = format!("MCPTOKEN#{}", tok.token_sha256);
-        let ttl = if tok.revoked {
+    fn compute_mcp_token_ttl(tok: &McpTokenRecord) -> u64 {
+        if tok.revoked {
             let short_ttl = now_epoch_s().saturating_add(REVOKED_MCP_TOKEN_TTL_SECS);
             if tok.expires_at_epoch_s > 0 {
                 tok.expires_at_epoch_s.min(short_ttl)
             } else {
                 short_ttl
             }
-        } else if tok.expires_at_epoch_s > 0 {
-            tok.expires_at_epoch_s
         } else {
-            now_epoch_s().saturating_add(DEFAULT_MCP_TOKEN_TTL_SECS)
-        };
+            let inactive_ttl = tok.inactive_expires_at().max(0) as u64;
+            if inactive_ttl > 0 {
+                inactive_ttl
+            } else if tok.expires_at_epoch_s > 0 {
+                tok.expires_at_epoch_s
+            } else {
+                now_epoch_s().saturating_add(DEFAULT_MCP_TOKEN_TTL_SECS)
+            }
+        }
+    }
+
+    pub async fn save_mcp_token(&self, tok: &McpTokenRecord) -> Result<()> {
+        let pk = format!("MCPTOKEN#{}", tok.token_sha256);
+        let ttl = Self::compute_mcp_token_ttl(tok);
         self.save_json_item_with_ttl(&pk, "MCPTOKEN", tok, ttl)
             .await?;
         self.bump_control_version_best_effort(ControlVersionBump::accounts())
             .await;
         Ok(())
+    }
+
+    /// Persists a throttled `last_used_at` touch and refreshed inactivity DynamoDB TTL
+    /// without bumping `CONTROL#VERSION` (avoids replica sync churn on passive auth reads).
+    pub async fn save_mcp_token_touch(&self, tok: &McpTokenRecord) -> Result<()> {
+        let pk = format!("MCPTOKEN#{}", tok.token_sha256);
+        let ttl = Self::compute_mcp_token_ttl(tok);
+        self.save_json_item_with_ttl(&pk, "MCPTOKEN", tok, ttl)
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_mcp_token_no_bump(&self, token_sha256: &str) -> Result<()> {
+        self.client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(format!("MCPTOKEN#{token_sha256}")))
+            .key("sk", AttributeValue::S("MCPTOKEN".to_string()))
+            .send()
+            .await
+            .with_context(|| {
+                format!("control-plane delete_mcp_token MCPTOKEN#{token_sha256} failed")
+            })?;
+        Ok(())
+    }
+
+    /// Permanently removes an expired or inactive `MCPTOKEN#` record and bumps `CONTROL#VERSION`.
+    pub async fn delete_mcp_token(&self, token_sha256: &str) -> Result<()> {
+        self.delete_mcp_token_no_bump(token_sha256).await?;
+        self.bump_control_version_best_effort(ControlVersionBump::accounts())
+            .await;
+        Ok(())
+    }
+
+    /// Permanently removes a dynamically registered `OAUTH_CLIENT#` record.
+    pub async fn delete_oauth_client(&self, client_id: &str) -> Result<()> {
+        self.client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(format!("OAUTH_CLIENT#{client_id}")))
+            .key("sk", AttributeValue::S("OAUTH_CLIENT".to_string()))
+            .send()
+            .await
+            .with_context(|| {
+                format!("control-plane delete_oauth_client OAUTH_CLIENT#{client_id} failed")
+            })?;
+        Ok(())
+    }
+
+    /// Sweeps DynamoDB `MCPTOKEN#` and `OAUTH_CLIENT#` records inactive for >= 90 days at `now_s`.
+    /// Bumps `CONTROL#VERSION` (accounts) ONLY when at least one expired token or client was removed.
+    /// Returns `(removed_tokens, removed_clients, removed_token_hashes, removed_client_ids)`.
+    pub async fn purge_inactive_connections_and_clients(
+        &self,
+        now_s: u64,
+    ) -> Result<(usize, usize, Vec<String>, Vec<String>)> {
+        let token_rows = self
+            .query_items_by_sk_or_scan(
+                "MCPTOKEN",
+                Some("MCPTOKEN#"),
+                "control-plane scan MCPTOKEN# for inactivity cleanup failed",
+            )
+            .await?;
+        let mut removed_hashes = Vec::new();
+        let mut active_clients: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for row in token_rows {
+            let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) else {
+                continue;
+            };
+            let Ok(tok) = serde_json::from_str::<McpTokenRecord>(json) else {
+                continue;
+            };
+            if tok.is_inactive_expired(now_s) {
+                self.delete_mcp_token_no_bump(&tok.token_sha256).await?;
+                removed_hashes.push(tok.token_sha256);
+            } else if !tok.revoked
+                && (tok.expires_at_epoch_s == 0 || now_s < tok.expires_at_epoch_s)
+            {
+                if let Some(cid) = tok.bound_client_id {
+                    active_clients.insert(cid);
+                }
+            }
+        }
+
+        let client_rows = self
+            .query_items_by_sk_or_scan(
+                "OAUTH_CLIENT",
+                Some("OAUTH_CLIENT#"),
+                "control-plane scan OAUTH_CLIENT# for inactivity cleanup failed",
+            )
+            .await?;
+        let mut removed_clients = Vec::new();
+        for row in client_rows {
+            let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
+                continue;
+            };
+            let Some(cid) = val.get("client_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let created_at = val
+                .get("created_at_epoch_s")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as i64;
+            let last_used = val
+                .get("last_used_at")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(created_at);
+            let inactive_expired = (now_s as i64).saturating_sub(last_used)
+                >= solid_hosted_common::INACTIVE_CONNECTION_TTL_SECS;
+            let hard_exp = val
+                .get("expires_at_epoch_s")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let expired = inactive_expired || (hard_exp > 0 && now_s >= hard_exp);
+            if expired && !active_clients.contains(cid) {
+                self.delete_oauth_client(cid).await?;
+                removed_clients.push(cid.to_string());
+            }
+        }
+
+        let removed_tok_count = removed_hashes.len();
+        let removed_cli_count = removed_clients.len();
+        if removed_tok_count > 0 || removed_cli_count > 0 {
+            self.bump_control_version_best_effort(ControlVersionBump::accounts())
+                .await;
+        }
+        Ok((
+            removed_tok_count,
+            removed_cli_count,
+            removed_hashes,
+            removed_clients,
+        ))
     }
 
     pub async fn save_session(&self, sess: &SessionRecord) -> Result<()> {
@@ -3457,7 +4238,7 @@ impl ControlPlaneStore {
             }
             Some("MCPTOKEN") => {
                 if let Ok(rec) = serde_json::from_str::<McpTokenRecord>(json) {
-                    if rec.expires_at_epoch_s > now {
+                    if rec.expires_at_epoch_s > now && !rec.is_inactive_expired(now) {
                         mcp_tokens.insert(rec.token_sha256.clone(), rec);
                     }
                 }

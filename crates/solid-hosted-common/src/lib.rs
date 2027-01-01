@@ -14,11 +14,20 @@ pub use secrets::{
     ENCRYPTED_SECRET_PREFIX,
 };
 pub use billing::{
-    now_epoch_s, render_env_views, AccountRecord, AccountStore, AuthContext, BasePackagePricing,
-    BillingMode, EnvVarEntry, EnvVarView, McpTokenRecord, OrgRole, OrgUser, PasskeyCredential,
-    PasskeyInvite, PaygPricing, PricingCatalog, SessionRecord, ALL_SUPPORTED_OAUTH_SCOPES,
-    BASE_APP_ANNUAL_USD_CENTS, BASE_APP_MONTHLY_MIN_APPS, BASE_APP_MONTHLY_USD_CENTS,
-    DEFAULT_MCP_TOKEN_TTL_SECS, DEFAULT_SESSION_TTL_SECS, MICROCENTS_PER_USD,
+    advance_billing_period, hash_trial_identifier, now_epoch_s, render_env_views, AccountRecord,
+    AccountStore, AppDiagnosticCode, AppUnavailabilityDiagnostic, AppsWithoutPackagePolicy,
+    AuthContext, BasePackagePricing, BillingMode, EnvVarEntry, EnvVarView, McpAuthOutcome,
+    McpTokenRecord, OrgAuditEvent, OrgRole, OrgUser, PackageAllowance, PackageCatalogEntry,
+    PackageSlotRecord, PackageTier, PasskeyCredential, PasskeyInvite, PaygPricing, PricingCatalog,
+    SessionRecord, SlotInterval, SlotStatus, TrialCatalogInfo, TrialClaimRecord, TrialConfig,
+    ALL_SUPPORTED_OAUTH_SCOPES, BASE_APP_ANNUAL_USD_CENTS, BASE_APP_MONTHLY_MIN_APPS,
+    BASE_APP_MONTHLY_USD_CENTS, DEFAULT_MCP_TOKEN_TTL_SECS, DEFAULT_SESSION_TTL_SECS,
+    DEFAULT_TRIAL_DURATION_DAYS, DEFAULT_TRIAL_GRACE_DAYS, DEFAULT_TRIAL_MAX_ACTIVE_GLOBAL,
+    DEFAULT_TRIAL_MAX_SIGNUPS_PER_IP_DAY, INACTIVE_CONNECTION_TTL_DAYS,
+    INACTIVE_CONNECTION_TTL_SECS, INACTIVE_TOUCH_THROTTLE_SECS, MICROCENTS_PER_USD,
+    PACKAGE_ANNUAL_MIN_SLOTS, PACKAGE_MONTHLY_MIN_SLOTS, PRO_ANNUAL_USD_CENTS,
+    PRO_MONTHLY_USD_CENTS, SCALE_ANNUAL_USD_CENTS, SCALE_MONTHLY_USD_CENTS, SECONDS_PER_DAY,
+    STARTER_ANNUAL_USD_CENTS, STARTER_MONTHLY_USD_CENTS, TRIAL_SCOPED_OAUTH_SCOPES,
 };
 pub use cloudflare::{
     is_reserved_platform_hostname, CloudflareSaasConfig, CloudflareSaasError, CloudflareSaasState,
@@ -320,6 +329,21 @@ pub struct TenantRecord {
     /// Platform-managed S3 stack volume mounts (`solid-hosted-stack-volumes/<user>/<stack>/<vol>`).
     #[serde(default)]
     pub stack_volumes: Vec<StackVolumeMount>,
+    /// Assigned `PackageSlotRecord.slot_id` (if this app is currently assigned to a package slot).
+    #[serde(default)]
+    pub assigned_slot_id: Option<String>,
+    /// Cached `PackageTier` of the currently assigned slot (`TrialStarter | Starter | Pro | Scale | BaseLegacy`).
+    #[serde(default)]
+    pub assigned_package_tier: Option<PackageTier>,
+    /// Start timestamp (epoch seconds) of the current 30-day billing allowance period for this app.
+    #[serde(default)]
+    pub period_start_epoch_s: u64,
+    /// Fuel covered by included package allowances in the current period (anti-reset tracking across slot swaps).
+    #[serde(default)]
+    pub app_period_covered_fuel: u64,
+    /// Egress bytes covered by included package allowances in the current period (anti-reset tracking across slot swaps).
+    #[serde(default)]
+    pub app_period_covered_egress: u64,
 }
 
 impl Default for TenantRecord {
@@ -347,14 +371,128 @@ impl Default for TenantRecord {
             stack_hostname: None,
             stack_networks: Vec::new(),
             stack_volumes: Vec::new(),
+            assigned_slot_id: None,
+            assigned_package_tier: None,
+            period_start_epoch_s: 0,
+            app_period_covered_fuel: 0,
+            app_period_covered_egress: 0,
         }
     }
+}
+
+/// Returns `true` if `host` is a customer custom domain (not a default `*.grexie.dev` platform subdomain).
+pub fn is_custom_domain_hostname(host: &str) -> bool {
+    let clean = normalize_domain_key(host);
+    if clean.is_empty() {
+        return false;
+    }
+    let base = public_app_base_domain();
+    let suffix = format!(".{base}");
+    if clean == base || clean.ends_with(&suffix) {
+        return false;
+    }
+    if clean == "solid.grexie.com" || clean.ends_with(".solid.grexie.com") {
+        return false;
+    }
+    true
 }
 
 impl TenantRecord {
     /// Current `solid:db` data stored in megabytes (MiB = 1,048,576 bytes).
     pub fn db_storage_mb(&self) -> f64 {
         self.db_storage_bytes as f64 / BYTES_PER_MB as f64
+    }
+
+    /// Returns all distinct custom domains (active + pending) attached to this app,
+    /// excluding default `*.grexie.dev` platform subdomains.
+    pub fn custom_domains_all(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for d in self.domains.iter().chain(self.pending_domains.iter()) {
+            let clean = normalize_domain_key(d);
+            if is_custom_domain_hostname(&clean) && !out.iter().any(|x| x == &clean) {
+                out.push(clean);
+            }
+        }
+        out
+    }
+
+    pub fn custom_domain_count(&self) -> u32 {
+        self.custom_domains_all().len() as u32
+    }
+
+    /// Advances the app's 30-day billing period anchored to `anchor_epoch_s`, resetting monthly
+    /// usage & anti-reset covered-usage counters whenever a 30-day boundary is crossed.
+    /// Legacy records with `period_start_epoch_s == 0` are anchored without wiping existing usage.
+    pub fn maybe_reset_period(&mut self, anchor_epoch_s: u64, now_s: u64) -> bool {
+        let was_uninitialized = self.period_start_epoch_s == 0;
+        let (next_start, reset) =
+            advance_billing_period(anchor_epoch_s, self.period_start_epoch_s, now_s);
+        self.period_start_epoch_s = next_start;
+        if reset && !was_uninitialized {
+            self.period_fuel_consumed = 0;
+            self.period_egress_bytes = 0;
+            self.app_period_covered_fuel = 0;
+            self.app_period_covered_egress = 0;
+            return true;
+        }
+        false
+    }
+
+    /// Returns the effective hard storage byte cap for `solid:db` taking into account the app's
+    /// assigned package slot (Starter 10 MB, Pro 50 MB, Scale 250 MB, TrialStarter 10 MB hard cap)
+    /// PLUS whatever additional overage MB can be covered by the organisation's shared prepaid
+    /// credits (for paid packages / PAYG ONLY; trial slots never consume purchased credits).
+    pub fn effective_db_storage_limit_bytes_with_account(
+        &self,
+        org: Option<&AccountRecord>,
+        now_s: u64,
+    ) -> u64 {
+        let q = self.tier.quotas();
+        if let Some(acc) = org {
+            if let Some(slot) = acc.slot_for_tenant(&self.tenant_id) {
+                if !slot.is_usable_for_traffic(now_s) {
+                    return 0;
+                }
+                let allowance = slot.allowance();
+                if !allowance.allows_overage_credits {
+                    // TrialStarter: strict 10 MB cap; never draws from purchased org credits.
+                    return allowance.included_db_storage_bytes;
+                }
+                let paid_extra_mb = if allowance.microcents_per_mb_db_month > 0 {
+                    acc.prepaid_microcents / allowance.microcents_per_mb_db_month
+                } else {
+                    0
+                };
+                let extra_bytes = self
+                    .db_storage_mb_billed
+                    .saturating_add(paid_extra_mb)
+                    .saturating_mul(BYTES_PER_MB);
+                let ceiling = q
+                    .db_max_storage_bytes
+                    .max(allowance.included_db_storage_bytes);
+                return allowance
+                    .included_db_storage_bytes
+                    .saturating_add(extra_bytes)
+                    .min(ceiling);
+            }
+            if acc.is_tenant_covered_by_legacy_base(&self.tenant_id, now_s) {
+                return self.effective_db_storage_limit_bytes_with_org(acc.prepaid_microcents);
+            }
+            if acc.allows_payg_fallback() {
+                let paid_extra_mb = if q.microcents_per_mb_db_month > 0 {
+                    acc.prepaid_microcents / q.microcents_per_mb_db_month
+                } else {
+                    0
+                };
+                return self
+                    .db_storage_mb_billed
+                    .saturating_add(paid_extra_mb)
+                    .saturating_mul(BYTES_PER_MB)
+                    .min(q.db_max_storage_bytes);
+            }
+            return 0;
+        }
+        self.effective_db_storage_limit_bytes_with_org(self.prepaid_microcents)
     }
 
     /// Returns the effective hard storage byte cap for `solid:db` taking into account the app's
@@ -492,10 +630,24 @@ impl TenantRegistry {
         dmap.clear();
         for mut record in live {
             if let Some(prev) = prev_map.get(&record.tenant_id) {
-                record.period_egress_bytes =
-                    record.period_egress_bytes.max(prev.period_egress_bytes);
-                record.period_fuel_consumed =
-                    record.period_fuel_consumed.max(prev.period_fuel_consumed);
+                if record.period_start_epoch_s == prev.period_start_epoch_s {
+                    record.period_egress_bytes =
+                        record.period_egress_bytes.max(prev.period_egress_bytes);
+                    record.period_fuel_consumed =
+                        record.period_fuel_consumed.max(prev.period_fuel_consumed);
+                    record.app_period_covered_fuel =
+                        record.app_period_covered_fuel.max(prev.app_period_covered_fuel);
+                    record.app_period_covered_egress = record
+                        .app_period_covered_egress
+                        .max(prev.app_period_covered_egress);
+                } else if prev.period_start_epoch_s > record.period_start_epoch_s {
+                    // Local replica already rolled over into a newer billing period.
+                    record.period_start_epoch_s = prev.period_start_epoch_s;
+                    record.period_egress_bytes = prev.period_egress_bytes;
+                    record.period_fuel_consumed = prev.period_fuel_consumed;
+                    record.app_period_covered_fuel = prev.app_period_covered_fuel;
+                    record.app_period_covered_egress = prev.app_period_covered_egress;
+                }
                 record.db_storage_bytes = record.db_storage_bytes.max(prev.db_storage_bytes);
                 if record.owner_account_id.is_none() {
                     record.prepaid_microcents =
@@ -595,14 +747,27 @@ impl TenantRegistry {
         Ok(rec)
     }
 
-    /// Checks and deducts prepaid egress bytes (included plan allowance first, then prepaid balance).
-    /// When `accounts` is provided and the tenant is owned by an organisation, overages are debited
-    /// atomically from the single organisation balance (`AccountStore`) rather than per-app clones.
-    pub fn authorize_and_charge_egress_with_org(
+    /// Restores `amount_microcents` to a standalone tenant's in-memory prepaid balance
+    /// when a durable DynamoDB CAS debit fails.
+    pub fn refund_tenant_overage(&self, tenant_id: &str, amount_microcents: u64) {
+        if amount_microcents == 0 {
+            return;
+        }
+        if let Some(rec) = self.tenants.write().unwrap().get_mut(tenant_id) {
+            rec.prepaid_microcents = rec.prepaid_microcents.saturating_add(amount_microcents);
+        }
+    }
+
+    /// Checks and deducts prepaid egress bytes at `now_s` following the confirmed billing order:
+    /// 1. Included package allowance (with anti-reset tracking across slot + app)
+    /// 2. Organisation-wide overage credit balance (paid packaged apps ONLY; trial NEVER consumes credits)
+    /// 3. Org fallback (`PaygCredits` if enabled & funded, else `HardStop`).
+    pub fn authorize_and_charge_egress_with_org_at(
         &self,
         tenant_id: &str,
         bytes: u64,
         accounts: Option<&AccountStore>,
+        now_s: u64,
     ) -> Result<u64, BillingError> {
         let mut tmap = self.tenants.write().unwrap();
         let rec = tmap
@@ -611,36 +776,110 @@ impl TenantRegistry {
         if !rec.subscription_active {
             return Err(BillingError::PaymentRequired(tenant_id.to_string()));
         }
-        let quotas = rec.tier.quotas();
-        let prev = rec.period_egress_bytes;
-        let next = prev.saturating_add(bytes);
-        let overage_bytes = next
-            .saturating_sub(quotas.included_egress_bytes)
-            .saturating_sub(prev.saturating_sub(quotas.included_egress_bytes));
 
+        let quotas = rec.tier.quotas();
         let mut charged = 0u64;
-        if overage_bytes > 0 {
-            let mib_units = (overage_bytes + (1024 * 1024) - 1) / (1024 * 1024);
-            let cost = mib_units.saturating_mul(quotas.microcents_per_mib_egress);
-            if let (Some(acc_store), Some(org_id)) = (accounts, rec.owner_account_id.as_deref()) {
-                acc_store
-                    .charge_org_overage(org_id, cost)
-                    .map_err(|_| {
+
+        if let (Some(acc_store), Some(org_id)) = (accounts, rec.owner_account_id.clone()) {
+            let org = acc_store.get_account(&org_id).ok_or_else(|| {
+                BillingError::PaymentRequired(format!("{tenant_id}: organisation not found"))
+            })?;
+            let anchor = org.signup_at_epoch_s.max(org.created_at_epoch_s);
+            if let Some(mut slot) = org.slot_for_tenant(tenant_id).cloned() {
+                if !slot.is_usable_for_traffic(now_s) {
+                    return Err(BillingError::PaymentRequired(format!(
+                        "{tenant_id}: assigned package slot is no longer active"
+                    )));
+                }
+                slot.maybe_reset_period(now_s);
+                rec.maybe_reset_period(slot.started_at_epoch_s.max(anchor), now_s);
+                let allowance = slot.allowance();
+                let slot_remaining = allowance
+                    .included_egress_bytes_per_month
+                    .saturating_sub(slot.period_egress_bytes);
+                let app_remaining = allowance
+                    .included_egress_bytes_per_month
+                    .saturating_sub(rec.app_period_covered_egress);
+                let remaining_included = slot_remaining.min(app_remaining);
+                let covered = bytes.min(remaining_included);
+                let overage_bytes = bytes.saturating_sub(covered);
+
+                if overage_bytes > 0 {
+                    if !allowance.allows_overage_credits {
+                        return Err(BillingError::PaymentRequired(format!(
+                            "{tenant_id}: trial egress allowance exhausted"
+                        )));
+                    }
+                    let mib_units = overage_bytes.div_ceil(1024 * 1024);
+                    let cost = mib_units.saturating_mul(allowance.microcents_per_mib_egress);
+                    acc_store.charge_org_overage(&org_id, cost).map_err(|_| {
                         BillingError::PaymentRequired(format!(
                             "{tenant_id}: egress allowance exhausted and insufficient org prepaid balance"
                         ))
                     })?;
+                    charged = cost;
+                }
+                rec.period_egress_bytes = rec.period_egress_bytes.saturating_add(bytes);
+                rec.app_period_covered_egress =
+                    rec.app_period_covered_egress.saturating_add(covered);
+                acc_store.record_slot_usage(&org_id, tenant_id, 0, covered, now_s);
+            } else if org.is_tenant_covered_by_legacy_base(tenant_id, now_s) {
+                rec.maybe_reset_period(anchor, now_s);
+                let allowance = PackageTier::BaseLegacy.allowance();
+                let prev = rec.period_egress_bytes;
+                let next = prev.saturating_add(bytes);
+                let overage_bytes = next
+                    .saturating_sub(allowance.included_egress_bytes_per_month)
+                    .saturating_sub(prev.saturating_sub(allowance.included_egress_bytes_per_month));
+                if overage_bytes > 0 {
+                    let mib_units = overage_bytes.div_ceil(1024 * 1024);
+                    let cost = mib_units.saturating_mul(allowance.microcents_per_mib_egress);
+                    acc_store.charge_org_overage(&org_id, cost).map_err(|_| {
+                        BillingError::PaymentRequired(format!(
+                            "{tenant_id}: egress allowance exhausted and insufficient org prepaid balance"
+                        ))
+                    })?;
+                    charged = cost;
+                }
+                rec.period_egress_bytes = next;
+            } else if org.allows_payg_fallback() {
+                rec.maybe_reset_period(anchor, now_s);
+                if bytes > 0 {
+                    let mib_units = bytes.div_ceil(1024 * 1024);
+                    let cost = mib_units.saturating_mul(quotas.microcents_per_mib_egress);
+                    acc_store.charge_org_overage(&org_id, cost).map_err(|_| {
+                        BillingError::PaymentRequired(format!(
+                            "{tenant_id}: PAYG prepaid balance exhausted"
+                        ))
+                    })?;
+                    charged = cost;
+                }
+                rec.period_egress_bytes = rec.period_egress_bytes.saturating_add(bytes);
             } else {
+                return Err(BillingError::PaymentRequired(format!(
+                    "{tenant_id}: app has no active package slot (HardStop)"
+                )));
+            }
+        } else {
+            rec.maybe_reset_period(rec.period_start_epoch_s, now_s);
+            let prev = rec.period_egress_bytes;
+            let next = prev.saturating_add(bytes);
+            let overage_bytes = next
+                .saturating_sub(quotas.included_egress_bytes)
+                .saturating_sub(prev.saturating_sub(quotas.included_egress_bytes));
+            if overage_bytes > 0 {
+                let mib_units = overage_bytes.div_ceil(1024 * 1024);
+                let cost = mib_units.saturating_mul(quotas.microcents_per_mib_egress);
                 if rec.prepaid_microcents < cost {
                     return Err(BillingError::PaymentRequired(format!(
                         "{tenant_id}: egress allowance exhausted and insufficient prepaid balance"
                     )));
                 }
                 rec.prepaid_microcents -= cost;
+                charged = cost;
             }
-            charged = cost;
+            rec.period_egress_bytes = next;
         }
-        rec.period_egress_bytes = next;
 
         let mut deltas = self.pending_deltas.lock().unwrap();
         let d = deltas
@@ -654,6 +893,15 @@ impl TenantRegistry {
         Ok(charged)
     }
 
+    pub fn authorize_and_charge_egress_with_org(
+        &self,
+        tenant_id: &str,
+        bytes: u64,
+        accounts: Option<&AccountStore>,
+    ) -> Result<u64, BillingError> {
+        self.authorize_and_charge_egress_with_org_at(tenant_id, bytes, accounts, now_epoch_s())
+    }
+
     /// Checks and deducts prepaid egress bytes (included plan allowance first, then prepaid balance).
     /// Immediately hard-stops if quota & prepaid balance are exhausted.
     pub fn authorize_and_charge_egress(
@@ -664,17 +912,18 @@ impl TenantRegistry {
         self.authorize_and_charge_egress_with_org(tenant_id, bytes, None)
     }
 
-    /// Charges metered fuel + DynamoDB RCU/WCU usage (included 50M fuel/mo allowance first for fuel,
-    /// then org/tenant prepaid credits) (`SOLID-007`).
-    pub fn authorize_and_charge_compute_with_org(
+    /// Charges metered fuel + DynamoDB RCU/WCU usage at `now_s` with monthly period reset,
+    /// anti-reset slot/app allowance tracking, and exact billing order (`SOLID-007`).
+    pub fn authorize_and_charge_compute_with_org_at(
         &self,
         tenant_id: &str,
         fuel: u64,
         rcu: f64,
         wcu: f64,
         accounts: Option<&AccountStore>,
+        now_s: u64,
     ) -> Result<u64, BillingError> {
-        const INCLUDED_FUEL_PER_MONTH: u64 = 50_000_000;
+        const LEGACY_INCLUDED_FUEL_PER_MONTH: u64 = 50_000_000;
         let mut tmap = self.tenants.write().unwrap();
         let rec = tmap
             .get_mut(tenant_id)
@@ -683,30 +932,133 @@ impl TenantRegistry {
             return Err(BillingError::PaymentRequired(tenant_id.to_string()));
         }
         let quotas = rec.tier.quotas();
-        let prev_fuel = rec.period_fuel_consumed;
-        let next_fuel = prev_fuel.saturating_add(fuel);
-        let overage_fuel = next_fuel
-            .saturating_sub(INCLUDED_FUEL_PER_MONTH)
-            .saturating_sub(prev_fuel.saturating_sub(INCLUDED_FUEL_PER_MONTH));
+        let cost: u64;
 
-        let fuel_cost = if overage_fuel > 0 {
-            let units = overage_fuel.div_ceil(1_000_000);
-            units.saturating_mul(quotas.microcents_per_1m_fuel)
-        } else {
-            0
-        };
-        let rcu_cost = (rcu.max(0.0).ceil() as u64).saturating_mul(quotas.microcents_per_rcu);
-        let wcu_cost = (wcu.max(0.0).ceil() as u64).saturating_mul(quotas.microcents_per_wcu);
-        let cost = fuel_cost.saturating_add(rcu_cost).saturating_add(wcu_cost);
+        if let (Some(acc_store), Some(org_id)) = (accounts, rec.owner_account_id.clone()) {
+            let org = acc_store.get_account(&org_id).ok_or_else(|| {
+                BillingError::PaymentRequired(format!("{tenant_id}: organisation not found"))
+            })?;
+            let anchor = org.signup_at_epoch_s.max(org.created_at_epoch_s);
+            if let Some(mut slot) = org.slot_for_tenant(tenant_id).cloned() {
+                if !slot.is_usable_for_traffic(now_s) {
+                    return Err(BillingError::PaymentRequired(format!(
+                        "{tenant_id}: assigned package slot is no longer active"
+                    )));
+                }
+                slot.maybe_reset_period(now_s);
+                rec.maybe_reset_period(slot.started_at_epoch_s.max(anchor), now_s);
+                let allowance = slot.allowance();
+                let slot_remaining = allowance
+                    .included_fuel_per_month
+                    .saturating_sub(slot.period_fuel_consumed);
+                let app_remaining = allowance
+                    .included_fuel_per_month
+                    .saturating_sub(rec.app_period_covered_fuel);
+                let remaining_included = slot_remaining.min(app_remaining);
+                let covered = fuel.min(remaining_included);
+                let overage_fuel = fuel.saturating_sub(covered);
 
-        if cost > 0 {
-            if let (Some(acc_store), Some(org_id)) = (accounts, rec.owner_account_id.as_deref()) {
-                acc_store.charge_org_overage(org_id, cost).map_err(|_| {
-                    BillingError::PaymentRequired(format!(
-                        "{tenant_id}: compute/db allowance exhausted and insufficient org prepaid balance"
-                    ))
-                })?;
+                if overage_fuel > 0 && !allowance.allows_overage_credits {
+                    return Err(BillingError::PaymentRequired(format!(
+                        "{tenant_id}: trial fuel allowance exhausted"
+                    )));
+                }
+                let fuel_cost = if overage_fuel > 0 {
+                    overage_fuel
+                        .div_ceil(1_000_000)
+                        .saturating_mul(allowance.microcents_per_1m_fuel)
+                } else {
+                    0
+                };
+                // Trial apps have RCU/WCU accounted via fuel_per_rcu/wcu within their 10M fuel allowance
+                // and NEVER auto-consume purchased org credits!
+                let (rcu_cost, wcu_cost) = if allowance.allows_overage_credits {
+                    (
+                        (rcu.max(0.0).ceil() as u64).saturating_mul(allowance.microcents_per_rcu),
+                        (wcu.max(0.0).ceil() as u64).saturating_mul(allowance.microcents_per_wcu),
+                    )
+                } else {
+                    (0, 0)
+                };
+                cost = fuel_cost.saturating_add(rcu_cost).saturating_add(wcu_cost);
+                if cost > 0 {
+                    acc_store.charge_org_overage(&org_id, cost).map_err(|_| {
+                        BillingError::PaymentRequired(format!(
+                            "{tenant_id}: compute/db allowance exhausted and insufficient org prepaid balance"
+                        ))
+                    })?;
+                }
+                rec.period_fuel_consumed = rec.period_fuel_consumed.saturating_add(fuel);
+                rec.app_period_covered_fuel = rec.app_period_covered_fuel.saturating_add(covered);
+                acc_store.record_slot_usage(&org_id, tenant_id, covered, 0, now_s);
+            } else if org.is_tenant_covered_by_legacy_base(tenant_id, now_s) {
+                rec.maybe_reset_period(anchor, now_s);
+                let prev_fuel = rec.period_fuel_consumed;
+                let next_fuel = prev_fuel.saturating_add(fuel);
+                let overage_fuel = next_fuel
+                    .saturating_sub(LEGACY_INCLUDED_FUEL_PER_MONTH)
+                    .saturating_sub(prev_fuel.saturating_sub(LEGACY_INCLUDED_FUEL_PER_MONTH));
+                let fuel_cost = if overage_fuel > 0 {
+                    overage_fuel
+                        .div_ceil(1_000_000)
+                        .saturating_mul(quotas.microcents_per_1m_fuel)
+                } else {
+                    0
+                };
+                let rcu_cost = (rcu.max(0.0).ceil() as u64).saturating_mul(quotas.microcents_per_rcu);
+                let wcu_cost = (wcu.max(0.0).ceil() as u64).saturating_mul(quotas.microcents_per_wcu);
+                cost = fuel_cost.saturating_add(rcu_cost).saturating_add(wcu_cost);
+                if cost > 0 {
+                    acc_store.charge_org_overage(&org_id, cost).map_err(|_| {
+                        BillingError::PaymentRequired(format!(
+                            "{tenant_id}: compute/db allowance exhausted and insufficient org prepaid balance"
+                        ))
+                    })?;
+                }
+                rec.period_fuel_consumed = next_fuel;
+            } else if org.allows_payg_fallback() {
+                rec.maybe_reset_period(anchor, now_s);
+                let fuel_cost = if fuel > 0 {
+                    fuel.div_ceil(1_000_000)
+                        .saturating_mul(quotas.microcents_per_1m_fuel)
+                } else {
+                    0
+                };
+                let rcu_cost = (rcu.max(0.0).ceil() as u64).saturating_mul(quotas.microcents_per_rcu);
+                let wcu_cost = (wcu.max(0.0).ceil() as u64).saturating_mul(quotas.microcents_per_wcu);
+                cost = fuel_cost.saturating_add(rcu_cost).saturating_add(wcu_cost);
+                if cost > 0 {
+                    acc_store.charge_org_overage(&org_id, cost).map_err(|_| {
+                        BillingError::PaymentRequired(format!(
+                            "{tenant_id}: PAYG prepaid balance exhausted"
+                        ))
+                    })?;
+                }
+                rec.period_fuel_consumed = rec.period_fuel_consumed.saturating_add(fuel);
             } else {
+                return Err(BillingError::PaymentRequired(format!(
+                    "{tenant_id}: app has no active package slot (HardStop)"
+                )));
+            }
+        } else {
+            rec.maybe_reset_period(rec.period_start_epoch_s, now_s);
+            let prev_fuel = rec.period_fuel_consumed;
+            let next_fuel = prev_fuel.saturating_add(fuel);
+            let overage_fuel = next_fuel
+                .saturating_sub(LEGACY_INCLUDED_FUEL_PER_MONTH)
+                .saturating_sub(prev_fuel.saturating_sub(LEGACY_INCLUDED_FUEL_PER_MONTH));
+
+            let fuel_cost = if overage_fuel > 0 {
+                let units = overage_fuel.div_ceil(1_000_000);
+                units.saturating_mul(quotas.microcents_per_1m_fuel)
+            } else {
+                0
+            };
+            let rcu_cost = (rcu.max(0.0).ceil() as u64).saturating_mul(quotas.microcents_per_rcu);
+            let wcu_cost = (wcu.max(0.0).ceil() as u64).saturating_mul(quotas.microcents_per_wcu);
+            cost = fuel_cost.saturating_add(rcu_cost).saturating_add(wcu_cost);
+
+            if cost > 0 {
                 if rec.prepaid_microcents < cost {
                     return Err(BillingError::PaymentRequired(format!(
                         "{tenant_id}: compute/db allowance exhausted and insufficient prepaid balance"
@@ -714,8 +1066,8 @@ impl TenantRegistry {
                 }
                 rec.prepaid_microcents -= cost;
             }
+            rec.period_fuel_consumed = next_fuel;
         }
-        rec.period_fuel_consumed = next_fuel;
 
         if cost > 0 {
             let mut deltas = self.pending_deltas.lock().unwrap();
@@ -730,14 +1082,33 @@ impl TenantRegistry {
         Ok(cost)
     }
 
+    pub fn authorize_and_charge_compute_with_org(
+        &self,
+        tenant_id: &str,
+        fuel: u64,
+        rcu: f64,
+        wcu: f64,
+        accounts: Option<&AccountStore>,
+    ) -> Result<u64, BillingError> {
+        self.authorize_and_charge_compute_with_org_at(
+            tenant_id,
+            fuel,
+            rcu,
+            wcu,
+            accounts,
+            now_epoch_s(),
+        )
+    }
+
     /// Records metered `solid:db` storage volume (in bytes & MB/month) and draws overage charges
-    /// above the app's basic 10 MB included allocation out of the organisation's prepaid balance
-    /// (when owned by an org) or the tenant's standalone prepaid balance.
+    /// above the app's package included allocation (Trial/Starter 10 MB, Pro 50 MB, Scale 250 MB)
+    /// out of the organisation's prepaid balance (for paid packaged apps / PAYG ONLY; trial slots
+    /// hard-stop at 10 MB and never auto-consume purchased credits).
     pub fn record_db_storage_usage_with_org(
         &self,
         tenant_id: &str,
         storage_bytes: u64,
-        now_epoch_s: u64,
+        now_s: u64,
         accounts: Option<&AccountStore>,
     ) -> Result<u64, BillingError> {
         let mut tmap = self.tenants.write().unwrap();
@@ -747,7 +1118,7 @@ impl TenantRegistry {
         if !rec.subscription_active {
             return Err(BillingError::PaymentRequired(tenant_id.to_string()));
         }
-        let current_month = now_epoch_s / SECONDS_PER_BILLING_MONTH;
+        let current_month = now_s / SECONDS_PER_BILLING_MONTH;
         if rec.db_storage_billing_month != current_month {
             rec.db_storage_billing_month = current_month;
             rec.db_storage_mb_billed = 0;
@@ -755,7 +1126,43 @@ impl TenantRegistry {
         let quotas = rec.tier.quotas();
         rec.db_storage_bytes = storage_bytes;
 
-        let included = quotas.included_db_storage_bytes;
+        let (included, allows_overage, rate_per_mb) =
+            if let (Some(acc_store), Some(org_id)) = (accounts, rec.owner_account_id.as_deref()) {
+                if let Some(org) = acc_store.get_account(org_id) {
+                    if let Some(slot) = org.slot_for_tenant(tenant_id) {
+                        let a = slot.allowance();
+                        (
+                            a.included_db_storage_bytes,
+                            a.allows_overage_credits,
+                            a.microcents_per_mb_db_month,
+                        )
+                    } else if org.is_tenant_covered_by_legacy_base(tenant_id, now_s) {
+                        let a = PackageTier::BaseLegacy.allowance();
+                        (
+                            a.included_db_storage_bytes,
+                            true,
+                            a.microcents_per_mb_db_month,
+                        )
+                    } else if org.allows_payg_fallback() {
+                        (0, true, quotas.microcents_per_mb_db_month)
+                    } else {
+                        (0, false, quotas.microcents_per_mb_db_month)
+                    }
+                } else {
+                    (
+                        quotas.included_db_storage_bytes,
+                        true,
+                        quotas.microcents_per_mb_db_month,
+                    )
+                }
+            } else {
+                (
+                    quotas.included_db_storage_bytes,
+                    true,
+                    quotas.microcents_per_mb_db_month,
+                )
+            };
+
         let overage_bytes = storage_bytes.saturating_sub(included);
         let billable_mb = if overage_bytes == 0 {
             0
@@ -765,19 +1172,26 @@ impl TenantRegistry {
 
         let mut charged = 0u64;
         if billable_mb > rec.db_storage_mb_billed {
+            if !allows_overage {
+                return Err(BillingError::PaymentRequired(format!(
+                    "{tenant_id}: solid:db storage ({:.2} MB) exceeds included allocation ({} MB)",
+                    storage_bytes as f64 / BYTES_PER_MB as f64,
+                    included / BYTES_PER_MB
+                )));
+            }
             let delta_mb = billable_mb - rec.db_storage_mb_billed;
-            let cost = delta_mb.saturating_mul(quotas.microcents_per_mb_db_month);
+            let cost = delta_mb.saturating_mul(rate_per_mb);
             if let (Some(acc_store), Some(org_id)) = (accounts, rec.owner_account_id.as_deref()) {
                 acc_store.charge_org_overage(org_id, cost).map_err(|_| {
                     BillingError::PaymentRequired(format!(
-                        "{tenant_id}: solid:db storage ({:.2} MB) exceeds 10 MB included allocation and insufficient org prepaid overage balance",
+                        "{tenant_id}: solid:db storage ({:.2} MB) exceeds included allocation and insufficient org prepaid overage balance",
                         storage_bytes as f64 / BYTES_PER_MB as f64
                     ))
                 })?;
             } else {
                 if rec.prepaid_microcents < cost {
                     return Err(BillingError::PaymentRequired(format!(
-                        "{tenant_id}: solid:db storage ({:.2} MB) exceeds 10 MB included allocation and insufficient prepaid overage balance",
+                        "{tenant_id}: solid:db storage ({:.2} MB) exceeds included allocation and insufficient prepaid overage balance",
                         storage_bytes as f64 / BYTES_PER_MB as f64
                     )));
                 }

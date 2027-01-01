@@ -3720,10 +3720,12 @@ dependencies = [
  "anyhow",
  "async-trait",
  "aws-sdk-dynamodb",
+ "getrandom 0.2.17",
  "serde",
  "serde_json",
  "solid-db",
  "solid-hosted-common",
+ "tokio",
  "tracing",
 ]
 

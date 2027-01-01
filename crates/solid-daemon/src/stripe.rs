@@ -1,6 +1,10 @@
 //! Stripe Billing Integration for `solid-hosted`:
-//! - Base Package Checkout (`$10/yr` or `$1/mo` per app, scaling cleanly with `app_count`)
-//! - Overage & Pay-As-You-Go Prepaid Credit Packs (`$5`, `$10`, `$25`, `$50`, `$100`, `$500`, `$1,000`, `$5,000`+)
+//! - Mixed Multi-Tier Package Slot Checkout (`Starter` $10/yr or $1/mo, `Pro` $30/yr or $3/mo,
+//!   `Scale` $100/yr or $10/mo; annual min 1 slot, monthly min 5 slots combined across tiers)
+//! - Disables new purchases of legacy Base Package (`base_apps`) while honouring existing
+//!   `BaseLegacy` renewals via webhooks
+//! - Prorated immediate slot upgrades & scheduled period-end downgrades / cancellations
+//! - Overage & Pay-As-You-Go Prepaid Credit Packs (`$5`..`$10,000`)
 //! - Strict HMAC-SHA256 `Stripe-Signature` webhook verification (`POST /api/billing/webhook`)
 //! - Pure-Rust HTTPS client over `tokio-rustls` + `webpki-roots` (zero OpenSSL/C shims).
 
@@ -9,9 +13,10 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use solid_hosted_common::{
-    BASE_APP_ANNUAL_USD_CENTS, BASE_APP_MONTHLY_MIN_APPS, BASE_APP_MONTHLY_USD_CENTS,
-    MICROCENTS_PER_USD,
+    PackageSlotRecord, PackageTier, SlotInterval, BASE_APP_MONTHLY_USD_CENTS, MICROCENTS_PER_USD,
+    PACKAGE_ANNUAL_MIN_SLOTS, PACKAGE_MONTHLY_MIN_SLOTS, SECONDS_PER_DAY,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,6 +25,7 @@ use tokio_rustls::TlsConnector;
 
 const STRIPE_WEBHOOK_TOLERANCE_SECS: i64 = 300;
 const MAX_STRIPE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CHECKOUT_SLOTS: u32 = 500;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -30,19 +36,36 @@ pub struct StripeClient {
     public_base_url: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PackageCheckoutItem {
+    /// `"starter"`, `"pro"`, or `"scale"`.
+    pub tier: String,
+    pub quantity: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CheckoutRequest {
-    /// `"base_apps"` (scales with app_count) or `"credits"` (overage / Pay-As-You-Go prepaid top-up)
+    /// `"packages"` (Starter / Pro / Scale slots) or `"credits"` (overage / PAYG prepaid top-up).
+    /// Legacy `"base_apps"` is rejected for new purchases.
     pub kind: String,
-    /// Number of Base Package app slots (`1..=500`), used when `kind == "base_apps"`.
+    /// Mixed multi-tier package items for `kind == "packages"`.
+    #[serde(default)]
+    pub items: Vec<PackageCheckoutItem>,
+    /// Optional single-tier convenience field (`"starter" | "pro" | "scale"`).
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// Single-tier quantity shorthand (`1..=500`).
     #[serde(default = "default_one")]
     pub app_count: u32,
-    /// `"year"` (`$10/yr/app`, default) or `"month"` (`$1/mo/app`).
+    /// `"year"` (default, min 1 total slot) or `"month"` (min 5 total slots combined across tiers).
     #[serde(default = "default_year")]
     pub interval: String,
-    /// Dollar amount (`5..=10000`) for prepaid credit top-up, used when `kind == "credits"`.
+    /// Dollar amount (`5..=10000`) for prepaid credit top-up (`kind == "credits"`).
     #[serde(default = "default_ten")]
     pub amount_usd: u64,
+    /// Optional existing app/tenant ID (e.g. trial or grace app) to assign the first purchased slot to in-place.
+    #[serde(default)]
+    pub assign_tenant_id: Option<String>,
 }
 
 fn default_one() -> u32 {
@@ -64,6 +87,38 @@ pub struct CheckoutResponse {
 }
 
 #[derive(Debug, Clone)]
+pub struct NormalizedPackageOrder {
+    pub interval: SlotInterval,
+    pub items: Vec<(PackageTier, u32)>,
+    pub total_slots: u32,
+    pub total_cents: u64,
+    pub assign_tenant_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SlotUpgradePreview {
+    pub slot_id: String,
+    pub current_tier: PackageTier,
+    pub target_tier: PackageTier,
+    pub interval: SlotInterval,
+    pub effective_immediately: bool,
+    pub remaining_fraction: f64,
+    pub prorated_cents: u64,
+    pub prorated_usd: String,
+    pub paid_through_epoch_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SlotDowngradePreview {
+    pub slot_id: String,
+    pub current_tier: PackageTier,
+    pub scheduled_tier: Option<PackageTier>,
+    pub cancel_at_period_end: bool,
+    pub effective_at_epoch_s: u64,
+    pub custom_domain_warning: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct VerifiedStripeCredit {
     pub event_id: String,
     pub account_id: String,
@@ -73,13 +128,38 @@ pub struct VerifiedStripeCredit {
 }
 
 #[derive(Debug, Clone)]
+pub struct VerifiedStripePackages {
+    pub event_id: String,
+    pub account_id: String,
+    pub interval: SlotInterval,
+    pub items: Vec<(PackageTier, u32)>,
+    pub stripe_customer_id: Option<String>,
+    pub stripe_subscription_id: Option<String>,
+    pub assign_tenant_id: Option<String>,
+    pub started_at_epoch_s: u64,
+    pub paid_through_epoch_s: u64,
+}
+
+#[derive(Debug, Clone)]
 pub enum StripeWebhookAction {
     Credit(VerifiedStripeCredit),
+    Packages(VerifiedStripePackages),
+    SubscriptionUpdated {
+        event_id: String,
+        account_id: Option<String>,
+        stripe_customer_id: Option<String>,
+        subscription_id: String,
+        status: String,
+        current_period_end: Option<u64>,
+        cancel_at_period_end: bool,
+    },
     RevokeSubscription {
         event_id: String,
         account_id: Option<String>,
         stripe_customer_id: Option<String>,
+        stripe_subscription_id: Option<String>,
         slots_to_remove: Option<u32>,
+        mark_grace: bool,
     },
     Refund {
         event_id: String,
@@ -87,6 +167,214 @@ pub enum StripeWebhookAction {
         stripe_customer_id: Option<String>,
         refund_microcents: u64,
     },
+}
+
+/// Pure validation for `CheckoutRequest` (returns British English validation error for HTTP 400).
+pub fn validate_checkout_request(req: &CheckoutRequest) -> std::result::Result<Option<NormalizedPackageOrder>, String> {
+    match req.kind.trim() {
+        "base_apps" => Err(
+            "The legacy Base Package is no longer available for new purchases. Please use kind 'packages' with Starter ($10/year or $1/month), Pro ($30/year or $3/month), or Scale ($100/year or $10/month) package slots instead.".to_string()
+        ),
+        "credits" => {
+            if req.amount_usd < 5 || req.amount_usd > 10_000 {
+                return Err("Credit top-up amount must be between $5 and $10,000.".to_string());
+            }
+            Ok(None)
+        }
+        "packages" => {
+            let interval = match req.interval.trim().to_ascii_lowercase().as_str() {
+                "year" | "annual" | "yearly" => SlotInterval::Year,
+                "month" | "monthly" => SlotInterval::Month,
+                other => {
+                    return Err(format!(
+                        "Unsupported billing interval '{other}'. Please choose 'year' or 'month'."
+                    ));
+                }
+            };
+
+            let raw_items: Vec<PackageCheckoutItem> = if !req.items.is_empty() {
+                req.items.clone()
+            } else if let Some(ref t) = req.tier {
+                vec![PackageCheckoutItem {
+                    tier: t.clone(),
+                    quantity: req.app_count,
+                }]
+            } else {
+                return Err(
+                    "Please provide at least one package item (tier: 'starter', 'pro', or 'scale' with quantity >= 1).".to_string()
+                );
+            };
+
+            let mut merged: BTreeMap<u8, (PackageTier, u32)> = BTreeMap::new();
+            let mut total_slots = 0u32;
+            for item in &raw_items {
+                if item.quantity == 0 {
+                    return Err(format!(
+                        "Quantity for tier '{}' must be at least 1.",
+                        item.tier
+                    ));
+                }
+                let Some(tier) = PackageTier::parse_purchasable(&item.tier) else {
+                    return Err(format!(
+                        "Package tier '{}' cannot be purchased. Choose 'starter', 'pro', or 'scale'.",
+                        item.tier
+                    ));
+                };
+                let rank = tier.paid_rank().unwrap_or(0);
+                let entry = merged.entry(rank).or_insert((tier, 0));
+                entry.1 = entry.1.saturating_add(item.quantity);
+                total_slots = total_slots.saturating_add(item.quantity);
+            }
+
+            if total_slots == 0 || total_slots > MAX_CHECKOUT_SLOTS {
+                return Err(format!(
+                    "Total package slots must be between 1 and {MAX_CHECKOUT_SLOTS}."
+                ));
+            }
+            if interval == SlotInterval::Month && total_slots < PACKAGE_MONTHLY_MIN_SLOTS {
+                return Err(format!(
+                    "Monthly billing requires a minimum of {PACKAGE_MONTHLY_MIN_SLOTS} total package slots combined across Starter, Pro and Scale (you selected {total_slots}). Choose annual billing (minimum {PACKAGE_ANNUAL_MIN_SLOTS} slot) for fewer than {PACKAGE_MONTHLY_MIN_SLOTS} slots."
+                ));
+            }
+
+            let items: Vec<(PackageTier, u32)> = merged.into_values().collect();
+            let total_cents: u64 = items
+                .iter()
+                .map(|(tier, qty)| (*qty as u64).saturating_mul(tier.unit_price_cents(interval)))
+                .sum();
+
+            let assign_tenant_id = req
+                .assign_tenant_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            Ok(Some(NormalizedPackageOrder {
+                interval,
+                items,
+                total_slots,
+                total_cents,
+                assign_tenant_id,
+            }))
+        }
+        other => Err(format!(
+            "Unsupported checkout kind '{other}'. Expected 'packages' or 'credits'."
+        )),
+    }
+}
+
+fn stripe_price_env_for_tier(tier: PackageTier, interval: SlotInterval) -> Option<String> {
+    let var_name = match (tier, interval) {
+        (PackageTier::Starter, SlotInterval::Year) => "STRIPE_PRICE_STARTER_ANNUAL",
+        (PackageTier::Starter, SlotInterval::Month) => "STRIPE_PRICE_STARTER_MONTHLY",
+        (PackageTier::Pro, SlotInterval::Year) => "STRIPE_PRICE_PRO_ANNUAL",
+        (PackageTier::Pro, SlotInterval::Month) => "STRIPE_PRICE_PRO_MONTHLY",
+        (PackageTier::Scale, SlotInterval::Year) => "STRIPE_PRICE_SCALE_ANNUAL",
+        (PackageTier::Scale, SlotInterval::Month) => "STRIPE_PRICE_SCALE_MONTHLY",
+        _ => return None,
+    };
+    std::env::var(var_name)
+        .ok()
+        .and_then(|s| StripeClient::parse_env_secret(&s))
+}
+
+/// Computes exact prorated upgrade preview for moving a paid slot immediately to a higher tier.
+pub fn preview_slot_upgrade(
+    slot: &PackageSlotRecord,
+    target_tier: PackageTier,
+    now_s: u64,
+) -> std::result::Result<SlotUpgradePreview, String> {
+    if slot.tier.is_trial() {
+        return Err(
+            "Trial slots cannot be upgraded via proration. Please purchase a paid Starter, Pro or Scale package via checkout and assign it to your app in-place.".to_string()
+        );
+    }
+    let Some(cur_rank) = slot.tier.paid_rank() else {
+        return Err(
+            "Legacy Base slots cannot be prorated automatically; please purchase a Starter, Pro or Scale slot at renewal or via checkout.".to_string()
+        );
+    };
+    let Some(new_rank) = target_tier.paid_rank() else {
+        return Err("Target tier must be 'starter', 'pro', or 'scale'.".to_string());
+    };
+    if new_rank <= cur_rank {
+        return Err(format!(
+            "Target tier '{}' is not higher than current tier '{}'; use the downgrade endpoint for period-end downgrades.",
+            target_tier.as_str(),
+            slot.tier.as_str()
+        ));
+    }
+    let old_cents = slot.tier.unit_price_cents(slot.interval);
+    let new_cents = target_tier.unit_price_cents(slot.interval);
+    let diff_cents = new_cents.saturating_sub(old_cents);
+    let period_total = slot
+        .paid_through_epoch_s
+        .saturating_sub(slot.started_at_epoch_s)
+        .max(1);
+    let remaining = slot.paid_through_epoch_s.saturating_sub(now_s);
+    let remaining_fraction = if slot.paid_through_epoch_s > 0 {
+        (remaining as f64 / period_total as f64).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let prorated_cents = ((diff_cents as f64) * remaining_fraction).ceil() as u64;
+    Ok(SlotUpgradePreview {
+        slot_id: slot.slot_id.clone(),
+        current_tier: slot.tier,
+        target_tier,
+        interval: slot.interval,
+        effective_immediately: true,
+        remaining_fraction,
+        prorated_cents,
+        prorated_usd: format!("{:.2}", prorated_cents as f64 / 100.0),
+        paid_through_epoch_s: slot.paid_through_epoch_s,
+    })
+}
+
+/// Computes exact preview for scheduling a period-end downgrade or cancellation.
+pub fn preview_slot_downgrade(
+    slot: &PackageSlotRecord,
+    target_tier: Option<PackageTier>,
+    cancel_at_period_end: bool,
+    assigned_custom_domains: u32,
+) -> std::result::Result<SlotDowngradePreview, String> {
+    if slot.tier.is_trial() {
+        return Err("Trial slots cannot be downgraded or cancelled via billing.".to_string());
+    }
+    if !cancel_at_period_end && target_tier.is_none() {
+        return Err("Specify target_tier or set cancel_at_period_end to true.".to_string());
+    }
+    let mut custom_domain_warning = None;
+    if let Some(target) = target_tier {
+        let Some(new_rank) = target.paid_rank() else {
+            return Err("Target tier must be 'starter', 'pro', or 'scale'.".to_string());
+        };
+        if let Some(cur_rank) = slot.tier.paid_rank() {
+            if new_rank >= cur_rank {
+                return Err(format!(
+                    "Target tier '{}' is not lower than current tier '{}'.",
+                    target.as_str(),
+                    slot.tier.as_str()
+                ));
+            }
+        }
+        let target_max_domains = target.allowance().max_custom_domains;
+        if assigned_custom_domains > target_max_domains {
+            custom_domain_warning = Some(format!(
+                "The assigned app currently has {assigned_custom_domains} custom domain(s), but {} allows at most {target_max_domains}. Please remove excess custom domains before renewal.",
+                target.display_name()
+            ));
+        }
+    }
+    Ok(SlotDowngradePreview {
+        slot_id: slot.slot_id.clone(),
+        current_tier: slot.tier,
+        scheduled_tier: if cancel_at_period_end { None } else { target_tier },
+        cancel_at_period_end,
+        effective_at_epoch_s: slot.paid_through_epoch_s,
+        custom_domain_warning,
+    })
 }
 
 impl StripeClient {
@@ -115,7 +403,7 @@ impl StripeClient {
         }
     }
 
-    /// Normalizes an optional secret env var, treating empty strings and the CloudFormation
+    /// Normalises an optional secret env var, treating empty strings and the CloudFormation
     /// Secrets Manager `UNSET` sentinel identically as `None`.
     pub fn parse_env_secret(raw: &str) -> Option<String> {
         let trimmed = raw.trim();
@@ -130,18 +418,13 @@ impl StripeClient {
         self.secret_key.is_some()
     }
 
-    /// Creates a live Stripe Checkout Session for Base Package app slots or prepaid credits.
-    pub async fn create_checkout_session(
+    /// Builds the Stripe Checkout form parameters & summary for a validated request.
+    pub fn build_checkout_form(
         &self,
         account_id: &str,
         req: &CheckoutRequest,
-    ) -> Result<CheckoutResponse> {
-        let secret = self.secret_key.as_deref().ok_or_else(|| {
-            anyhow!(
-                "Stripe is not yet connected on this cluster (set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET in ECS task env)"
-            )
-        })?;
-
+    ) -> std::result::Result<(Vec<(String, String)>, String), String> {
+        let pkg_order = validate_checkout_request(req)?;
         let success_url = format!("{}/console.html?checkout=success", self.public_base_url);
         let cancel_url = format!("{}/console.html?checkout=cancelled", self.public_base_url);
 
@@ -150,95 +433,133 @@ impl StripeClient {
             ("cancel_url".into(), cancel_url),
             ("client_reference_id".into(), account_id.to_string()),
             ("metadata[account_id]".into(), account_id.to_string()),
-            ("metadata[kind]".into(), req.kind.clone()),
+            ("metadata[kind]".into(), req.kind.trim().to_string()),
         ];
 
-        let summary = match req.kind.as_str() {
-            "base_apps" => {
-                let is_monthly = req.interval.eq_ignore_ascii_case("month");
-                if is_monthly && req.app_count < BASE_APP_MONTHLY_MIN_APPS {
-                    bail!(
-                        "monthly Base Package requires a minimum of {} apps ($5/month); select Annual ($10/year per app) for 1-4 apps",
-                        BASE_APP_MONTHLY_MIN_APPS
-                    );
-                }
-                let qty = req.app_count.clamp(1, 500);
-                let unit_cents = if is_monthly {
-                    BASE_APP_MONTHLY_USD_CENTS
+        let summary = if let Some(order) = pkg_order {
+            let interval_str = match order.interval {
+                SlotInterval::Month => "month",
+                SlotInterval::Year | SlotInterval::Trial => "year",
+            };
+            form.push(("mode".into(), "subscription".into()));
+            for (idx, (tier, qty)) in order.items.iter().enumerate() {
+                form.push((format!("line_items[{idx}][quantity]"), qty.to_string()));
+                if let Some(pid) = stripe_price_env_for_tier(*tier, order.interval) {
+                    form.push((format!("line_items[{idx}][price]"), pid));
                 } else {
-                    BASE_APP_ANNUAL_USD_CENTS
-                };
-                let interval = if is_monthly { "month" } else { "year" };
-                let price_id = if is_monthly {
-                    std::env::var("STRIPE_PRICE_BASE_MONTHLY")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                } else {
-                    std::env::var("STRIPE_PRICE_BASE_ANNUAL")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                };
-                form.push(("mode".into(), "subscription".into()));
-                form.push(("line_items[0][quantity]".into(), qty.to_string()));
-                if let Some(pid) = price_id {
-                    form.push(("line_items[0][price]".into(), pid));
-                } else {
-                    form.push(("line_items[0][price_data][currency]".into(), "usd".into()));
+                    let unit_cents = tier.unit_price_cents(order.interval);
                     form.push((
-                        "line_items[0][price_data][unit_amount]".into(),
+                        format!("line_items[{idx}][price_data][currency]"),
+                        "usd".into(),
+                    ));
+                    form.push((
+                        format!("line_items[{idx}][price_data][unit_amount]"),
                         unit_cents.to_string(),
                     ));
                     form.push((
-                        "line_items[0][price_data][recurring][interval]".into(),
-                        interval.into(),
+                        format!("line_items[{idx}][price_data][recurring][interval]"),
+                        interval_str.into(),
                     ));
+                    form.push((
+                        format!("line_items[{idx}][price_data][product_data][name]"),
+                        format!("Solid Hosted {} Package", tier.display_name()),
+                    ));
+                }
+            }
+            let items_json = serde_json::to_string(
+                &order
+                    .items
+                    .iter()
+                    .map(|(t, q)| PackageCheckoutItem {
+                        tier: t.as_str().to_string(),
+                        quantity: *q,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap_or_else(|_| "[]".to_string());
+            form.push(("metadata[interval]".into(), interval_str.into()));
+            form.push(("metadata[items_json]".into(), items_json.clone()));
+            form.push((
+                "metadata[total_slots]".into(),
+                order.total_slots.to_string(),
+            ));
+            form.push((
+                "subscription_data[metadata][account_id]".into(),
+                account_id.to_string(),
+            ));
+            form.push(("subscription_data[metadata][kind]".into(), "packages".into()));
+            form.push((
+                "subscription_data[metadata][interval]".into(),
+                interval_str.into(),
+            ));
+            form.push(("subscription_data[metadata][items_json]".into(), items_json));
+            if let Some(ref tid) = order.assign_tenant_id {
+                form.push(("metadata[assign_tenant_id]".into(), tid.clone()));
+                form.push((
+                    "subscription_data[metadata][assign_tenant_id]".into(),
+                    tid.clone(),
+                ));
+            }
+            let parts: Vec<String> = order
+                .items
+                .iter()
+                .map(|(t, q)| format!("{q}× {}", t.display_name()))
+                .collect();
+            format!(
+                "{} (${:.2}/{interval_str})",
+                parts.join(" + "),
+                order.total_cents as f64 / 100.0
+            )
+        } else {
+            let usd = req.amount_usd;
+            let canonical_price = std::env::var(format!("STRIPE_PRICE_CREDITS_{usd}"))
+                .ok()
+                .and_then(|s| Self::parse_env_secret(&s));
+            form.push(("mode".into(), "payment".into()));
+            form.push(("line_items[0][quantity]".into(), "1".into()));
+            if let Some(pid) = canonical_price {
+                form.push(("line_items[0][price]".into(), pid));
+            } else {
+                let cents = usd * 100;
+                form.push(("line_items[0][price_data][currency]".into(), "usd".into()));
+                form.push((
+                    "line_items[0][price_data][unit_amount]".into(),
+                    cents.to_string(),
+                ));
+                if let Some(product_id) = std::env::var("STRIPE_PRODUCT_CREDITS")
+                    .ok()
+                    .and_then(|s| Self::parse_env_secret(&s))
+                {
+                    form.push(("line_items[0][price_data][product]".into(), product_id));
+                } else {
                     form.push((
                         "line_items[0][price_data][product_data][name]".into(),
-                        "Solid Hosted Base Package".into(),
+                        "Solid Hosted Prepaid Credits".into(),
                     ));
                 }
-                form.push(("metadata[app_count]".into(), qty.to_string()));
-                form.push(("subscription_data[metadata][account_id]".into(), account_id.to_string()));
-                form.push(("subscription_data[metadata][app_count]".into(), qty.to_string()));
-                format!(
-                    "{qty} Base App slot(s) @ ${:.2}/{interval}",
-                    unit_cents as f64 / 100.0
-                )
             }
-            "credits" => {
-                let usd = req.amount_usd.clamp(5, 10_000);
-                let canonical_price = std::env::var(format!("STRIPE_PRICE_CREDITS_{usd}"))
-                    .ok()
-                    .filter(|s| !s.trim().is_empty());
-                form.push(("mode".into(), "payment".into()));
-                form.push(("line_items[0][quantity]".into(), "1".into()));
-                if let Some(pid) = canonical_price {
-                    form.push(("line_items[0][price]".into(), pid));
-                } else {
-                    let cents = usd * 100;
-                    form.push(("line_items[0][price_data][currency]".into(), "usd".into()));
-                    form.push((
-                        "line_items[0][price_data][unit_amount]".into(),
-                        cents.to_string(),
-                    ));
-                    if let Some(product_id) = std::env::var("STRIPE_PRODUCT_CREDITS")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                    {
-                        form.push(("line_items[0][price_data][product]".into(), product_id));
-                    } else {
-                        form.push((
-                            "line_items[0][price_data][product_data][name]".into(),
-                            "Solid Hosted Prepaid Credits".into(),
-                        ));
-                    }
-                }
-                form.push(("metadata[amount_usd]".into(), usd.to_string()));
-                format!("${usd} prepaid overage / PAYG credits")
-            }
-            other => bail!("unsupported checkout kind '{other}' (expected 'base_apps' or 'credits')"),
+            form.push(("metadata[amount_usd]".into(), usd.to_string()));
+            format!("${usd} prepaid overage / PAYG credits")
         };
+
+        Ok((form, summary))
+    }
+
+    /// Creates a live Stripe Checkout Session for Starter/Pro/Scale package slots or prepaid credits.
+    pub async fn create_checkout_session(
+        &self,
+        account_id: &str,
+        req: &CheckoutRequest,
+    ) -> Result<CheckoutResponse> {
+        let (form, summary) = self
+            .build_checkout_form(account_id, req)
+            .map_err(|msg| anyhow!("validation: {msg}"))?;
+
+        let secret = self.secret_key.as_deref().ok_or_else(|| {
+            anyhow!(
+                "Stripe is not yet connected on this cluster (set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET in ECS task env)"
+            )
+        })?;
 
         let body_str = form
             .iter()
@@ -246,7 +567,8 @@ impl StripeClient {
             .collect::<Vec<_>>()
             .join("&");
 
-        let (status, resp_bytes) = stripe_https_post("/v1/checkout/sessions", secret, &body_str).await?;
+        let (status, resp_bytes) =
+            stripe_https_post("/v1/checkout/sessions", secret, &body_str).await?;
         let val: serde_json::Value = serde_json::from_slice(&resp_bytes)
             .map_err(|e| anyhow!("invalid JSON from Stripe (status {status}): {e}"))?;
         if status >= 400 {
@@ -264,9 +586,91 @@ impl StripeClient {
         Ok(CheckoutResponse {
             checkout_url: url,
             session_id,
-            kind: req.kind.clone(),
+            kind: req.kind.trim().to_string(),
             summary,
         })
+    }
+
+    /// Applies an immediate prorated subscription upgrade in Stripe when the slot has a linked
+    /// Stripe subscription & item ID and Stripe is configured.
+    pub async fn apply_subscription_upgrade(
+        &self,
+        slot: &PackageSlotRecord,
+        target_tier: PackageTier,
+    ) -> Result<()> {
+        let Some(secret) = self.secret_key.as_deref() else {
+            return Ok(());
+        };
+        let (Some(sub_id), Some(item_id)) = (
+            slot.stripe_subscription_id.as_deref(),
+            slot.stripe_item_id.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        let interval_str = match slot.interval {
+            SlotInterval::Month => "month",
+            SlotInterval::Year | SlotInterval::Trial => "year",
+        };
+        let mut form: Vec<(String, String)> = vec![
+            ("proration_behavior".into(), "always_invoice".into()),
+            ("items[0][id]".into(), item_id.to_string()),
+        ];
+        if let Some(pid) = stripe_price_env_for_tier(target_tier, slot.interval) {
+            form.push(("items[0][price]".into(), pid));
+        } else {
+            form.push(("items[0][price_data][currency]".into(), "usd".into()));
+            form.push((
+                "items[0][price_data][unit_amount]".into(),
+                target_tier.unit_price_cents(slot.interval).to_string(),
+            ));
+            form.push((
+                "items[0][price_data][recurring][interval]".into(),
+                interval_str.into(),
+            ));
+        }
+        let body_str = form
+            .iter()
+            .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let path = format!("/v1/subscriptions/{}", url_encode(sub_id));
+        let (status, resp_bytes) = stripe_https_post(&path, secret, &body_str).await?;
+        if status >= 400 {
+            let val: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap_or_default();
+            let msg = val["error"]["message"]
+                .as_str()
+                .unwrap_or("Stripe subscription upgrade error");
+            bail!("Stripe error ({status}): {msg}");
+        }
+        Ok(())
+    }
+
+    /// Updates `cancel_at_period_end` on a Stripe subscription when scheduling a period-end cancellation.
+    pub async fn apply_subscription_period_end_change(
+        &self,
+        slot: &PackageSlotRecord,
+        cancel_at_period_end: bool,
+    ) -> Result<()> {
+        let Some(secret) = self.secret_key.as_deref() else {
+            return Ok(());
+        };
+        let Some(sub_id) = slot.stripe_subscription_id.as_deref() else {
+            return Ok(());
+        };
+        let form_body = format!(
+            "cancel_at_period_end={}",
+            if cancel_at_period_end { "true" } else { "false" }
+        );
+        let path = format!("/v1/subscriptions/{}", url_encode(sub_id));
+        let (status, resp_bytes) = stripe_https_post(&path, secret, &form_body).await?;
+        if status >= 400 {
+            let val: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap_or_default();
+            let msg = val["error"]["message"]
+                .as_str()
+                .unwrap_or("Stripe subscription update error");
+            bail!("Stripe error ({status}): {msg}");
+        }
+        Ok(())
     }
 
     /// Verifies `Stripe-Signature` HMAC-SHA256 and extracts credits/app-slots to grant.
@@ -283,8 +687,7 @@ impl StripeClient {
         parse_stripe_webhook_event(raw_body)
     }
 
-    /// Verifies `Stripe-Signature` HMAC-SHA256 and returns the full lifecycle webhook action
-    /// (checkout credits/slots, subscription cancellation, payment failure, or refund) (`SOLID-007`).
+    /// Verifies `Stripe-Signature` HMAC-SHA256 and returns the full lifecycle webhook action.
     pub fn verify_webhook_action(
         &self,
         sig_header: &str,
@@ -328,7 +731,6 @@ pub fn verify_stripe_signature_at(
     let ts_i64: i64 = ts
         .parse()
         .map_err(|_| anyhow!("Stripe-Signature invalid timestamp"))?;
-    // SOLID-013: Enforce strict ±300s timestamp freshness to prevent replay of old signed webhooks.
     if (now_epoch_s - ts_i64).abs() > STRIPE_WEBHOOK_TOLERANCE_SECS {
         bail!("Stripe-Signature timestamp outside ±{STRIPE_WEBHOOK_TOLERANCE_SECS}s tolerance window");
     }
@@ -369,7 +771,6 @@ pub fn parse_stripe_webhook_action(raw_body: &[u8]) -> Result<Option<StripeWebho
 
     match kind {
         "checkout.session.completed" => {
-            // SOLID-013: Strictly require payment_status == "paid" before granting slots or prepaid credits!
             let payment_status = obj["payment_status"].as_str().unwrap_or("");
             if payment_status != "paid" {
                 return Ok(None);
@@ -385,11 +786,85 @@ pub fn parse_stripe_webhook_action(raw_body: &[u8]) -> Result<Option<StripeWebho
                 .ok_or_else(|| anyhow!("Stripe checkout event missing account_id"))?
                 .to_string();
             let customer = obj["customer"].as_str().map(|s| s.to_string());
+            let subscription_id = obj["subscription"].as_str().map(|s| s.to_string());
             let purchase_kind = meta["kind"].as_str().unwrap_or("");
             let amount_total_cents = obj["amount_total"].as_u64();
 
-            let (add_app_slots, add_microcents) = match purchase_kind {
+            match purchase_kind {
+                "packages" => {
+                    let interval = match meta["interval"]
+                        .as_str()
+                        .unwrap_or("year")
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "month" | "monthly" => SlotInterval::Month,
+                        _ => SlotInterval::Year,
+                    };
+                    let items_raw = meta["items_json"]
+                        .as_str()
+                        .ok_or_else(|| anyhow!("Stripe packages event missing items_json"))?;
+                    let parsed_items: Vec<PackageCheckoutItem> = serde_json::from_str(items_raw)
+                        .map_err(|e| anyhow!("Stripe packages event invalid items_json: {e}"))?;
+                    if parsed_items.is_empty() {
+                        bail!("Stripe packages event items_json must not be empty");
+                    }
+                    let mut items = Vec::with_capacity(parsed_items.len());
+                    let mut expected_cents = 0u64;
+                    let mut total_slots = 0u32;
+                    for it in parsed_items {
+                        let tier = PackageTier::parse_purchasable(&it.tier)
+                            .ok_or_else(|| anyhow!("invalid tier '{}' in Stripe webhook", it.tier))?;
+                        if it.quantity == 0 {
+                            bail!("Stripe package quantity must be > 0");
+                        }
+                        total_slots = total_slots.saturating_add(it.quantity);
+                        expected_cents = expected_cents.saturating_add(
+                            (it.quantity as u64).saturating_mul(tier.unit_price_cents(interval)),
+                        );
+                        items.push((tier, it.quantity));
+                    }
+                    if interval == SlotInterval::Month && total_slots < PACKAGE_MONTHLY_MIN_SLOTS {
+                        bail!(
+                            "Stripe monthly packages event below minimum {PACKAGE_MONTHLY_MIN_SLOTS} slots"
+                        );
+                    }
+                    if let Some(total_cents) = amount_total_cents {
+                        if total_cents < expected_cents {
+                            bail!(
+                                "Stripe amount_total ({total_cents}c) below expected ({expected_cents}c)"
+                            );
+                        }
+                    }
+                    let started_at = obj["created"]
+                        .as_u64()
+                        .unwrap_or_else(solid_hosted_common::now_epoch_s);
+                    let default_period_secs = match interval {
+                        SlotInterval::Month => 30 * SECONDS_PER_DAY,
+                        SlotInterval::Year | SlotInterval::Trial => 365 * SECONDS_PER_DAY,
+                    };
+                    let paid_through = obj["current_period_end"]
+                        .as_u64()
+                        .unwrap_or_else(|| started_at.saturating_add(default_period_secs));
+                    let assign_tenant_id = meta["assign_tenant_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    Ok(Some(StripeWebhookAction::Packages(VerifiedStripePackages {
+                        event_id,
+                        account_id,
+                        interval,
+                        items,
+                        stripe_customer_id: customer,
+                        stripe_subscription_id: subscription_id,
+                        assign_tenant_id,
+                        started_at_epoch_s: started_at,
+                        paid_through_epoch_s: paid_through,
+                    })))
+                }
                 "base_apps" => {
+                    // Existing BaseLegacy subscription renewals remain honoured via webhooks.
                     let slots: u32 = meta["app_count"]
                         .as_str()
                         .and_then(|s| s.parse().ok())
@@ -398,12 +873,19 @@ pub fn parse_stripe_webhook_action(raw_body: &[u8]) -> Result<Option<StripeWebho
                         bail!("Stripe base_apps event app_count must be > 0");
                     }
                     if let Some(total_cents) = amount_total_cents {
-                        let min_cents = (slots as u64).saturating_mul(BASE_APP_MONTHLY_USD_CENTS);
+                        let min_cents =
+                            (slots as u64).saturating_mul(BASE_APP_MONTHLY_USD_CENTS);
                         if total_cents < min_cents {
                             bail!("Stripe amount_total ({total_cents}c) below minimum expected ({min_cents}c)");
                         }
                     }
-                    (slots, 0)
+                    Ok(Some(StripeWebhookAction::Credit(VerifiedStripeCredit {
+                        event_id,
+                        account_id,
+                        add_app_slots: slots,
+                        add_microcents: 0,
+                        stripe_customer_id: customer,
+                    })))
                 }
                 "credits" => {
                     let usd: u64 = meta["amount_usd"]
@@ -419,22 +901,43 @@ pub fn parse_stripe_webhook_action(raw_body: &[u8]) -> Result<Option<StripeWebho
                             bail!("Stripe amount_total ({total_cents}c) below expected ({expected_cents}c)");
                         }
                     }
-                    (0, usd.saturating_mul(MICROCENTS_PER_USD))
+                    Ok(Some(StripeWebhookAction::Credit(VerifiedStripeCredit {
+                        event_id,
+                        account_id,
+                        add_app_slots: 0,
+                        add_microcents: usd.saturating_mul(MICROCENTS_PER_USD),
+                        stripe_customer_id: customer,
+                    })))
                 }
-                _ => (0, 0),
-            };
-
-            Ok(Some(StripeWebhookAction::Credit(VerifiedStripeCredit {
+                _ => Ok(None),
+            }
+        }
+        "customer.subscription.updated" => {
+            let subscription_id = obj["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Stripe subscription.updated missing id"))?
+                .to_string();
+            let account_id = meta["account_id"].as_str().map(|s| s.to_string());
+            let customer = obj["customer"].as_str().map(|s| s.to_string());
+            let status = obj["status"].as_str().unwrap_or("active").to_string();
+            let current_period_end = obj["current_period_end"].as_u64();
+            let cancel_at_period_end = obj["cancel_at_period_end"].as_bool().unwrap_or(false);
+            Ok(Some(StripeWebhookAction::SubscriptionUpdated {
                 event_id,
                 account_id,
-                add_app_slots,
-                add_microcents,
                 stripe_customer_id: customer,
-            })))
+                subscription_id,
+                status,
+                current_period_end,
+                cancel_at_period_end,
+            }))
         }
         "customer.subscription.deleted" => {
             let account_id = meta["account_id"].as_str().map(|s| s.to_string());
             let customer = obj["customer"].as_str().map(|s| s.to_string());
+            let sub_id = obj["id"].as_str().map(|s| s.to_string());
             let slots_to_remove = meta["app_count"]
                 .as_str()
                 .and_then(|s| s.parse::<u32>().ok())
@@ -443,7 +946,9 @@ pub fn parse_stripe_webhook_action(raw_body: &[u8]) -> Result<Option<StripeWebho
                 event_id,
                 account_id,
                 stripe_customer_id: customer,
+                stripe_subscription_id: sub_id,
                 slots_to_remove,
+                mark_grace: false,
             }))
         }
         "invoice.payment_failed" => {
@@ -452,11 +957,14 @@ pub fn parse_stripe_webhook_action(raw_body: &[u8]) -> Result<Option<StripeWebho
                 .or_else(|| obj["subscription_details"]["metadata"]["account_id"].as_str())
                 .map(|s| s.to_string());
             let customer = obj["customer"].as_str().map(|s| s.to_string());
+            let sub_id = obj["subscription"].as_str().map(|s| s.to_string());
             Ok(Some(StripeWebhookAction::RevokeSubscription {
                 event_id,
                 account_id,
                 stripe_customer_id: customer,
+                stripe_subscription_id: sub_id,
                 slots_to_remove: None,
+                mark_grace: true,
             }))
         }
         "charge.refunded" => {
@@ -592,6 +1100,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_package_checkout_validation_and_base_apps_rejection() {
+        // 1. Legacy base_apps rejected!
+        let base_req = CheckoutRequest {
+            kind: "base_apps".into(),
+            items: vec![],
+            tier: None,
+            app_count: 1,
+            interval: "year".into(),
+            amount_usd: 10,
+            assign_tenant_id: None,
+        };
+        let err = validate_checkout_request(&base_req).unwrap_err();
+        assert!(err.contains("packages") && err.contains("Starter"));
+
+        // 2. Annual allows 1 slot ($10 Starter, $30 Pro, $100 Scale).
+        let annual_one = CheckoutRequest {
+            kind: "packages".into(),
+            items: vec![PackageCheckoutItem { tier: "pro".into(), quantity: 1 }],
+            tier: None,
+            app_count: 1,
+            interval: "year".into(),
+            amount_usd: 10,
+            assign_tenant_id: Some("app_trial_1".into()),
+        };
+        let ord = validate_checkout_request(&annual_one).unwrap().unwrap();
+        assert_eq!(ord.total_slots, 1);
+        assert_eq!(ord.total_cents, 3_000);
+        assert_eq!(ord.assign_tenant_id.as_deref(), Some("app_trial_1"));
+
+        // 3. Monthly rejects 4 combined slots (< 5 minimum).
+        let monthly_four = CheckoutRequest {
+            kind: "packages".into(),
+            items: vec![
+                PackageCheckoutItem { tier: "starter".into(), quantity: 2 },
+                PackageCheckoutItem { tier: "pro".into(), quantity: 2 },
+            ],
+            tier: None,
+            app_count: 1,
+            interval: "month".into(),
+            amount_usd: 10,
+            assign_tenant_id: None,
+        };
+        assert!(validate_checkout_request(&monthly_four).is_err());
+
+        // 4. Monthly accepts 3 Starter + 2 Pro = 5 slots combined ($3 + $6 = $9/month)!
+        let monthly_five = CheckoutRequest {
+            kind: "packages".into(),
+            items: vec![
+                PackageCheckoutItem { tier: "starter".into(), quantity: 3 },
+                PackageCheckoutItem { tier: "pro".into(), quantity: 2 },
+            ],
+            tier: None,
+            app_count: 1,
+            interval: "month".into(),
+            amount_usd: 10,
+            assign_tenant_id: None,
+        };
+        let ord5 = validate_checkout_request(&monthly_five).unwrap().unwrap();
+        assert_eq!(ord5.total_slots, 5);
+        assert_eq!(ord5.total_cents, 900); // 3 * $1 + 2 * $3 = $9
+    }
+
+    #[test]
     fn stripe_signature_timestamp_window_and_paid_status_verified() {
         let secret = "whsec_test_solid_hosted_secret";
         let payload = serde_json::json!({
@@ -621,7 +1192,6 @@ mod tests {
         let sig = hex::encode(mac.finalize().into_bytes());
         let header = format!("t={ts_str},v1={sig}");
 
-        // Within ±300s succeeds; stale (>300s old) or future (>300s ahead) fails!
         verify_stripe_signature_at(secret, &header, payload.as_bytes(), ts + 100).unwrap();
         assert!(verify_stripe_signature_at(secret, &header, payload.as_bytes(), ts + 301).is_err());
         assert!(verify_stripe_signature_at(secret, &header, payload.as_bytes(), ts - 301).is_err());
@@ -633,6 +1203,42 @@ mod tests {
         assert_eq!(credit.add_microcents, 25 * MICROCENTS_PER_USD);
         assert_eq!(credit.add_app_slots, 0);
         assert!(verify_stripe_signature_at(secret, "t=1,v1=deadbeef", payload.as_bytes(), 1).is_err());
+
+        // Mixed packages webhook parsing!
+        let pkg_payload = serde_json::json!({
+            "id": "evt_pkg_1",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "payment_status": "paid",
+                    "currency": "usd",
+                    "customer": "cus_pkg_1",
+                    "subscription": "sub_pkg_1",
+                    "amount_total": 900,
+                    "created": 1_700_000_000u64,
+                    "metadata": {
+                        "account_id": "org_pkg",
+                        "kind": "packages",
+                        "interval": "month",
+                        "items_json": r#"[{"tier":"starter","quantity":3},{"tier":"pro","quantity":2}]"#,
+                        "assign_tenant_id": "app_trial_1"
+                    }
+                }
+            }
+        })
+        .to_string();
+        let parsed = parse_stripe_webhook_action(pkg_payload.as_bytes())
+            .unwrap()
+            .unwrap();
+        match parsed {
+            StripeWebhookAction::Packages(p) => {
+                assert_eq!(p.account_id, "org_pkg");
+                assert_eq!(p.interval, SlotInterval::Month);
+                assert_eq!(p.items, vec![(PackageTier::Starter, 3), (PackageTier::Pro, 2)]);
+                assert_eq!(p.assign_tenant_id.as_deref(), Some("app_trial_1"));
+            }
+            other => panic!("expected Packages action, got {other:?}"),
+        }
 
         // Unpaid checkout session MUST NOT credit balances!
         let unpaid = serde_json::json!({
@@ -653,7 +1259,7 @@ mod tests {
         .to_string();
         assert!(parse_stripe_webhook_event(unpaid.as_bytes()).unwrap().is_none());
 
-        // Non-USD or underpaid checkout session is rejected (`SOLID-007`).
+        // Non-USD checkout session rejected.
         let bad_currency = serde_json::json!({
             "id": "evt_eur",
             "type": "checkout.session.completed",
@@ -669,11 +1275,11 @@ mod tests {
         .to_string();
         assert!(parse_stripe_webhook_action(bad_currency.as_bytes()).is_err());
 
-        // Subscription deleted & charge refunded events parse into lifecycle revocation actions (`SOLID-007`).
+        // Subscription deleted & charge refunded events parse cleanly.
         let sub_del = serde_json::json!({
             "id": "evt_sub_del",
             "type": "customer.subscription.deleted",
-            "data": { "object": { "customer": "cus_solid_1", "metadata": { "account_id": "acc_abc", "app_count": "2" } } }
+            "data": { "object": { "id": "sub_1", "customer": "cus_solid_1", "metadata": { "account_id": "acc_abc", "app_count": "2" } } }
         })
         .to_string();
         assert!(matches!(

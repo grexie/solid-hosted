@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="en" id="top">
+<html lang="en-GB" id="top">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Grexie Pages (`solid build --pages`) · Solid</title>
+  <link rel="alternate" type="application/rss+xml" title="Solid Blog" href="https://solid.grexie.com/blog/rss.xml">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
   <meta property="og:type" content="article">
@@ -18,12 +19,6 @@
   <link rel="stylesheet" href="/styles.css?v=20261224c">
   <link rel="stylesheet" href="/reader.css?v=20261224d">
   <script defer src="/lang-runner.js"></script>
-  <meta name="posthog-token" content="phc_tSF2nrSdG2W2uPfxxtgde7UYxqQZSD6PSs4MvJdoETLx" />
-  <meta name="posthog-host" content="https://p.grexie.com" />
-  <meta name="posthog-ui-host" content="https://us.posthog.com" />
-  <meta name="posthog-app" content="solid-hosted" />
-  <script src="/console-guard.js"></script>
-  <script src="/posthog.js?v=20261231" defer></script>
 </head>
 <body class="reader">
   <a class="skip" href="#article">Skip to content</a>
@@ -33,7 +28,9 @@
         <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
         <span>Solid</span>
       </a>
+      <a class="catalog" href="/quickstart">Quickstart</a>
       <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="catalog" href="/blog/">Blog</a>
       <a class="raw" href="/langs/pages.md?raw=1" type="text/markdown">
         <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
         <span>View </span>Markdown
@@ -64,10 +61,11 @@
     <div class="measure layout">
       <aside>
         <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#directory-structure-routing">Directory Structure &amp; Routing</a><a href="#layout-fragments-header-md-sidebar-md-footer-md">Layout Fragments (header.md, sidebar.md, footer.md)</a><a href="#special-markdown-expansions">Special Markdown Expansions</a><a href="#frontmatter-metadata-access-control-taxonomy">Frontmatter: Metadata, Access Control &amp; Taxonomy</a><a href="#categories-tags-authors-categories-yml-tags-yml-authors-yml">Categories, Tags &amp; Authors (/.categories.yml, /.tags.yml, /.authors.yml)</a><a href="#logged-in-admin-bar-live-editor">Logged-In Admin Bar &amp; Live Editor</a><a href="#cli-usage">CLI Usage</a></nav></details>
-        <div class="aside-links"><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
+        <div class="aside-links"><a class="back" href="/quickstart?lang=pages">→ Grexie Quickstart</a><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
       </aside>
       <article id="article">
-        <dl class="metadata"><dt>Official Site</dt><dd><a href="https://pages.grexie.com">https://pages.grexie.com</a></dd><dt>CLI Flag</dt><dd><code>--pages</code></dd><dt>Plugin Host</dt><dd><code>pages.solid-plugin</code> (portable WASI Preview 2 plugin discovered via header-only enumeration at startup, cached on demand as <code>.csolid</code> in <code>tmp</code>, executed via Wasmtime)</dd><dt>Source Format</dt><dd>GitHub Flavored Markdown (<code>*.md</code>), cascading stylesheets (<code>index.css</code>, <code>header.css</code>, <code>sidebar.css</code>, <code>footer.css</code>), layout fragments (<code>header.md</code>, <code>sidebar.md</code>, <code>footer.md</code>), taxonomy/author YAML (<code>/.categories.yml</code>, <code>/.tags.yml</code>, <code>/.authors.yml</code>), and supporting static files</dd><dt>Runtime Output</dt><dd>Portable <code>.solid</code> HTTP server bundle (<code>wasi:http/incoming-handler</code> + embedded read-only <code>/public</code> VFS + optional writable/S3 <code>/content</code> &amp; <code>/s3</code> overlay streaming arbitrary assets while blocking dotfiles)</dd><dt>Live Reload &amp; Editing</dt><dd><code>solid run --pages .</code> watches all files, hot-reloads incrementally, and mounts your local directory read-write at <code>/content</code> for live WordPress-style admin bar edits</dd></dl>
+        <div class="qs-lang-banner" style="margin:0 0 22px;padding:16px 18px;border:1px solid rgba(0,113,227,0.28);border-radius:12px;background:#f4f9ff;"><div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;"><div><strong style="color:#004085;font-size:14px;">HTTP Server Support (<code>wasi:http/incoming-handler@0.2.0</code>)</strong><p style="margin:6px 0 4px;font-size:14px;color:#1d1d1f;">Compiles Markdown and CSS into a portable .solid HTTP server exporting wasi:http/incoming-handler with embedded /public VFS.</p><p style="margin:0;font-size:13px;color:#424245;">Quickstart build: <code>solid build --pages . -o app.solid</code></p></div><a href="/quickstart?lang=pages" style="display:inline-flex;align-items:center;padding:8px 15px;border-radius:980px;background:#0071e3;color:#fff;font-weight:600;font-size:13px;text-decoration:none;white-space:nowrap;">Try Grexie Pages in 5-min Quickstart &rarr;</a></div></div>
+<dl class="metadata"><dt>Official Site</dt><dd><a href="https://pages.grexie.com">https://pages.grexie.com</a></dd><dt>CLI Flag</dt><dd><code>--pages</code></dd><dt>Plugin Host</dt><dd><code>pages.solid-plugin</code> (portable WASI Preview 2 plugin discovered via header-only enumeration at startup, cached on demand as <code>.csolid</code> in <code>tmp</code>, executed via Wasmtime)</dd><dt>Source Format</dt><dd>GitHub Flavored Markdown (<code>*.md</code>), cascading stylesheets (<code>index.css</code>, <code>header.css</code>, <code>sidebar.css</code>, <code>footer.css</code>), layout fragments (<code>header.md</code>, <code>sidebar.md</code>, <code>footer.md</code>), taxonomy/author YAML (<code>/.categories.yml</code>, <code>/.tags.yml</code>, <code>/.authors.yml</code>), and supporting static files</dd><dt>Runtime Output</dt><dd>Portable <code>.solid</code> HTTP server bundle (<code>wasi:http/incoming-handler</code> + embedded read-only <code>/public</code> VFS + optional writable/S3 <code>/content</code> &amp; <code>/s3</code> overlay streaming arbitrary assets while blocking dotfiles)</dd><dt>Live Reload &amp; Editing</dt><dd><code>solid run --pages .</code> watches all files, hot-reloads incrementally, and mounts your local directory read-write at <code>/content</code> for live WordPress-style admin bar edits</dd></dl>
 <h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
 <p><strong>Grexie Pages</strong> (<a href="https://pages.grexie.com">pages.grexie.com</a>) turns any directory of GitHub Flavored Markdown files, cascading CSS stylesheets, taxonomy trees, author profiles, and static assets into a single portable, zero-extraction <code>.solid</code> web application.</p>
 <p>The resulting <code>.solid</code> bundle contains a compact WASI Preview 2 HTTP runtime (<code>wasi:http/incoming-handler</code>) alongside an embedded read-only VFS (<code>/public</code>) holding all rendered pages, raw Markdown (<code>?raw=1</code>), stylesheets, and supporting assets. You can serve it locally with <code>solid run site.solid</code>, develop with hot reload using <code>solid run --pages .</code>, or deploy it straight to <strong>Solid Hosted</strong> (optionally mounting a writable S3 bucket via <code>solid-storage</code> at <code>/content</code> for live in-browser editing).</p>
@@ -191,7 +189,10 @@ solid inspect my-site.solid</code></pre></div>
     </div>
   </main>
   <footer class="measure">
-    <a href="/langs/">Solid Language Compilers (22 Languages)</a>
+    <a href="/quickstart">5-Minute Quickstart</a>
+    <a href="/langs/">Solid Language Compilers (22 Languages + Grexie Pages)</a>
+    <a href="/blog/">Solid Blog</a>
+    <a href="/blog/rss.xml">RSS</a>
     <a href="/runtime/#playground">Live Metered Sandbox</a>
     <a href="#top">Back to top ↑</a>
   </footer>

@@ -324,6 +324,26 @@ impl WsHub {
         }
     }
 
+    /// Closes all active WebSocket connections belonging to a specific tenant (e.g. on trial/slot
+    /// expiry or hard stop) and returns the number of connections signalled.
+    pub fn close_tenant(&self, tenant_id: &str, code: u16, reason: &str) -> usize {
+        let map = self.connections.read().unwrap();
+        let Some(tmap) = map.get(tenant_id) else {
+            return 0;
+        };
+        let mut closed = 0;
+        for entry in tmap.values() {
+            if entry
+                .tx
+                .try_send(OutboundWsFrame::Close(code, reason.to_string()))
+                .is_ok()
+            {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
     /// Cluster-wide `list_connections`: combines local sockets with all live sibling ECS replicas.
     pub async fn list_connections_cluster(
         &self,
@@ -1024,8 +1044,21 @@ pub async fn handle_websocket_upgrade(
     let Some(rec) = daemon.registry.resolve_domain(&host) else {
         return crate::json_resp(404, r#"{"error":"no solid-hosted app registered for host"}"#);
     };
-    if let Err(e) = daemon.registry.authorize_paid_execution(&rec.tenant_id) {
-        return crate::json_resp(402, &serde_json::json!({"error": e.to_string()}).to_string());
+    let now_s = solid_hosted_common::now_epoch_s();
+    if let crate::AppAvailability::Unavailable { public_kind, .. } =
+        daemon.evaluate_app_availability(&rec, Some(&host), now_s)
+    {
+        let validated_host =
+            crate::error_page::resolve_validated_tenant_host(&rec.domains, &host);
+        let accept = req.headers().get("accept").and_then(|v| v.to_str().ok());
+        return crate::error_page::build_unavailable_response_at(
+            public_kind,
+            &validated_host,
+            "GET",
+            accept,
+            now_s,
+            None,
+        );
     }
 
     // SOLID-003: Never allow external WebSocket upgrades targeting reserved `/_solid/` paths!
@@ -1183,7 +1216,7 @@ async fn run_ws_connection(
     // SOLID-019: Close connection on ANY guest `$connect` HTTP error (`>= 400`), including 404/500!
     if connect_status >= 400 {
         let (close_code, reason) = match connect_status {
-            402 => (4002, "payment required"),
+            402 | 503 => (4002, "app temporarily unavailable"),
             401 | 403 => (1008, "connection rejected"),
             404 => (1008, "websocket route not found"),
             _ => (1011, "websocket connect handler failed"),
@@ -1380,11 +1413,11 @@ async fn run_ws_connection(
             .execute_tenant_http_internal_ws(&host, "POST", &msg_pq, client_ip, &[], &msg_payload)
             .await;
         let st = resp.status().as_u16();
-        if st == 402 {
+        if st == 402 || st == 503 {
             let _ = tx
                 .send(OutboundWsFrame::Close(
                     4002,
-                    "prepaid credits exhausted".into(),
+                    "app temporarily unavailable".into(),
                 ))
                 .await;
             break;

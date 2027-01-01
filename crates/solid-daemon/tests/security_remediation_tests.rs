@@ -81,6 +81,7 @@ fn setup_org_with_owner(
         env_vars: BTreeMap::new(),
         stripe_customer_id: None,
         created_at_epoch_s: 1,
+        ..AccountRecord::default()
     };
     let user = OrgUser {
         user_id: user_id.into(),
@@ -110,7 +111,7 @@ fn setup_org_with_owner(
         daemon
             .passkey
             .mint_mcp_token(org_id, &user, "owner-agent".into(), &daemon.accounts);
-    (AuthContext { org, user, scopes: None }, mcp_tok, sk, cred_id)
+    (AuthContext::from_session(org, user), mcp_tok, sk, cred_id)
 }
 
 async fn spawn_daemon_http(
@@ -2044,6 +2045,7 @@ async fn pass1_solid_012_cross_replica_challenge_replay_and_zero_premature_sessi
         env_vars: BTreeMap::new(),
         stripe_customer_id: None,
         created_at_epoch_s: 1,
+        ..AccountRecord::default()
     };
     let user = OrgUser {
         user_id: "usr_p1_auth".into(),
@@ -2215,6 +2217,7 @@ async fn pass1_solid_013_org_db_limit_cold_replica_stripe_cas_and_missing_accoun
         env_vars: BTreeMap::new(),
         stripe_customer_id: None,
         created_at_epoch_s: 1,
+        ..AccountRecord::default()
     };
     cold_replica.accounts.upsert_account(org_db.clone());
     let tenant_db = TenantRecord {
@@ -2250,6 +2253,7 @@ async fn pass1_solid_013_org_db_limit_cold_replica_stripe_cas_and_missing_accoun
         env_vars: BTreeMap::new(),
         stripe_customer_id: None,
         created_at_epoch_s: 1,
+        ..AccountRecord::default()
     };
     store.save_account(&cold_org).await.unwrap();
     assert!(cold_replica.accounts.get_account("org_cold").is_none());
@@ -2817,6 +2821,7 @@ async fn w4_m5_solid_005_reset_revokes_ddb_sessions_bumps_epoch_scopes_and_invit
         env_vars: BTreeMap::new(),
         stripe_customer_id: None,
         created_at_epoch_s: 1,
+        ..AccountRecord::default()
     };
     let owner = OrgUser {
         user_id: "usr_own_005".into(),
@@ -2921,11 +2926,8 @@ async fn w4_m5_solid_005_reset_revokes_ddb_sessions_bumps_epoch_scopes_and_invit
         Some(&["apps:read".to_string()]),
         &replica_a.accounts,
     );
-    let limited_ctx = AuthContext {
-        org: org.clone(),
-        user: owner.clone(),
-        scopes: Some(limited_tok.scopes.clone()),
-    };
+    let mut limited_ctx = AuthContext::from_session(org.clone(), owner.clone());
+    limited_ctx.scopes = Some(limited_tok.scopes.clone());
     let (_, rpc_denied) = handle_mcp_jsonrpc(
         &replica_a,
         &limited_ctx,
@@ -3412,6 +3414,7 @@ async fn w4_m5_solid_013_and_cfn_iac_parity() {
         env_vars: BTreeMap::new(),
         stripe_customer_id: None,
         created_at_epoch_s: 1,
+        ..AccountRecord::default()
     };
     let owner = OrgUser {
         user_id: "usr_a13".into(),
@@ -3452,7 +3455,7 @@ services:
     volumes:
       - data:/data
 "#;
-    let ctx_a = AuthContext { org: org.clone(), user: owner.clone(), scopes: None };
+    let ctx_a = AuthContext::from_session(org.clone(), owner.clone());
     let (tx_id1, _) = stacks::prepare_stack_deploy(
         &replica_a,
         &ctx_a,
@@ -3481,7 +3484,7 @@ services:
 
     // Second user (bob) updates the same stack -> volume s3_prefix MUST preserve original `alice`!
     replica_a.sync_tenants_from_control_plane().await;
-    let ctx_b = AuthContext { org: org.clone(), user: dev.clone(), scopes: None };
+    let ctx_b = AuthContext::from_session(org.clone(), dev.clone());
     let (tx_id2, _) = stacks::prepare_stack_deploy(
         &replica_a,
         &ctx_b,
@@ -3591,6 +3594,7 @@ async fn control_plane_sync_uses_version_gating_gsi_queries_eventual_reads_and_t
         env_vars: BTreeMap::new(),
         stripe_customer_id: None,
         created_at_epoch_s: now_s,
+        ..AccountRecord::default()
     };
     store.save_account(&org).await.unwrap();
     let user = OrgUser {
@@ -3624,6 +3628,7 @@ async fn control_plane_sync_uses_version_gating_gsi_queries_eventual_reads_and_t
         created_at_epoch_s: now_s,
         expires_at_epoch_s: now_s + 365 * 86_400,
         revoked: true,
+        ..McpTokenRecord::default()
     };
     store.save_mcp_token(&revoked_tok).await.unwrap();
 
@@ -3884,6 +3889,7 @@ async fn audit_v092_solid_003_two_replica_revoked_passkey_logout_and_no_resurrec
         env_vars: BTreeMap::new(),
         stripe_customer_id: None,
         created_at_epoch_s: now_s,
+        ..AccountRecord::default()
     };
     let owner = OrgUser {
         user_id: "usr_s003_own".into(),
@@ -4140,6 +4146,7 @@ async fn audit_v092_solid_003_two_replica_revoked_passkey_logout_and_no_resurrec
         revoked: false,
         auth_epoch: 1,
         expires_at_epoch_s: now_s + 3600,
+        ..solid_hosted_common::McpTokenRecord::default()
     });
     store.hydrate_account_store(&stale).await.unwrap();
     assert!(stale.get_user("usr_deleted_ghost").is_none());
@@ -4227,6 +4234,7 @@ async fn audit_v092_solid_005_billing_revocation_fail_closed_metering_and_overag
         env_vars: BTreeMap::new(),
         stripe_customer_id: Some("cus_s005".into()),
         created_at_epoch_s: 1,
+        ..AccountRecord::default()
     };
     let tenant = TenantRecord {
         tenant_id: "app_s005_1".into(),
@@ -4285,17 +4293,17 @@ async fn audit_v092_solid_005_billing_revocation_fail_closed_metering_and_overag
     .unwrap();
     assert_eq!(wh_resp.status(), 200);
 
-    // Local Replica A immediately rejects with 402 Payment Required!
+    // Local Replica A immediately returns public HTTP 503 Service Unavailable (zero billing leakage!).
     let suspended_a = replica_a
         .execute_tenant_http("bill005.grexie.dev", "GET", "/")
         .await;
     assert_eq!(
         suspended_a.status(),
-        402,
-        "cancelled subscription MUST immediately block execution with 402"
+        503,
+        "cancelled subscription MUST immediately block public execution with 503"
     );
 
-    // Replica B syncs from DynamoDB -> persisted `subscription_active == false` -> ALSO 402!
+    // Replica B syncs from DynamoDB -> persisted `subscription_active == false` -> ALSO 503!
     replica_b.sync_tenants_from_control_plane().await;
     assert!(
         !replica_b
@@ -4308,7 +4316,7 @@ async fn audit_v092_solid_005_billing_revocation_fail_closed_metering_and_overag
     let suspended_b = replica_b
         .execute_tenant_http("bill005.grexie.dev", "GET", "/")
         .await;
-    assert_eq!(suspended_b.status(), 402);
+    assert_eq!(suspended_b.status(), 503);
 
     // Re-activating via `checkout.session.completed` restores `subscription_active = true`,
     // and `invoice.payment_failed` clears `subscription_active = false` again!
@@ -4358,8 +4366,8 @@ async fn audit_v092_solid_005_billing_revocation_fail_closed_metering_and_overag
     replica_b.sync_tenants_from_control_plane().await;
     assert!(!replica_b.registry.get_tenant("app_s005_1").unwrap().subscription_active);
 
-    // (2) `record_db_metering` MUST fail closed with 402 Payment Required when compute overage
-    //     cannot be paid (NEVER silently swallow `Err(PaymentRequired)` and return 200!).
+    // (2) `record_db_metering` & availability check MUST fail closed with public HTTP 503
+    //     when compute overage cannot be paid (NEVER silently swallow `Err(PaymentRequired)` and return 200!).
     let mut exhausted_t = replica_a.registry.get_tenant("app_s005_1").unwrap();
     exhausted_t.subscription_active = true;
     exhausted_t.period_fuel_consumed = 50_000_000; // included 50M fuel already exhausted, prepaid_microcents == 0!
@@ -4369,8 +4377,8 @@ async fn audit_v092_solid_005_billing_revocation_fail_closed_metering_and_overag
         .await;
     assert_eq!(
         overage_resp.status(),
-        402,
-        "record_db_metering MUST fail closed with 402 on PaymentRequired!"
+        503,
+        "exhausted allowance MUST fail closed with public 503!"
     );
 
     // (3) Egress overage atomically debits `ACCOUNT#.prepaid_microcents` in DynamoDB via CAS!
@@ -4500,6 +4508,7 @@ async fn audit_v092_solid_006_stack_tx_sealed_secrets_and_ddb_write_failure_503(
         env_vars: BTreeMap::new(),
         stripe_customer_id: None,
         created_at_epoch_s: now_s,
+        ..AccountRecord::default()
     };
     let owner = OrgUser {
         user_id: "usr_s006_own".into(),
@@ -4579,11 +4588,7 @@ services:
       API_SECRET: {secret_plaintext}
 "#
     );
-    let ctx = AuthContext {
-        org: org.clone(),
-        user: owner.clone(),
-        scopes: None,
-    };
+    let ctx = AuthContext::from_session(org.clone(), owner.clone());
     let (tx_id, _) = stacks::prepare_stack_deploy(
         &replica_a,
         &ctx,
@@ -5186,4 +5191,175 @@ fn audit_v092_aws_002_and_aws_003_cfn_hardening() {
     assert_eq!(cfn.matches("DeletionProtectionEnabled: true").count(), 4);
     assert_eq!(cfn.matches("PointInTimeRecoveryEnabled: true").count(), 4);
     assert!(cfn.contains("AttributeName: ttl_epoch_s"));
+}
+
+#[tokio::test]
+async fn ddb_90_day_inactivity_cleanup_bumps_control_version_only_on_removal_and_refreshes_ttl() {
+    use solid_daemon::api::{self, CallerResolution};
+    use solid_daemon::oauth::OAuthClient;
+    use solid_hosted_common::{
+        McpTokenRecord, OrgRole, OrgUser, INACTIVE_CONNECTION_TTL_SECS, SECONDS_PER_DAY,
+    };
+
+    let (store, ddb_state, ddb_srv) = spawn_mock_dynamodb().await;
+    let replica = new_cluster_replica(store.clone(), None);
+    let t0 = 1_750_000_000u64;
+
+    let org = AccountRecord {
+        account_id: "org_ddb_inact".into(),
+        handle: "DDB Inact".into(),
+        billing_mode: BillingMode::BaseApps,
+        paid_app_slots: 1,
+        created_at_epoch_s: t0,
+        signup_at_epoch_s: t0,
+        ..AccountRecord::default()
+    };
+    let user = OrgUser {
+        user_id: "usr_ddb_inact".into(),
+        org_id: "org_ddb_inact".into(),
+        username: "tim".into(),
+        role: OrgRole::Owner,
+        enabled: true,
+        created_at_epoch_s: t0,
+        auth_epoch: 1,
+    };
+    store.save_account(&org).await.unwrap();
+    store.save_user(&user).await.unwrap();
+
+    let raw_active = "sh_live_ddb_active_tok_001";
+    let hash_active = PasskeyAuth::sha256_hex(raw_active);
+    let active_tok = McpTokenRecord {
+        token_id: "tok_ddb_act".into(),
+        token_sha256: hash_active.clone(),
+        account_id: org.account_id.clone(),
+        user_id: user.user_id.clone(),
+        name: "Active".into(),
+        scopes: vec!["apps:read".into()],
+        created_at_epoch_s: t0,
+        revoked: false,
+        auth_epoch: 1,
+        expires_at_epoch_s: t0 + 365 * SECONDS_PER_DAY,
+        last_used_at: Some(t0 as i64),
+        bound_client_id: Some("cid_ddb_act".into()),
+        ..McpTokenRecord::default()
+    };
+    let stale_tok = McpTokenRecord {
+        token_id: "tok_ddb_stale".into(),
+        token_sha256: PasskeyAuth::sha256_hex("sh_live_ddb_stale_tok_002"),
+        account_id: org.account_id.clone(),
+        user_id: user.user_id.clone(),
+        name: "Stale".into(),
+        scopes: vec!["apps:read".into()],
+        created_at_epoch_s: t0,
+        revoked: false,
+        auth_epoch: 1,
+        expires_at_epoch_s: t0 + 365 * SECONDS_PER_DAY,
+        last_used_at: None,
+        bound_client_id: Some("cid_ddb_stale".into()),
+        ..McpTokenRecord::default()
+    };
+    store.save_mcp_token(&active_tok).await.unwrap();
+    store.save_mcp_token(&stale_tok).await.unwrap();
+    replica.accounts.upsert_account(org);
+    replica.accounts.upsert_user(user);
+    replica.accounts.upsert_mcp_token(active_tok);
+    replica.accounts.upsert_mcp_token(stale_tok.clone());
+
+    let cli_act = OAuthClient {
+        client_id: "cid_ddb_act".into(),
+        client_name: "Active Client".into(),
+        redirect_uris: vec!["claude://cb".into()],
+        created_at_epoch_s: t0,
+        expires_at_epoch_s: t0 + 90 * SECONDS_PER_DAY,
+        last_used_at: Some(t0 as i64),
+        is_cimd: false,
+    };
+    let cli_stale = OAuthClient {
+        client_id: "cid_ddb_stale".into(),
+        client_name: "Stale Client".into(),
+        redirect_uris: vec!["claude://cb".into()],
+        created_at_epoch_s: t0,
+        expires_at_epoch_s: t0 + 90 * SECONDS_PER_DAY,
+        last_used_at: Some(t0 as i64),
+        is_cimd: false,
+    };
+    store
+        .save_json_item_with_ttl(
+            "OAUTH_CLIENT#cid_ddb_act",
+            "OAUTH_CLIENT",
+            &cli_act,
+            cli_act.expires_at_epoch_s,
+        )
+        .await
+        .unwrap();
+    store
+        .save_json_item_with_ttl(
+            "OAUTH_CLIENT#cid_ddb_stale",
+            "OAUTH_CLIENT",
+            &cli_stale,
+            cli_stale.expires_at_epoch_s,
+        )
+        .await
+        .unwrap();
+    replica.oauth.upsert_client(cli_act);
+    replica.oauth.upsert_client(cli_stale);
+
+    // 1. Active use on day 50 updates `last_used_at` AND refreshes DynamoDB `ttl_epoch_s` to day 50 + 90d!
+    let day50 = t0 + 50 * SECONDS_PER_DAY;
+    let mut act_hdrs = hyper::HeaderMap::new();
+    act_hdrs.insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {raw_active}")).unwrap(),
+    );
+    assert!(matches!(
+        api::resolve_caller_detailed_at(&replica, &act_hdrs, day50).await,
+        CallerResolution::Authenticated(_)
+    ));
+    {
+        let st = ddb_state.lock().unwrap();
+        let row = st
+            .items
+            .get(&(format!("MCPTOKEN#{hash_active}"), "MCPTOKEN".into()))
+            .expect("active MCPTOKEN# present in DDB");
+        let ttl: i64 = row["ttl_epoch_s"]["N"].as_str().unwrap().parse().unwrap();
+        assert_eq!(ttl, day50 as i64 + INACTIVE_CONNECTION_TTL_SECS);
+    }
+
+    // 2. Idle sweep on day 50 (zero records >= 90d inactive) MUST NOT bump CONTROL#VERSION!
+    let v_before_idle = store.load_control_version().await.unwrap().unwrap_or_default();
+    let (rem_t0, rem_c0) = replica.sweep_inactive_connections_at(day50).await;
+    assert_eq!((rem_t0, rem_c0), (0, 0));
+    let v_after_idle = store.load_control_version().await.unwrap().unwrap_or_default();
+    assert_eq!(
+        v_after_idle.accounts, v_before_idle.accounts,
+        "idle inactivity sweep MUST NOT bump CONTROL#VERSION"
+    );
+
+    // 3. Sweep on day 95 removes `stale_tok` & `cid_ddb_stale` from DDB + RAM and bumps `accounts_version`!
+    let day95 = t0 + 95 * SECONDS_PER_DAY;
+    let (rem_t1, rem_c1) = replica.sweep_inactive_connections_at(day95).await;
+    assert_eq!(rem_t1, 1);
+    assert_eq!(rem_c1, 1);
+    let v_after_purge = store.load_control_version().await.unwrap().unwrap_or_default();
+    assert!(
+        v_after_purge.accounts > v_after_idle.accounts,
+        "inactivity sweep removing expired records MUST bump CONTROL#VERSION.accounts"
+    );
+    {
+        let st = ddb_state.lock().unwrap();
+        assert!(!st
+            .items
+            .contains_key(&(format!("MCPTOKEN#{}", stale_tok.token_sha256), "MCPTOKEN".into())));
+        assert!(!st
+            .items
+            .contains_key(&("OAUTH_CLIENT#cid_ddb_stale".into(), "OAUTH_CLIENT".into())));
+        assert!(st
+            .items
+            .contains_key(&(format!("MCPTOKEN#{hash_active}"), "MCPTOKEN".into())));
+        assert!(st
+            .items
+            .contains_key(&("OAUTH_CLIENT#cid_ddb_act".into(), "OAUTH_CLIENT".into())));
+    }
+
+    ddb_srv.abort();
 }

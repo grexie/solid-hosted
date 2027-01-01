@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="en" id="top">
+<html lang="en-GB" id="top">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Solid Multi-Language Compilers &amp; Bindings · Solid</title>
+  <link rel="alternate" type="application/rss+xml" title="Solid Blog" href="https://solid.grexie.com/blog/rss.xml">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
   <meta property="og:type" content="article">
@@ -18,12 +19,6 @@
   <link rel="stylesheet" href="/styles.css?v=20261224c">
   <link rel="stylesheet" href="/reader.css?v=20261224d">
   <script defer src="/lang-runner.js"></script>
-  <meta name="posthog-token" content="phc_tSF2nrSdG2W2uPfxxtgde7UYxqQZSD6PSs4MvJdoETLx" />
-  <meta name="posthog-host" content="https://p.grexie.com" />
-  <meta name="posthog-ui-host" content="https://us.posthog.com" />
-  <meta name="posthog-app" content="solid-hosted" />
-  <script src="/console-guard.js"></script>
-  <script src="/posthog.js?v=20261231" defer></script>
 </head>
 <body class="reader">
   <a class="skip" href="#article">Skip to content</a>
@@ -33,7 +28,9 @@
         <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
         <span>Solid</span>
       </a>
+      <a class="catalog" href="/quickstart">Quickstart</a>
       <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="catalog" href="/blog/">Blog</a>
       <a class="raw" href="/langs/index.md?raw=1" type="text/markdown">
         <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
         <span>View </span>Markdown
@@ -64,10 +61,11 @@
     <div class="measure layout">
       <aside>
         <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#supported-languages">Supported Languages</a><a href="#unified-compiler-architecture">Unified Compiler Architecture</a><a href="#plugin-architecture-solid-plugin-language-hosts-csolid-cache">Plugin Architecture: .solid-plugin Language Hosts &amp; .csolid Cache</a><a href="#watch-and-reload-development-solid-run-lang">Watch-and-Reload Development (solid run --&lt;lang&gt;)</a><a href="#runtime-stub-deduplication-in-solid-pkg">Runtime Stub Deduplication in solid pkg</a><a href="#multi-language-projects-without-runtime-bridges">Multi-Language Projects Without Runtime Bridges</a><a href="#browser-runnable-lazy-loaded-compilers">Browser-Runnable Lazy-Loaded Compilers</a></nav></details>
-        <div class="aside-links"><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
+        <div class="aside-links"><a class="back" href="/quickstart">→ 5-Minute Quickstart</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
       </aside>
       <article id="article">
-        <dl class="metadata"><dt>Architecture</dt><dd>Shared <code>LanguageFrontend</code> trait + Canonical <code>IrType</code> / <code>IrProgram</code> + Compact WASI Preview 2 Backend</dd><dt>Languages</dt><dd>22 pure-Rust frontends (TypeScript, Rust, Go, C, C++, Swift, Java, Python, C#, Visual Basic, Ruby, Fortran, Haskell, APL, COBOL, Kotlin, Zig, Erlang, Lua, Pascal, Ada, Prolog) + Grexie Pages</dd><dt>Toolchain</dt><dd>Zero LLVM, zero JVM, zero CLR, zero external runtimes; includes zero-LLVM native platform assembler plugins (<code>pkg-&lt;platform&gt;.solid-plugin</code>)</dd><dt>Packaging</dt><dd>Modern per-language packaging standards + deduplicated per-language runtime stubs in <code>solid pkg</code></dd><dt>Interactive Playground</dt><dd>Lazy-loaded per-language browser Wasm compilers (<code>/compilers/solid-&lt;lang&gt;.wasm</code>) + metered backend sandbox (<code>/api/playground/compile</code>)</dd></dl>
+        <div class="qs-lang-banner" style="margin:0 0 22px;padding:16px 18px;border:1px solid rgba(0,113,227,0.28);border-radius:12px;background:#f4f9ff;"><div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;"><div><strong style="color:#004085;font-size:14px;">22 Languages + Grexie Pages — Verified End-to-End</strong><p style="margin:6px 0 0;font-size:14px;color:#1d1d1f;">20 languages plus Grexie Pages export <code>wasi:http/incoming-handler@0.2.0</code> directly; APL and Prolog run through verified cross-language IR HTTP wrappers (<code>--link</code>).</p></div><a href="/quickstart" style="display:inline-flex;align-items:center;padding:8px 15px;border-radius:980px;background:#0071e3;color:#fff;font-weight:600;font-size:13px;text-decoration:none;white-space:nowrap;">5-Minute Quickstart &rarr;</a></div></div>
+<dl class="metadata"><dt>Architecture</dt><dd>Shared <code>LanguageFrontend</code> trait + Canonical <code>IrType</code> / <code>IrProgram</code> + Compact WASI Preview 2 Backend</dd><dt>Languages</dt><dd>22 pure-Rust frontends (TypeScript, Rust, Go, C, C++, Swift, Java, Python, C#, Visual Basic, Ruby, Fortran, Haskell, APL, COBOL, Kotlin, Zig, Erlang, Lua, Pascal, Ada, Prolog) + Grexie Pages</dd><dt>Toolchain</dt><dd>Zero LLVM, zero JVM, zero CLR, zero external runtimes; includes zero-LLVM native platform assembler plugins (<code>pkg-&lt;platform&gt;.solid-plugin</code>)</dd><dt>Packaging</dt><dd>Modern per-language packaging standards + deduplicated per-language runtime stubs in <code>solid pkg</code></dd><dt>Interactive Playground</dt><dd>Lazy-loaded per-language browser Wasm compilers (<code>/compilers/solid-&lt;lang&gt;.wasm</code>) + metered backend sandbox (<code>/api/playground/compile</code>)</dd></dl>
 <h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
 <p>Solid embeds a unified, pure-Rust multi-language compiler infrastructure directly inside the <code>solid</code> CLI. Rather than maintaining twenty-two separate compilers or bundling heavy external toolchains like LLVM, V8, or a JVM, every language frontend parses its native project tree and idioms into <strong>one canonical type system (<code>IrType</code>)</strong> and <strong>one canonical intermediate representation (<code>IrProgram</code>)</strong>.</p>
 <p>A single compact WebAssembly backend compiles canonical IR directly into validated WASI Preview 2 (<code>wasip2</code>) components with deterministic memory layout, minimal binary size, and zero ambient host authority.</p>
@@ -157,7 +155,10 @@ solid run --ruby .</code></pre></div>
     </div>
   </main>
   <footer class="measure">
-    <a href="/langs/">Solid Language Compilers (22 Languages)</a>
+    <a href="/quickstart">5-Minute Quickstart</a>
+    <a href="/langs/">Solid Language Compilers (22 Languages + Grexie Pages)</a>
+    <a href="/blog/">Solid Blog</a>
+    <a href="/blog/rss.xml">RSS</a>
     <a href="/runtime/#playground">Live Metered Sandbox</a>
     <a href="#top">Back to top ↑</a>
   </footer>

@@ -1,0 +1,16 @@
+{
+  "name": "solid-quickstart-ts",
+  "version": "1.0.0",
+  "main": "src/index.ts",
+  "solid": {
+    "name": "solid-quickstart-ts",
+    "entry": "app.solid",
+    "mode": "auto",
+    "http_bind": "0.0.0.0:8080",
+    "metering": {
+      "fuel_default": 10000000,
+      "epoch_interval_ms": 10,
+      "max_memory_bytes": 33554432
+    }
+  }
+}

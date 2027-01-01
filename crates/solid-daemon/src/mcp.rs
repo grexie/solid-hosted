@@ -1,19 +1,23 @@
 //! Streamable HTTP JSON-RPC 2.0 Model Context Protocol (MCP) Server (`POST /mcp`).
 //!
-//! Each enabled user in an Organisation connects AI agents using their Passkey-minted personal
-//! bearer token (`Authorization: Bearer sh_live_...`) or Passkey session cookie. Every tool
-//! enforces that user's exact `OrgRole` (Owner / Manager / Developer / Viewer) and `enabled` flag.
+//! Each enabled user in an Organisation connects AI agents using their Passkey-minted OAuth 2.1
+//! bearer token (`Authorization: Bearer sh_live_...`), Passkey session cookie, or a fallback
+//! `Mcp-Session-Id` bound via `solid_hosted_start_signup`. Every tool enforces that user's exact
+//! `OrgRole` (Owner / Manager / Developer / Viewer), OAuth scopes, `trial_scoped` single-app
+//! isolation, and `enabled` flag.
 
-use crate::stripe::CheckoutRequest;
-use crate::SolidDaemon;
+use crate::api::{packages_overview_json, safe_app_json_with_status};
+use crate::stripe::{CheckoutRequest, PackageCheckoutItem};
+use crate::{AppAvailability, SolidDaemon};
 use base64::Engine as _;
 use bytes::Bytes;
 use solid_hosted_common::{
-    generate_unique_public_hostname, public_app_base_domain, render_env_views, AuthContext,
-    DcvValidationMethod, EnvVarEntry, OrgRole, S3MountConfig, SubscriptionTier, TenantRecord,
-    DEFAULT_INCLUDED_DB_STORAGE_MB,
+    generate_unique_public_hostname, now_epoch_s, public_app_base_domain, render_env_views,
+    AppsWithoutPackagePolicy, AuthContext, DcvValidationMethod, EnvVarEntry, OrgRole, PackageTier,
+    S3MountConfig, SubscriptionTier, TenantRecord, DEFAULT_INCLUDED_DB_STORAGE_MB,
 };
 use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -24,10 +28,187 @@ pub fn discovery_json() -> serde_json::Value {
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "transport": "streamable-http",
         "endpoint": "https://solid.grexie.com/mcp",
-        "auth": "Passkey-minted Bearer token (mint at https://solid.grexie.com/console.html) or Passkey session cookie",
+        "auth": "OAuth 2.1 + PKCE with one-click Passkey sign-up (40-day Starter trial, no card required), Passkey-minted Bearer token, or fallback solid_hosted_start_signup tool",
         "skill": "https://solid.grexie.com/skill/hosted/SKILL.md",
         "runtime_skill": "https://solid.grexie.com/skill/SKILL.md"
     })
+}
+
+/// Unauthenticated MCP fallback handler for MCP clients that cannot initiate standard OAuth 2.1
+/// automatically. Permits ONLY `initialize`, `notifications/initialized`, `ping`, `tools/list`
+/// (returning ONLY `solid_hosted_start_signup`), and `tools/call(solid_hosted_start_signup)`.
+/// Returns `None` for any other method/tool so the caller receives HTTP 401 with RFC 9728 metadata.
+pub async fn try_handle_unauthenticated_mcp_jsonrpc(
+    daemon: &SolidDaemon,
+    headers: &hyper::HeaderMap,
+    raw_body: &[u8],
+    client_ip: IpAddr,
+) -> Option<(u16, serde_json::Value, Option<String>)> {
+    let Ok(req) = serde_json::from_slice::<serde_json::Value>(raw_body) else {
+        return None;
+    };
+    let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let existing_sid = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(String::from);
+
+    match method {
+        "initialize" => {
+            let sid = existing_sid
+                .unwrap_or_else(|| format!("mcpsess_{}", crate::passkey::PasskeyAuth::random_hex(16)));
+            Some((
+                200,
+                rpc_ok(
+                    id,
+                    serde_json::json!({
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": { "tools": { "listChanged": true } },
+                        "serverInfo": { "name": "solid-hosted", "version": env!("CARGO_PKG_VERSION") },
+                        "instructions": "Not yet signed in. Call `solid_hosted_start_signup` to generate a one-click Passkey sign-up link (includes a free 40-day Starter trial, no credit card required) and ask the user to open it in their browser."
+                    }),
+                ),
+                Some(sid),
+            ))
+        }
+        "notifications/initialized" | "ping" => Some((200, rpc_ok(id, serde_json::json!({})), existing_sid)),
+        "tools/list" => Some((
+            200,
+            rpc_ok(
+                id,
+                serde_json::json!({
+                    "tools": [{
+                        "name": "solid_hosted_start_signup",
+                        "description": "Start one-click Passkey sign-up (or sign-in) for Solid Hosted. Returns a browser URL for the user to create their account with a free 40-day Starter trial (no credit card required) and connect this MCP session securely without exposing credentials to the agent. Pass `poll_id` to check whether the user has completed sign-up.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "client_name": { "type": "string", "description": "Display name of this AI agent (e.g. Claude, Cursor, Antigravity)" },
+                                "poll_id": { "type": "string", "description": "Optional poll_id returned by a previous call to check whether Passkey sign-up is complete" }
+                            }
+                        }
+                    }]
+                }),
+            ),
+            existing_sid,
+        )),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(serde_json::Value::Null);
+            let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if tool != "solid_hosted_start_signup" {
+                return None;
+            }
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+
+            if let Some(poll_id) = args
+                .get("poll_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let Some(ticket) = daemon.oauth.get_signup_ticket_by_poll(poll_id) else {
+                    let err_val = serde_json::json!({
+                        "status": "expired",
+                        "message": "Sign-up ticket expired or was not found. Call solid_hosted_start_signup again."
+                    });
+                    return Some((
+                        200,
+                        rpc_ok(
+                            id,
+                            serde_json::json!({
+                                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&err_val).unwrap() }],
+                                "structuredContent": err_val,
+                                "isError": false
+                            }),
+                        ),
+                        existing_sid,
+                    ));
+                };
+                let status_val = if ticket.completed {
+                    serde_json::json!({
+                        "status": "connected",
+                        "session_id": ticket.session_id,
+                        "message": "Passkey sign-up complete and this MCP session is now connected. Include the Mcp-Session-Id header on subsequent tool calls."
+                    })
+                } else {
+                    serde_json::json!({
+                        "status": "pending",
+                        "signup_url": format!("{}/oauth/signup?ticket={}", crate::oauth::public_base_url(), ticket.ticket_id),
+                        "poll_id": ticket.poll_id,
+                        "expires_at_epoch_s": ticket.expires_at_epoch_s
+                    })
+                };
+                return Some((
+                    200,
+                    rpc_ok(
+                        id,
+                        serde_json::json!({
+                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&status_val).unwrap() }],
+                            "structuredContent": status_val,
+                            "isError": false
+                        }),
+                    ),
+                    Some(ticket.session_id),
+                ));
+            }
+
+            if !daemon.oauth.allow_register(client_ip) {
+                return Some((
+                    200,
+                    rpc_ok(
+                        id,
+                        serde_json::json!({
+                            "content": [{ "type": "text", "text": "Too many sign-up link requests; please wait a moment and try again." }],
+                            "isError": true
+                        }),
+                    ),
+                    existing_sid,
+                ));
+            }
+
+            let sid = existing_sid
+                .unwrap_or_else(|| format!("mcpsess_{}", crate::passkey::PasskeyAuth::random_hex(16)));
+            let client_name = args
+                .get("client_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("AI Agent")
+                .to_string();
+            let ticket = crate::oauth::create_signup_ticket(daemon, sid.clone(), client_name).await;
+            let signup_url = format!(
+                "{}/oauth/signup?ticket={}",
+                crate::oauth::public_base_url(),
+                ticket.ticket_id
+            );
+            let out = serde_json::json!({
+                "status": "pending",
+                "signup_url": signup_url,
+                "poll_id": ticket.poll_id,
+                "session_id": sid,
+                "expires_at_epoch_s": ticket.expires_at_epoch_s,
+                "trial_days": daemon.config.trial_config.duration_days,
+                "instructions": "Ask the user to open signup_url in their browser to create a Solid Hosted account with a Passkey (includes one free Starter slot for 40 days, no credit card required) and connect this session. Never ask the user to paste tokens into chat."
+            });
+            Some((
+                200,
+                rpc_ok(
+                    id,
+                    serde_json::json!({
+                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&out).unwrap() }],
+                        "structuredContent": out,
+                        "isError": false
+                    }),
+                ),
+                Some(sid),
+            ))
+        }
+        _ => None,
+    }
 }
 
 pub async fn handle_mcp_jsonrpc(
@@ -54,14 +235,17 @@ pub async fn handle_mcp_jsonrpc(
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "solid-hosted", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": format!(
-                        "Authenticated as '{}' ({:?}) in org '{}'. Zero free tier: paid Base App slots ($10/yr/app) or prepaid PAYG credits required.",
+                        "Authenticated as '{}' ({:?}) in organisation '{}'. New accounts include a free 40-day Starter trial (1 app slot on *.grexie.dev, no credit card required). Paid Starter ($10/yr), Pro ($30/yr) and Scale ($100/yr) package slots unlock custom domains and higher allowances.",
                         ctx.user.username, ctx.user.role, ctx.org.handle
                     )
                 }),
             ),
         ),
         "notifications/initialized" | "ping" => (200, rpc_ok(id, serde_json::json!({}))),
-        "tools/list" => (200, rpc_ok(id, serde_json::json!({ "tools": tool_definitions() }))),
+        "tools/list" => (
+            200,
+            rpc_ok(id, serde_json::json!({ "tools": tool_definitions() })),
+        ),
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or(serde_json::Value::Null);
             let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -104,9 +288,12 @@ fn required_scope_for_tool(tool: &str, args: &serde_json::Value) -> Option<&'sta
     match tool {
         "solid_hosted_account_status"
         | "solid_hosted_list_apps"
+        | "solid_hosted_list_packages"
         | "solid_hosted_list_stacks" => Some("apps:read"),
         "solid_hosted_debug_metrics" => Some("debug:read"),
         "solid_hosted_create_app"
+        | "solid_hosted_assign_package"
+        | "solid_hosted_unassign_package"
         | "solid_hosted_delete_app"
         | "solid_hosted_delete_stack" => Some("apps:write"),
         "solid_hosted_create_deploy_upload"
@@ -125,7 +312,9 @@ fn required_scope_for_tool(tool: &str, args: &serde_json::Value) -> Option<&'sta
                 Some("users:manage")
             }
         }
-        "solid_hosted_create_checkout" => Some("billing:checkout"),
+        "solid_hosted_create_checkout" | "solid_hosted_set_org_fallback" => {
+            Some("billing:checkout")
+        }
         _ => None,
     }
 }
@@ -143,12 +332,32 @@ async fn execute_tool(
             ));
         }
     }
+    let now_s = now_epoch_s();
+
     match tool {
         "solid_hosted_account_status" => {
             let org = daemon
                 .accounts
                 .get_account(&ctx.org.account_id)
                 .unwrap_or_else(|| ctx.org.clone());
+            let pkg_overview = packages_overview_json(daemon, &org, now_s);
+            let mut app_diagnostics = Vec::new();
+            for tid in &org.owned_tenants {
+                if ctx.trial_scoped {
+                    if let Some(ref b) = ctx.bound_app_id {
+                        if b != tid {
+                            continue;
+                        }
+                    }
+                }
+                if let Some(t) = daemon.registry.get_tenant(tid) {
+                    if let AppAvailability::Unavailable { diagnostic, .. } =
+                        daemon.evaluate_app_availability(&t, None, now_s)
+                    {
+                        app_diagnostics.push(serde_json::to_value(diagnostic).unwrap());
+                    }
+                }
+            }
             Ok(serde_json::json!({
                 "org_id": org.account_id,
                 "org_name": org.handle,
@@ -158,13 +367,115 @@ async fn execute_tool(
                     "role": ctx.user.role,
                     "enabled": ctx.user.enabled
                 },
+                "trial_scoped_credential": ctx.trial_scoped,
+                "bound_app_id": ctx.bound_app_id,
                 "billing_mode": org.billing_mode,
                 "paid_app_slots": org.paid_app_slots,
+                "available_free_slots": org.available_free_slots(now_s),
                 "used_apps": org.owned_tenants.len(),
+                "apps_without_package": org.apps_without_package,
                 "prepaid_usd": format!("{:.4}", org.prepaid_usd()),
                 "prepaid_microcents": org.prepaid_microcents,
-                "org_env_vars": render_env_views(&org.env_vars),
+                "trial_granted": org.trial_granted,
+                "trial": pkg_overview["trial"],
+                "package_slots": pkg_overview["slots"],
+                "unavailable_apps": app_diagnostics,
+                "org_env_vars": if ctx.trial_scoped { serde_json::json!([]) } else { serde_json::to_value(render_env_views(&org.env_vars)).unwrap() },
                 "stripe_configured": daemon.stripe.is_configured()
+            }))
+        }
+
+        "solid_hosted_list_packages" => {
+            let org = daemon
+                .accounts
+                .get_account(&ctx.org.account_id)
+                .unwrap_or_else(|| ctx.org.clone());
+            Ok(packages_overview_json(daemon, &org, now_s))
+        }
+
+        "solid_hosted_assign_package" => {
+            if !ctx.user.role.can_deploy_and_edit_apps() {
+                return Err(
+                    "forbidden: Developer, Manager, or Owner role required to assign package slots"
+                        .into(),
+                );
+            }
+            let app_id = args["app_id"]
+                .as_str()
+                .ok_or("missing required parameter 'app_id'")?;
+            ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
+            let remove_excess = args["remove_excess_domains"].as_bool().unwrap_or(false);
+            let swap_with = args["swap_with_app_id"].as_str();
+            let slot_id = args["slot_id"].as_str().filter(|s| !s.trim().is_empty());
+            let tier = match args.get("tier").and_then(|v| v.as_str()) {
+                Some(t) => Some(
+                    serde_json::from_value::<PackageTier>(serde_json::json!(t)).map_err(|_| {
+                        "invalid tier (expected trial_starter, starter, pro, scale, or base_legacy)"
+                    })?,
+                ),
+                None => None,
+            };
+            let actor = Some((ctx.user.user_id.as_str(), ctx.user.username.as_str()));
+            daemon
+                .assign_app_package(
+                    &ctx.org.account_id,
+                    app_id,
+                    slot_id,
+                    tier,
+                    swap_with,
+                    remove_excess,
+                    actor,
+                    now_s,
+                )
+                .await
+                .map_err(|(_, msg)| msg)
+        }
+
+        "solid_hosted_unassign_package" => {
+            if !ctx.user.role.can_deploy_and_edit_apps() {
+                return Err(
+                    "forbidden: Developer, Manager, or Owner role required to unassign package slots"
+                        .into(),
+                );
+            }
+            let app_id = args["app_id"]
+                .as_str()
+                .ok_or("missing required parameter 'app_id'")?;
+            ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
+            let actor = Some((ctx.user.user_id.as_str(), ctx.user.username.as_str()));
+            daemon
+                .unassign_app_package(&ctx.org.account_id, app_id, actor, now_s)
+                .await
+                .map_err(|(_, msg)| msg)
+        }
+
+        "solid_hosted_set_org_fallback" => {
+            if ctx.trial_scoped {
+                return Err(
+                    "forbidden: trial-scoped agent credentials cannot change organisation billing settings."
+                        .into(),
+                );
+            }
+            if !ctx.user.role.can_manage_billing() {
+                return Err("forbidden: Owner or Manager role required".into());
+            }
+            let raw = args["apps_without_package"]
+                .as_str()
+                .ok_or("missing required parameter 'apps_without_package' ('hard_stop' or 'payg_credits')")?;
+            let policy: AppsWithoutPackagePolicy =
+                serde_json::from_value(serde_json::json!(raw)).map_err(|_| {
+                    "invalid apps_without_package (expected 'hard_stop' or 'payg_credits')"
+                })?;
+            let actor = Some((ctx.user.user_id.as_str(), ctx.user.username.as_str()));
+            let updated = daemon
+                .set_org_fallback_policy(&ctx.org.account_id, policy, actor, now_s)
+                .await
+                .map_err(|(_, msg)| msg)?;
+            Ok(serde_json::json!({
+                "org_id": updated.account_id,
+                "apps_without_package": updated.apps_without_package,
+                "prepaid_microcents": updated.prepaid_microcents,
+                "prepaid_usd": format!("{:.2}", updated.prepaid_usd())
             }))
         }
 
@@ -176,40 +487,42 @@ async fn execute_tool(
             let apps: Vec<serde_json::Value> = org
                 .owned_tenants
                 .iter()
-                .filter_map(|tid| daemon.registry.get_tenant(tid))
-                .map(|t| {
-                    serde_json::json!({
-                        "app_id": t.tenant_id,
-                        "domains": t.domains,
-                        "tier": t.tier,
-                        "active_release_sha256": t.active_release_sha256,
-                        "allow_egress_tunnel": t.allow_egress_tunnel,
-                        "env_vars": render_env_views(&t.env_vars),
-                        "storage_mounts": t.storage_mounts.iter().map(|m| m.public_view()).collect::<Vec<_>>(),
-                        "stack_id": t.stack_id,
-                        "stack_service": t.stack_service,
-                        "stack_hostname": t.stack_hostname,
-                        "stack_networks": t.stack_networks,
-                        "stack_volumes": t.stack_volumes,
-                        "db_storage_bytes": t.db_storage_bytes,
-                        "db_storage_mb": format!("{:.4}", t.db_storage_mb()),
-                        "db_included_mb": DEFAULT_INCLUDED_DB_STORAGE_MB,
-                        "db_overage_mb_billed": t.db_storage_mb_billed
-                    })
+                .filter(|tid| {
+                    !ctx.trial_scoped
+                        || ctx
+                            .bound_app_id
+                            .as_deref()
+                            .map(|b| b == tid.as_str())
+                            .unwrap_or(true)
                 })
+                .filter_map(|tid| daemon.registry.get_tenant(tid))
+                .map(|t| safe_app_json_with_status(daemon, &org, t, now_s))
                 .collect();
             Ok(serde_json::json!({ "apps": apps }))
         }
 
         "solid_hosted_create_app" => {
             if !ctx.user.role.can_deploy_and_edit_apps() {
-                return Err("forbidden: Developer, Manager, or Owner role required to create apps".into());
+                return Err(
+                    "forbidden: Developer, Manager, or Owner role required to create apps".into(),
+                );
+            }
+            if ctx.trial_scoped && ctx.bound_app_id.is_some() {
+                return Err(
+                    "forbidden: this trial-scoped agent credential is already bound to a trial app and cannot create additional apps."
+                        .into(),
+                );
             }
             let org = daemon
                 .accounts
                 .get_account(&ctx.org.account_id)
                 .ok_or("organisation not found")?;
-            org.can_create_app()?;
+            org.can_create_app_at(now_s)?;
+
+            let preferred_tier = args
+                .get("preferred_tier")
+                .and_then(|v| v.as_str())
+                .and_then(|s| serde_json::from_value::<PackageTier>(serde_json::json!(s)).ok());
 
             let raw_name = args["name"].as_str().unwrap_or("").trim();
             let (slug, domain) = if raw_name.is_empty()
@@ -223,7 +536,13 @@ async fn execute_tool(
                 let slug: String = raw_name
                     .to_ascii_lowercase()
                     .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' {
+                            c
+                        } else {
+                            '-'
+                        }
+                    })
                     .collect();
                 let slug = slug.trim_matches('-').to_string();
                 if slug.len() < 2 || slug.len() > 40 {
@@ -243,11 +562,10 @@ async fn execute_tool(
                 return Err(e.to_string());
             }
             let allow_egress = args["allow_egress_tunnel"].as_bool().unwrap_or(false);
-            let rec = TenantRecord {
+            let mut rec = TenantRecord {
                 tenant_id: tenant_id.clone(),
                 tier: SubscriptionTier::Starter,
                 subscription_active: true,
-                // SOLID-013: Org-owned tenants draw from the single AccountRecord balance; never clone!
                 prepaid_microcents: 0,
                 domains: vec![domain.clone()],
                 pending_domains: Vec::new(),
@@ -258,35 +576,51 @@ async fn execute_tool(
                 owner_account_id: Some(org.account_id.clone()),
                 storage_mounts: Vec::new(),
                 env_vars: BTreeMap::new(),
+                period_start_epoch_s: now_s,
                 ..TenantRecord::default()
             };
-            // SOLID-007: Atomic CAS slot check + tenant creation + domain lock across replicas!
             if let Some(store) = &daemon.control_store {
-                let updated_org = store
-                    .create_app_atomic(&org.account_id, &rec)
+                let (updated_org, updated_rec) = store
+                    .create_app_with_slot_atomic(&org.account_id, &rec, preferred_tier)
                     .await
-                    .map_err(|e| {
-                        let msg = e.to_string();
-                        msg
-                    })?;
+                    .map_err(|e| e.to_string())?;
+                rec = updated_rec;
                 daemon.accounts.upsert_account(updated_org);
                 daemon
                     .registry
                     .try_upsert_tenant(rec.clone())
                     .map_err(|e| e.to_string())?;
             } else {
-                daemon
-                    .accounts
-                    .try_attach_new_tenant(&org.account_id, &tenant_id)?;
+                let (_, assigned_slot) = daemon.accounts.try_attach_new_tenant_with_slot(
+                    &org.account_id,
+                    &tenant_id,
+                    preferred_tier,
+                    now_s,
+                )?;
+                if let Some(slot) = assigned_slot {
+                    rec.assigned_slot_id = Some(slot.slot_id);
+                    rec.assigned_package_tier = Some(slot.tier);
+                }
                 if let Err(e) = daemon.registry.try_upsert_tenant(rec.clone()) {
                     let _ = daemon.accounts.detach_tenant(&org.account_id, &tenant_id);
                     return Err(e.to_string());
+                }
+            }
+            if ctx.trial_scoped {
+                if let Some(ref hash) = ctx.token_sha256 {
+                    if let Some(bound_tok) = daemon.accounts.bind_mcp_token_app(hash, &tenant_id) {
+                        if let Some(store) = &daemon.control_store {
+                            let _ = store.save_mcp_token(&bound_tok).await;
+                        }
+                    }
                 }
             }
             Ok(serde_json::json!({
                 "app_id": tenant_id,
                 "url": format!("https://{domain}"),
                 "domains": rec.domains,
+                "assigned_slot_id": rec.assigned_slot_id,
+                "assigned_package_tier": rec.assigned_package_tier,
                 "status": "provisioned"
             }))
         }
@@ -298,7 +632,7 @@ async fn execute_tool(
             let app_id = args["app_id"]
                 .as_str()
                 .ok_or("missing required parameter 'app_id'")?;
-            ensure_owns_app(daemon, &ctx.org.account_id, app_id)?;
+            ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
             let ttl_seconds = args["ttl_seconds"].as_u64().unwrap_or(300);
             Ok(daemon.deploy_upload_ticket_response(app_id, ttl_seconds))
         }
@@ -310,7 +644,7 @@ async fn execute_tool(
             let app_id = args["app_id"]
                 .as_str()
                 .ok_or("missing required parameter 'app_id'")?;
-            ensure_owns_app(daemon, &ctx.org.account_id, app_id)?;
+            ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
 
             if args.get("create_upload_url").and_then(|v| v.as_bool()) == Some(true)
                 || args
@@ -355,7 +689,7 @@ async fn execute_tool(
                 return Err("forbidden: Developer, Manager, or Owner role required".into());
             }
             let app_id = args["app_id"].as_str().ok_or("missing 'app_id'")?;
-            let mut rec = ensure_owns_app(daemon, &ctx.org.account_id, app_id)?;
+            let mut rec = ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
             let key = validate_env_key(args["key"].as_str().ok_or("missing 'key'")?)?;
             let secret = args["secret"].as_bool().unwrap_or(false);
             match args.get("value").and_then(|v| v.as_str()) {
@@ -387,6 +721,12 @@ async fn execute_tool(
         }
 
         "solid_hosted_set_org_env" => {
+            if ctx.trial_scoped {
+                return Err(
+                    "forbidden: trial-scoped agent credentials cannot modify organisation environment variables."
+                        .into(),
+                );
+            }
             if !ctx.user.role.can_manage_org_env() {
                 return Err("forbidden: Owner or Manager role required to manage org env vars".into());
             }
@@ -421,16 +761,19 @@ async fn execute_tool(
         }
 
         "solid_hosted_mount_storage" => {
+            if ctx.trial_scoped {
+                return Err(
+                    "forbidden: trial-scoped agent credentials cannot configure external storage mounts."
+                        .into(),
+                );
+            }
             if !ctx.user.role.can_deploy_and_edit_apps() {
                 return Err("forbidden: Developer, Manager, or Owner role required".into());
             }
             let app_id = args["app_id"].as_str().ok_or("missing 'app_id'")?;
-            let mut rec = ensure_owns_app(daemon, &ctx.org.account_id, app_id)?;
+            let mut rec = ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
             let mount = S3MountConfig {
-                mount_path: args["mount_path"]
-                    .as_str()
-                    .unwrap_or("/data")
-                    .to_string(),
+                mount_path: args["mount_path"].as_str().unwrap_or("/data").to_string(),
                 bucket: args["bucket"].as_str().ok_or("missing 'bucket'")?.to_string(),
                 prefix: args["prefix"].as_str().unwrap_or("").to_string(),
                 endpoint_url: args["endpoint_url"]
@@ -470,19 +813,23 @@ async fn execute_tool(
         }
 
         "solid_hosted_add_custom_domain" => {
+            if ctx.trial_scoped {
+                return Err(
+                    "Trial apps use only the default *.grexie.dev subdomain. Move this app to a paid Starter, Pro or Scale package to unlock custom domains."
+                        .into(),
+                );
+            }
             if !ctx.user.role.can_deploy_and_edit_apps() {
                 return Err("forbidden: Developer, Manager, or Owner role required".into());
             }
             let app_id = args["app_id"].as_str().ok_or("missing 'app_id'")?;
-            let rec = ensure_owns_app(daemon, &ctx.org.account_id, app_id)?;
+            let rec = ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
             let hostname = args["hostname"].as_str().ok_or("missing 'hostname'")?;
             let method = match args["validation_method"].as_str().unwrap_or("delegated_dcv") {
                 "http" => DcvValidationMethod::Http,
                 "txt" => DcvValidationMethod::Txt,
                 _ => DcvValidationMethod::DelegatedDcv,
             };
-            // SOLID-001: Global DynamoDB lock + reserved-domain check + PendingValidation ONLY
-            // (never routes traffic in `domain_index` until Cloudflare DCV & SSL are `"active"`!).
             let ch = daemon
                 .register_pending_custom_domain(rec, &ctx.org.account_id, hostname, method)
                 .await
@@ -491,6 +838,12 @@ async fn execute_tool(
         }
 
         "solid_hosted_manage_users" => {
+            if ctx.trial_scoped {
+                return Err(
+                    "forbidden: trial-scoped agent credentials cannot view or manage organisation members."
+                        .into(),
+                );
+            }
             let action = args["action"].as_str().unwrap_or("list");
             if action == "list" {
                 let users = daemon.accounts.list_org_users(&ctx.org.account_id);
@@ -504,7 +857,10 @@ async fn execute_tool(
                     let username = args["username"].as_str().ok_or("missing 'username'")?;
                     let role = parse_role(args["role"].as_str().unwrap_or("developer"))?;
                     if !ctx.user.role.can_manage_target_role(role) {
-                        return Err(format!("forbidden: {:?} cannot invite role {:?}", ctx.user.role, role));
+                        return Err(format!(
+                            "forbidden: {:?} cannot invite role {:?}",
+                            ctx.user.role, role
+                        ));
                     }
                     let (user, inv, url) = daemon
                         .passkey
@@ -574,6 +930,9 @@ async fn execute_tool(
                     }
                     daemon.accounts.remove_sessions_for_user(&target.user_id);
                     for tok in &revoked_tokens {
+                        daemon
+                            .oauth
+                            .unbind_mcp_session_by_token_sha256(&tok.token_sha256);
                         daemon.accounts.upsert_mcp_token(tok.clone());
                     }
                     if let Some(u) = updated_user {
@@ -638,11 +997,18 @@ async fn execute_tool(
 
         "solid_hosted_debug_metrics" => {
             let app_id = args["app_id"].as_str().ok_or("missing 'app_id'")?;
-            let rec = ensure_owns_app(daemon, &ctx.org.account_id, app_id)?;
+            let rec = ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
             let rt = daemon.get_or_init_tenant_runtime(&rec);
             let db_usage = rt.db.usage().await;
+            let availability = match daemon.evaluate_app_availability(&rec, None, now_s) {
+                AppAvailability::Available => serde_json::json!({ "available": true }),
+                AppAvailability::Unavailable { diagnostic, .. } => {
+                    serde_json::to_value(diagnostic).unwrap()
+                }
+            };
             Ok(serde_json::json!({
                 "app_id": app_id,
+                "availability": availability,
                 "metrics": rt.debug_hub.metrics(),
                 "recent_events": rt.debug_hub.recent_events(0, 50),
                 "db_usage": {
@@ -722,6 +1088,7 @@ async fn execute_tool(
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("missing required parameter 'app_id' (or 'approval_id' to check status)")?;
+            ensure_owns_app_for_ctx(daemon, ctx, app_id.trim())?;
             let approval = daemon
                 .create_delete_app_approval(ctx, app_id.trim(), "mcp")
                 .await
@@ -742,8 +1109,6 @@ async fn execute_tool(
             if !ctx.user.role.can_deploy_and_edit_apps() {
                 return Err("forbidden: Developer, Manager, or Owner role required".into());
             }
-            // SOLID-013: Stack deletion ALWAYS requires fresh human WebAuthn Passkey step-up approval,
-            // matching single-app deletion security!
             if let Some(approval_id) = args["approval_id"].as_str().filter(|s| !s.trim().is_empty())
             {
                 let Some(approval) = daemon.load_delete_app_approval(approval_id.trim()).await else {
@@ -776,15 +1141,29 @@ async fn execute_tool(
         }
 
         "solid_hosted_create_checkout" => {
+            if ctx.trial_scoped {
+                return Err(
+                    "forbidden: trial-scoped agent credentials cannot initiate billing or checkout."
+                        .into(),
+                );
+            }
             if !ctx.user.role.can_manage_billing() {
                 return Err("forbidden: Owner or Manager role required for billing checkout".into());
             }
+            let items: Vec<PackageCheckoutItem> = args
+                .get("items")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
             let req = CheckoutRequest {
-                kind: args["kind"].as_str().unwrap_or("credits").to_string(),
+                kind: args["kind"].as_str().unwrap_or("packages").to_string(),
                 app_count: args["app_count"].as_u64().unwrap_or(1) as u32,
                 interval: args["interval"].as_str().unwrap_or("year").to_string(),
                 amount_usd: args["amount_usd"].as_u64().unwrap_or(10),
+                tier: args["tier"].as_str().map(String::from),
+                items,
+                assign_tenant_id: args["assign_tenant_id"].as_str().map(String::from),
             };
+            crate::stripe::validate_checkout_request(&req)?;
             let resp = daemon
                 .stripe
                 .create_checkout_session(&ctx.org.account_id, &req)
@@ -797,14 +1176,21 @@ async fn execute_tool(
     }
 }
 
-fn ensure_owns_app(daemon: &SolidDaemon, org_id: &str, app_id: &str) -> Result<TenantRecord, String> {
+fn ensure_owns_app_for_ctx(
+    daemon: &SolidDaemon,
+    ctx: &AuthContext,
+    app_id: &str,
+) -> Result<TenantRecord, String> {
     let rec = daemon
         .registry
         .get_tenant(app_id)
         .ok_or_else(|| format!("app '{app_id}' not found"))?;
-    if rec.owner_account_id.as_deref() != Some(org_id) {
-        return Err(format!("forbidden: app '{app_id}' is not owned by your organisation"));
+    if rec.owner_account_id.as_deref() != Some(ctx.org.account_id.as_str()) {
+        return Err(format!(
+            "forbidden: app '{app_id}' is not owned by your organisation"
+        ));
     }
+    ctx.can_access_app(app_id)?;
     Ok(rec)
 }
 
@@ -812,9 +1198,7 @@ pub fn validate_env_key(raw: &str) -> Result<String, String> {
     let k = raw.trim();
     if k.is_empty()
         || k.len() > 128
-        || !k
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         || k.chars().next().unwrap().is_ascii_digit()
     {
         return Err(format!(
@@ -852,22 +1236,63 @@ fn tool_definitions() -> serde_json::Value {
     serde_json::json!([
         {
             "name": "solid_hosted_account_status",
-            "description": "Inspect organisation billing mode (Base Package vs Pay-As-You-Go), paid app slots, prepaid credits, your user role, and org env var keys.",
+            "description": "Inspect organisation trial status, expiry and grace dates, Starter/Pro/Scale package slot inventory, org fallback policy, prepaid credits, your user role, org env var keys, and unavailability diagnostics for any stopped/limited apps.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "solid_hosted_list_packages",
+            "description": "View the Starter, Pro and Scale package catalogue, your organisation's trial status, all package slots with current-period fuel/egress usage and reset times, fallback policy, and prepaid balance.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "solid_hosted_assign_package",
+            "description": "Assign an active package slot (by slot_id or unassigned tier) to an app, optionally swapping atomically with another app in your organisation.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["app_id"],
+                "properties": {
+                    "app_id": { "type": "string" },
+                    "slot_id": { "type": "string", "description": "Exact package slot ID to assign" },
+                    "tier": { "type": "string", "enum": ["trial_starter", "starter", "pro", "scale", "base_legacy"], "description": "Pick an unassigned active slot of this tier" },
+                    "swap_with_app_id": { "type": "string", "description": "Optional app_id currently holding slot_id to swap slots atomically" },
+                    "remove_excess_domains": { "type": "boolean", "default": false, "description": "Set true to confirm removing custom domains that exceed the target tier's limit" }
+                }
+            }
+        },
+        {
+            "name": "solid_hosted_unassign_package",
+            "description": "Unassign an app from its current package slot (retaining slot usage and expiry; the app follows the organisation's apps_without_package fallback policy).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["app_id"],
+                "properties": { "app_id": { "type": "string" } }
+            }
+        },
+        {
+            "name": "solid_hosted_set_org_fallback",
+            "description": "Set the organisation fallback policy for apps without an assigned active package slot: 'hard_stop' (default) or 'payg_credits' (Owner/Manager only).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["apps_without_package"],
+                "properties": {
+                    "apps_without_package": { "type": "string", "enum": ["hard_stop", "payg_credits"] }
+                }
+            }
+        },
+        {
             "name": "solid_hosted_list_apps",
-            "description": "List all .solid apps owned by your organisation with domains, active release SHA-256, env keys, and solid-storage S3 mounts.",
+            "description": "List all .solid apps owned by your organisation with domains, assigned package slot/tier, usage, availability diagnostic status, active release SHA-256, env keys, and solid-storage S3 mounts.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "solid_hosted_create_app",
-            "description": "Provision a new paid .solid app on grexie.dev (pass name or omit/use 'auto' for a random three-word hostname like fast-wired-panda.grexie.dev). Requires paid Base App slot or prepaid PAYG credit balance.",
+            "description": "Provision a new .solid app on grexie.dev (pass name or omit/use 'auto' for a random three-word hostname like fast-wired-panda.grexie.dev). Uses your active 40-day Starter trial slot, paid Starter/Pro/Scale package slot, or Pay-As-You-Go fallback credits.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Optional subdomain slug or 'auto' for a random 3-word grexie.dev hostname" },
-                    "allow_egress_tunnel": { "type": "boolean", "description": "Enable strictly metered zero-trust external egress" }
+                    "allow_egress_tunnel": { "type": "boolean", "description": "Enable strictly metered zero-trust external egress" },
+                    "preferred_tier": { "type": "string", "enum": ["trial_starter", "starter", "pro", "scale", "base_legacy"] }
                 }
             }
         },
@@ -879,21 +1304,21 @@ fn tool_definitions() -> serde_json::Value {
                 "required": ["app_id"],
                 "properties": {
                     "app_id": { "type": "string" },
-                    "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 900, "default": 300, "description": "Ticket lifetime in seconds (60..=900, default 300)" }
+                    "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 900, "default": 300 }
                 }
             }
         },
         {
             "name": "solid_hosted_deploy_solid",
-            "description": "Deploy a portable .solid artifact or multi-VFS .solid bundle to S3 and precompile ARM64 .csolid cache. Supports inline base64 (small artifacts), a public https:// URL via solid_url, or create_upload_url=true (recommended for artifacts >64 KB; also available via solid_hosted_create_deploy_upload).",
+            "description": "Deploy a portable .solid artifact or multi-VFS .solid bundle to S3 and precompile ARM64 .csolid cache. Works on active trial and paid package apps.",
             "inputSchema": {
                 "type": "object",
                 "required": ["app_id"],
                 "properties": {
                     "app_id": { "type": "string" },
-                    "solid_base64": { "type": "string", "description": "Base64-encoded .solid artifact bytes (for small artifacts), an https:// URL, or 'create_upload_url' to mint a direct binary upload URL" },
-                    "solid_url": { "type": "string", "description": "HTTPS URL returning raw .solid artifact bytes (SSRF-filtered, max 32 MiB)" },
-                    "create_upload_url": { "type": "boolean", "description": "When true, returns a short-lived single-use direct binary upload URL instead of deploying inline" },
+                    "solid_base64": { "type": "string" },
+                    "solid_url": { "type": "string" },
+                    "create_upload_url": { "type": "boolean" },
                     "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 900, "default": 300 }
                 }
             }
@@ -907,8 +1332,8 @@ fn tool_definitions() -> serde_json::Value {
                 "properties": {
                     "app_id": { "type": "string" },
                     "key": { "type": "string" },
-                    "value": { "type": "string", "description": "Omit to delete the variable" },
-                    "secret": { "type": "boolean", "default": false, "description": "When true, stored write-only and never returned on reads" }
+                    "value": { "type": "string" },
+                    "secret": { "type": "boolean", "default": false }
                 }
             }
         },
@@ -920,8 +1345,8 @@ fn tool_definitions() -> serde_json::Value {
                 "required": ["key"],
                 "properties": {
                     "key": { "type": "string" },
-                    "value": { "type": "string", "description": "Omit to delete the variable" },
-                    "secret": { "type": "boolean", "default": false, "description": "When true, stored write-only and never returned on reads" }
+                    "value": { "type": "string" },
+                    "secret": { "type": "boolean", "default": false }
                 }
             }
         },
@@ -936,7 +1361,7 @@ fn tool_definitions() -> serde_json::Value {
                     "mount_path": { "type": "string", "default": "/data" },
                     "bucket": { "type": "string" },
                     "prefix": { "type": "string" },
-                    "endpoint_url": { "type": "string", "description": "Optional custom S3 endpoint (e.g. Cloudflare R2 URL)" },
+                    "endpoint_url": { "type": "string" },
                     "region": { "type": "string", "default": "auto" },
                     "access_key_id": { "type": "string" },
                     "secret_access_key": { "type": "string" },
@@ -947,7 +1372,7 @@ fn tool_definitions() -> serde_json::Value {
         },
         {
             "name": "solid_hosted_add_custom_domain",
-            "description": "Attach a custom domain via Cloudflare for SaaS Custom Hostnames (HTTP, TXT, or Delegated DCV _acme-challenge CNAME).",
+            "description": "Attach a custom domain via Cloudflare for SaaS Custom Hostnames (paid Starter: 1, Pro: 1, Scale: 3; trial apps use only *.grexie.dev).",
             "inputSchema": {
                 "type": "object",
                 "required": ["app_id", "hostname"],
@@ -975,7 +1400,7 @@ fn tool_definitions() -> serde_json::Value {
         },
         {
             "name": "solid_hosted_debug_metrics",
-            "description": "Fetch live tenant-scoped remote solid-debug metrics and recent trace events for an app.",
+            "description": "Fetch live tenant-scoped remote solid-debug metrics, availability diagnostics, and recent trace events for an app.",
             "inputSchema": {
                 "type": "object",
                 "required": ["app_id"],
@@ -984,14 +1409,27 @@ fn tool_definitions() -> serde_json::Value {
         },
         {
             "name": "solid_hosted_create_checkout",
-            "description": "Create a Stripe Checkout URL to purchase Base App slots ($10/yr per app) or prepaid overage / Pay-As-You-Go credit packs.",
+            "description": "Create a Stripe Checkout URL to purchase Starter ($10/yr or $1/mo), Pro ($30/yr or $3/mo) or Scale ($100/yr or $10/mo) package slots (annual min 1 slot; monthly min 5 slots combined across tiers) or prepaid overage/Pay-As-You-Go credit packs.",
             "inputSchema": {
                 "type": "object",
                 "required": ["kind"],
                 "properties": {
-                    "kind": { "type": "string", "enum": ["base_apps", "credits"] },
-                    "app_count": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "kind": { "type": "string", "enum": ["packages", "credits"] },
                     "interval": { "type": "string", "enum": ["year", "month"] },
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["tier", "quantity"],
+                            "properties": {
+                                "tier": { "type": "string", "enum": ["starter", "pro", "scale"] },
+                                "quantity": { "type": "integer", "minimum": 1, "maximum": 500 }
+                            }
+                        }
+                    },
+                    "tier": { "type": "string", "enum": ["starter", "pro", "scale"] },
+                    "app_count": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "assign_tenant_id": { "type": "string", "description": "Optional existing app_id (e.g. trial app) to assign the first purchased slot to in-place upon checkout completion" },
                     "amount_usd": { "type": "integer", "minimum": 5, "maximum": 10000 }
                 }
             }
@@ -1003,23 +1441,23 @@ fn tool_definitions() -> serde_json::Value {
         },
         {
             "name": "solid_hosted_deploy_stack",
-            "description": "Atomically deploy or update a multi-service solid-stack.yml stack (networks, services, S3 volumes with ro flag, env vars, and random 3-word grexie.dev public hostnames for default-network services). Either provide services_artifacts inline/via URL for one-shot atomic deploy, or pass create_upload_urls=true to receive per-service direct binary upload URLs + tx_id and finalize atomically with solid_hosted_commit_stack_deploy. Any failure rolls back the entire stack cleanly.",
+            "description": "Atomically deploy or update a multi-service solid-stack.yml stack. Each service counts against your available package slots.",
             "inputSchema": {
                 "type": "object",
                 "required": ["stack_yaml"],
                 "properties": {
-                    "stack_yaml": { "type": "string", "description": "Full solid-stack.yml / solid-stack.yaml contents" },
-                    "name": { "type": "string", "description": "Optional stack name override" },
-                    "resolved_envs": { "type": "object", "description": "Optional pre-expanded service env var maps (service_name -> { KEY: VAL })" },
-                    "services_artifacts": { "type": "object", "description": "Map of service_name -> { solid_base64 | solid_url }" },
-                    "create_upload_urls": { "type": "boolean", "description": "When true, returns tx_id and per-service single-use direct upload URLs for large binaries" },
+                    "stack_yaml": { "type": "string" },
+                    "name": { "type": "string" },
+                    "resolved_envs": { "type": "object" },
+                    "services_artifacts": { "type": "object" },
+                    "create_upload_urls": { "type": "boolean" },
                     "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 900, "default": 300 }
                 }
             }
         },
         {
             "name": "solid_hosted_commit_stack_deploy",
-            "description": "Atomically commit a staged solid-stack deploy transaction (tx_id) after all service binaries have been uploaded. Rolls back completely if any service is missing or fails validation.",
+            "description": "Atomically commit a staged solid-stack deploy transaction (tx_id) after all service binaries have been uploaded.",
             "inputSchema": {
                 "type": "object",
                 "required": ["tx_id"],
@@ -1037,23 +1475,24 @@ fn tool_definitions() -> serde_json::Value {
         },
         {
             "name": "solid_hosted_delete_app",
-            "description": "Request deletion of a standalone .solid app (freeing its Base Package app slot and removing its domains & release). ALWAYS requires human WebAuthn Passkey confirmation: pass `app_id` to create a 15-minute Passkey approval URL (`approval_url`) for the user to confirm in the console, or pass `approval_id` to check whether the user has approved or cancelled deletion.",
+            "description": "Request Passkey-approved deletion of a standalone .solid app (freeing its package slot and removing its domains & release).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "app_id": { "type": "string", "description": "App ID to request Passkey-approved deletion for (e.g. 'app_...')" },
-                    "approval_id": { "type": "string", "description": "Optional existing approval_id ('del_...') to poll approval/deletion status" }
+                    "app_id": { "type": "string" },
+                    "approval_id": { "type": "string" }
                 }
             }
         },
         {
             "name": "solid_hosted_delete_stack",
-            "description": "Atomically remove a deployed stack and all of its services.",
+            "description": "Request Passkey-approved atomic removal of a deployed stack and all of its services.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "stack_id": { "type": "string" },
-                    "name": { "type": "string" }
+                    "name": { "type": "string" },
+                    "approval_id": { "type": "string" }
                 }
             }
         }
@@ -1085,7 +1524,6 @@ pub(crate) async fn fetch_solid_https_url(raw_url: &str) -> Result<Vec<u8>, Stri
         .map(|a| a.as_str())
         .ok_or("URL missing authority")?;
     let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-    // Strict CRLF / HTTP request-line injection check!
     if authority.bytes().any(|b| b <= 0x20 || b == 0x7f)
         || path_and_query.bytes().any(|b| b <= 0x20 || b == 0x7f)
     {
@@ -1096,8 +1534,6 @@ pub(crate) async fn fetch_solid_https_url(raw_url: &str) -> Result<Vec<u8>, Stri
         .first()
         .ok_or("URL resolved to zero allowed IP addresses")?;
 
-    // SOLID-012: Route external `.solid` artifact downloads through zero-IAM `solid-egress`
-    // (`BASTION_EGRESS_URL`) whenever configured so `solid-daemon` never opens raw external TCP/TLS!
     if let Some(egress) = solid_storage::ByoS3EgressConfig::from_env("platform-mcp") {
         let env = solid_hosted_egress::BastionEgressEnvelope {
             tenant_id: egress.tenant_id.clone(),
@@ -1211,7 +1647,10 @@ pub(crate) async fn fetch_solid_https_url(raw_url: &str) -> Result<Vec<u8>, Stri
         return Err(format!("HTTP {status} fetching artifact URL"));
     }
     let raw_body = &buf[split + 4..];
-    let body = if header_str.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let body = if header_str
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         crate::decode_chunked(raw_body)
     } else {
         raw_body.to_vec()

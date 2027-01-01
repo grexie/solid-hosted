@@ -1,10 +1,11 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en-GB">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Solid — Composable WASI Preview 2 Runtime &amp; Self-Packaging Toolchain</title>
   <meta name="description" content="Pure-Rust WASI Preview 2 runtime, 22 language compiler plugins, deterministic fuel &amp; epoch metering, pluggable VirtualFs &amp; NetworkTunnel, Desktop/Mobile/DOM UI, and single-binary cross-platform packaging." />
+  <link rel="alternate" type="application/rss+xml" title="Solid Blog" href="https://solid.grexie.com/blog/rss.xml" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d" />
   <meta property="og:type" content="website" />
@@ -36,11 +37,12 @@
         <span>Solid Hosted</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
+        <a href="/quickstart">Quickstart</a>
         <a href="/">Hosted</a>
         <a href="/#pricing">Pricing</a>
-        <a href="/#skills">Skills &amp; MCP</a>
         <a href="/runtime/" style="color:var(--ink);font-weight:600">Solid Runtime</a>
         <a href="/langs/">Languages</a>
+        <a href="/blog/">Blog</a>
         <a href="#playground">Playground</a>
         <a href="#docs">Docs</a>
         <a class="nav-cta" href="/console/">Sign in with Passkey</a>
@@ -60,8 +62,9 @@
         Solid is a composable WASI Preview 2 runtime and unified toolchain. Run full-capability CLIs, host metered multi-tenant workers, or ship signed self-booting apps for Desktop, Mobile, and the DOM.
       </p>
       <div class="hero-actions">
-        <a class="btn btn-primary" href="#playground">Launch Metered Sandbox</a>
-        <a class="btn btn-secondary" href="/langs/">22 Language Compilers</a>
+        <a class="btn btn-primary" href="/quickstart">5-minute quickstart</a>
+        <a class="btn btn-secondary" href="#playground">Launch Metered Sandbox</a>
+        <a class="btn btn-secondary" href="/langs/">22 Languages + Grexie Pages</a>
         <a class="btn btn-secondary" href="#docs">Read Documentation</a>
       </div>
 
@@ -139,125 +142,309 @@
         <p>Each language compiler ships as a standalone <code>.solid-plugin</code> WASI Preview 2 language host (cached on demand as <code>.csolid</code> in <code>tmp</code>), lowers modern packaging standards into Solid's shared <code>IrType</code>/<code>IrProgram</code>, deduplicates runtime stubs in <code>solid pkg</code>, and runs directly in the browser via lazy-loaded Wasm.</p>
       </div>
       <div class="grid-3" style="margin-bottom: 28px;">
-        <a class="card" href="/langs/typescript" style="text-decoration:none;color:inherit;">
-          <div class="card-icon" style="background:#3178C6;padding:0;" aria-hidden="true">
-            <svg width="44" height="44" viewBox="0 0 44 44" fill="none">
-              <rect width="44" height="44" rx="13" fill="#3178C6"/>
-              <path d="M12.5 22.8h10.8v2.9h-3.8v11.3h-3.2V25.7h-3.8v-2.9Zm13.2 10.6c.8.6 2 1 3.3 1 1.4 0 2.3-.5 2.3-1.4 0-.8-.6-1.3-2.2-1.8l-1.2-.4c-2.3-.8-3.6-2-3.6-4.1 0-2.5 2-4.2 5.1-4.2 1.8 0 3.2.4 4.2 1.1l-1.1 2.4c-.8-.5-1.9-.9-3.1-.9-1.2 0-2 .5-2 1.3 0 .8.6 1.2 2.1 1.7l1.2.4c2.6.8 3.9 2.1 3.9 4.2 0 2.7-2.1 4.4-5.5 4.4-2 0-3.7-.5-4.7-1.4l1.2-2.3Z" fill="#fff"/>
-            </svg>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:#3178C6;padding:0;margin:0;" aria-hidden="true"><svg width="44" height="44" viewBox="0 0 44 44" fill="none"><rect width="44" height="44" rx="12" fill="#3178C6"/><path d="M12.5 23.2h10.5v2.6h-3.8V36h-2.9V25.8h-3.8v-2.6Zm11.7 9.4c.8.6 2 1 3.3 1 1.3 0 2.1-.5 2.1-1.3 0-.8-.6-1.2-2.2-1.7-2.2-.7-3.5-1.8-3.5-3.6 0-2.1 1.7-3.6 4.5-3.6 1.4 0 2.6.3 3.4.8l-.8 2.4c-.7-.4-1.6-.7-2.6-.7-1.2 0-1.8.5-1.8 1.2 0 .8.7 1.1 2.4 1.7 2.2.8 3.3 1.8 3.3 3.7 0 2.2-1.7 3.8-4.8 3.8-1.6 0-3-.4-3.9-1l.6-2.7Z" fill="#fff"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
           </div>
-          <h3>TypeScript <code>--typescript</code></h3>
-          <p>npm <code>package.json</code> (with <code>"solid"</code> manifest key) &amp; <code>tsconfig.json</code>. Strict zero-<code>any</code>, <code>number</code> → <code>f64</code>, deep static type traversal.</p>
-        </a>
-        <a class="card" href="/langs/rust" style="text-decoration:none;color:inherit;">
-          <div class="card-icon" style="background:#18181b;padding:0;" aria-hidden="true">
-            <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
-              <circle cx="16" cy="16" r="10.5" stroke="#F74C00" stroke-width="2.6" stroke-dasharray="3.2 2.3"/>
-              <circle cx="16" cy="16" r="7.5" stroke="#fff" stroke-width="1.8"/>
-              <path d="M12.5 20.5V11.5h4.2c1.8 0 3 .9 3 2.5 0 1.2-.7 2-1.8 2.3l2.2 4.2h-2.5l-1.9-3.8h-1v3.8h-2.2Zm2.2-5.6h1.7c.7 0 1.2-.4 1.2-1s-.5-1-1.2-1h-1.7v2Z" fill="#fff"/>
-            </svg>
+          <h3 style="margin:6px 0 0;">TypeScript <code>--typescript</code></h3>
+          <p style="margin:0;font-size:14px;">Strict zero-any TypeScript compiler with number -&gt; f64, deep type traversal, and package.json solid manifests.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> package.json, tsconfig.json</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/typescript/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=typescript">Quickstart &rarr;</a>
           </div>
-          <h3>Rust <code>--rust</code></h3>
-          <p>Cargo <code>Cargo.toml</code> &amp; <code>[package.metadata.solid]</code>. Fast zero-LLVM Solid-focused Rust lowering directly to compact WASI P2.</p>
-        </a>
-        <a class="card" href="/langs/go" style="text-decoration:none;color:inherit;">
-          <div class="card-icon" style="background:#00ADD8;padding:0;" aria-hidden="true">
-            <svg width="30" height="30" viewBox="0 0 32 32" fill="none">
-              <rect x="3" y="12.5" width="5" height="1.8" rx="0.9" fill="#fff" opacity="0.85"/>
-              <rect x="2" y="15.8" width="6.2" height="1.8" rx="0.9" fill="#fff" opacity="0.85"/>
-              <rect x="3.5" y="19.1" width="4.5" height="1.8" rx="0.9" fill="#fff" opacity="0.85"/>
-              <path d="M16.2 15.6h4.2v1.8c-.4 2.1-2.1 3.7-4.7 3.7-3 0-5.1-2.2-5.1-5.1s2.2-5.1 5.2-5.1c1.9 0 3.4.8 4.2 2.1l-2 1.2c-.5-.7-1.2-1.1-2.2-1.1-1.6 0-2.7 1.2-2.7 2.9 0 1.7 1.1 2.9 2.7 2.9 1.2 0 2-.6 2.2-1.4h-2.2v-1.9Zm9.2-4.7c2.9 0 5 2.1 5 5.1s-2.1 5.1-5 5.1-5-2.1-5-5.1 2.1-5.1 5-5.1Zm0 2.2c-1.5 0-2.5 1.2-2.5 2.9s1 2.9 2.5 2.9 2.5-1.2 2.5-2.9-1-2.9-2.5-2.9Z" fill="#fff"/>
-            </svg>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:rgba(222,165,132,0.22);padding:0;margin:0;" aria-hidden="true"><svg width="28" height="28" viewBox="0 0 32 32" fill="none"><circle cx="16" cy="16" r="10.5" stroke="#1d1d1f" stroke-width="2.4"/><circle cx="16" cy="16" r="13.2" stroke="#1d1d1f" stroke-width="2.2" stroke-dasharray="2.4 2.75"/><path d="M11 21V11h6.2c2.5 0 4 1.2 4 3.2 0 1.6-.9 2.6-2.3 3l2.6 3.8h-3.1l-2.2-3.4h-2.4V21H11Zm2.8-5.6h3c1 0 1.6-.4 1.6-1.2 0-.8-.6-1.2-1.6-1.2h-3v2.4Z" fill="#1d1d1f"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
           </div>
-          <h3>Go <code>--go</code></h3>
-          <p>Go Modules (<code>go.mod</code>, <code>replace</code>) compiled into KiB-sized components with zero GC runtime bloat.</p>
-        </a>
-        <a class="card" href="/langs/c" style="text-decoration:none;color:inherit;">
-          <div class="card-icon" style="background:rgba(0,89,156,0.1);padding:0;" aria-hidden="true">
-            <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
-              <polygon points="16,2 28,9 28,23 16,30 4,23 4,9" fill="#00599C"/>
-              <polygon points="16,2 28,9 28,23 16,16" fill="#004482"/>
-              <path d="M16 9.5a6.5 6.5 0 1 0 5.6 9.75l-2.8-1.62A3.25 3.25 0 1 1 18.8 14.37l2.8-1.62A6.5 6.5 0 0 0 16 9.5Z" fill="#fff"/>
-              <path d="M22.2 15.1h1.1v-1.1h.9v1.1h1.1v.9h-1.1v1.1h-.9V16h-1.1v-.9Zm3.6 0h1.1v-1.1h.9v1.1h1.1v.9h-1.1v1.1h-.9V16h-1.1v-.9Z" fill="#fff"/>
-            </svg>
+          <h3 style="margin:6px 0 0;">Rust <code>--rust</code></h3>
+          <p style="margin:0;font-size:14px;">Solid-focused Rust syntax lowering directly to canonical Solid IR with zero LLVM dependency.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> Cargo.toml, src/main.rs</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/rust/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=rust">Quickstart &rarr;</a>
           </div>
-          <h3>C &amp; C++ <code>--c</code> / <code>--cpp</code></h3>
-          <p><code>CMakeLists.txt</code>, <code>meson.build</code>, <code>vcpkg.json</code>. Safe deterministic structs, classes, and vectors without LLVM.</p>
-        </a>
-        <a class="card" href="/langs/java" style="text-decoration:none;color:inherit;">
-          <div class="card-icon" style="background:rgba(234,45,46,0.09);padding:0;" aria-hidden="true">
-            <svg width="26" height="26" viewBox="0 0 32 32" fill="none">
-              <path d="M15.2 5.2c1.6 1.8-.9 3.4-.9 5.2 0 1.2.9 2.1 1.7 2.8-1.7-1.1-3.1-2.1-3.1-3.8 0-1.9 2-2.7 2.3-4.2Zm4.1 1.6c.9 1.3-.9 2.5-.9 3.8 0 .9.7 1.6 1.2 2.2-1.4-.8-2.4-1.6-2.4-2.9 0-1.4 1.5-2.1 2.1-3.1Z" fill="#EA2D2E"/>
-              <path d="M8.5 15.5h12.2v4.6a5.4 5.4 0 0 1-5.4 5.4h-1.4a5.4 5.4 0 0 1-5.4-5.4v-4.6Z" fill="#5382A1"/>
-              <path d="M20.7 16.8h2a2.5 2.5 0 0 1 0 5h-2" stroke="#5382A1" stroke-width="2" stroke-linecap="round"/>
-              <path d="M7.5 27.6c4.2 1.2 10.6 1.2 14.8 0" stroke="#EA2D2E" stroke-width="2" stroke-linecap="round"/>
-            </svg>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:rgba(0,173,216,0.14);padding:0;margin:0;" aria-hidden="true"><svg width="32" height="22" viewBox="0 0 40 24" fill="none"><path d="M2 8.5h6.5M1 12.5h5.5M3 16.5h4.5" stroke="#00ADD8" stroke-width="2" stroke-linecap="round"/><path d="M22.2 12.2c0-4.4-3-7.4-7.1-7.4-4.3 0-7.4 3.2-7.4 7.4 0 4.3 3 7.3 7.3 7.3 3.9 0 6.8-2.5 7.1-6.2h-6.6v-2.4h9.7v1.3c0 5.7-4 9.7-10.2 9.7-6 0-10.2-4.2-10.2-9.7 0-5.6 4.3-9.8 10.3-9.8 3.9 0 7 1.7 8.8 4.4l-2.6 1.9c-1.2-1.7-3.4-2.8-6.1-2.8" fill="#00ADD8"/><circle cx="31.5" cy="12.2" r="6.3" stroke="#00ADD8" stroke-width="3.2"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
           </div>
-          <h3>Java <code>--java</code></h3>
-          <p>Modern Gradle (<code>settings.gradle.kts</code>, <code>build.gradle.kts</code>) ahead-of-time Wasm with zero JVM startup overhead.</p>
-        </a>
-        <a class="card" href="/langs/python" style="text-decoration:none;color:inherit;">
-          <div class="card-icon" style="background:rgba(55,118,171,0.1);padding:0;" aria-hidden="true">
-            <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
-              <path d="M15.8 4.5c-4.5 0-4.2 2-4.2 2v2.1h4.3v.7H9.9s-3.4-.4-3.4 4.3c0 4.6 3 4.4 3 4.4h1.8v-2.1s-.1-3 2.9-3h4.9s2.7 0 2.7-2.7V7.3s.4-2.8-6-2.8Zm-2.4 1.6a.9.9 0 1 1 0 1.8.9.9 0 0 1 0-1.8Z" fill="#3776AB"/>
-              <path d="M16.2 27.5c4.5 0 4.2-2 4.2-2v-2.1h-4.3v-.7h6s3.4.4 3.4-4.3c0-4.6-3-4.4-3-4.4h-1.8v2.1s.1 3-2.9 3h-4.9s-2.7 0-2.7 2.7v2.9s-.4 2.8 6 2.8Zm2.4-1.6a.9.9 0 1 1 0-1.8.9.9 0 0 1 0 1.8Z" fill="#FFD43B"/>
-            </svg>
+          <h3 style="margin:6px 0 0;">Go <code>--go</code></h3>
+          <p style="margin:0;font-size:14px;">Go module packages, structs, methods, slices, and defer compiled directly into compact WASI P2 components.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> go.mod, main.go</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/go/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=go">Quickstart &rarr;</a>
           </div>
-          <h3>Python <code>--python</code></h3>
-          <p>PEP 621 <code>pyproject.toml</code> &amp; <code>[tool.solid]</code>. Strictly typed (zero <code>Any</code>) ahead-of-time Wasm without CPython.</p>
-        </a>
-        <a class="card" href="/langs/fortran" style="text-decoration:none;color:inherit;">
-          <div class="card-icon" style="background:#734F96;padding:0;" aria-hidden="true">
-            <svg width="44" height="44" viewBox="0 0 44 44" fill="none">
-              <rect width="44" height="44" rx="13" fill="#734F96"/>
-              <path d="M14 11h16v5.2h-2.8c-.4-1.8-1.4-2.6-3.6-2.6h-3.8v7.1h3.2c1.5 0 2.2-.6 2.6-2.1h2.3v6.8h-2.3c-.4-1.5-1.1-2.1-2.6-2.1h-3.2v6.6c0 1.1.6 1.5 2.4 1.6V33H14v-1.5c1.6-.1 2.2-.5 2.2-1.6V14.1c0-1.1-.6-1.5-2.2-1.6V11Z" fill="#fff"/>
-            </svg>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:rgba(0,89,156,0.12);padding:0;margin:0;" aria-hidden="true"><svg width="28" height="28" viewBox="0 0 32 32" fill="none"><polygon points="16,2 28,9 28,23 16,30 4,23 4,9" fill="#00599C"/><polygon points="16,2 28,9 28,23 16,16" fill="#004482"/><path d="M16 9.5a6.5 6.5 0 1 0 5.6 9.75l-2.8-1.62A3.25 3.25 0 1 1 18.8 14.37l2.8-1.62A6.5 6.5 0 0 0 16 9.5Z" fill="#fff"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
           </div>
-          <h3>Fortran <code>--fortran</code></h3>
-          <p>Modern Fortran 90+ (<code>fpm.toml</code>) with modules, derived types, arrays, recursion, and math intrinsics compiled to compact Wasm.</p>
-        </a>
-        <a class="card" href="/langs/haskell" style="text-decoration:none;color:inherit;">
-          <div class="card-icon" style="background:#5E5086;padding:0;" aria-hidden="true">
-            <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
-              <polygon points="3,25 9.5,16 3,7 7.4,7 13.9,16 7.4,25" fill="#B6A8E5"/>
-              <polygon points="9.2,25 15.7,16 9.2,7 13.6,7 26.6,25 22.2,25 17.9,19.1 13.6,25" fill="#fff"/>
-              <polygon points="21.4,14.8 29,14.8 29,12.2 19.6,12.2" fill="#B6A8E5"/>
-              <polygon points="24.2,18.8 29,18.8 29,16.2 22.4,16.2" fill="#B6A8E5"/>
-            </svg>
+          <h3 style="margin:6px 0 0;">C <code>--c</code></h3>
+          <p style="margin:0;font-size:14px;">Deterministic C11-style procedural code with structs, arrays, and printf without libc bloat or LLVM.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> CMakeLists.txt, main.c</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/c/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=c">Quickstart &rarr;</a>
           </div>
-          <h3>Haskell <code>--haskell</code></h3>
-          <p>Cabal &amp; Stack (<code>*.cabal</code>, <code>package.yaml</code>) with pattern matching, guards, records, and <code>do</code> blocks without GHC.</p>
-        </a>
-        <a class="card" href="/langs/ruby" style="text-decoration:none;color:inherit;">
-          <div class="card-icon" style="background:rgba(204,52,45,0.1);padding:0;" aria-hidden="true">
-            <svg width="26" height="26" viewBox="0 0 32 32" fill="none">
-              <polygon points="9,6 23,6 28,13 16,27 4,13" fill="#CC342D"/>
-              <polygon points="9,6 23,6 20,13 12,13" fill="#E65A50"/>
-              <polygon points="12,13 20,13 16,27" fill="#A81E1A"/>
-            </svg>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:rgba(0,89,156,0.12);padding:0;margin:0;" aria-hidden="true"><svg width="28" height="28" viewBox="0 0 32 32" fill="none"><polygon points="16,2 28,9 28,23 16,30 4,23 4,9" fill="#00599C"/><polygon points="16,2 28,9 28,23 16,16" fill="#004482"/><path d="M16 9.5a6.5 6.5 0 1 0 5.6 9.75l-2.8-1.62A3.25 3.25 0 1 1 18.8 14.37l2.8-1.62A6.5 6.5 0 0 0 16 9.5Z" fill="#fff"/><path d="M22.2 15.1h1.1v-1.1h.9v1.1h1.1v.9h-1.1v1.1h-.9V16h-1.1v-.9Zm3.6 0h1.1v-1.1h.9v1.1h1.1v.9h-1.1v1.1h-.9V16h-1.1v-.9Z" fill="#fff"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
           </div>
-          <h3>Ruby <code>--ruby</code></h3>
-          <p>Bundler <code>Gemfile</code> &amp; <code>*.gemspec</code>. Idiomatic classes, <code>def/end</code> methods, string interpolation, and arrays without CRuby.</p>
-        </a>
+          <h3 style="margin:6px 0 0;">C++ <code>--cpp</code></h3>
+          <p style="margin:0;font-size:14px;">Modern C++ classes, namespaces, auto, std::cout, and std::vector compiled to compact Solid IR.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> CMakeLists.txt, main.cpp</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/cpp/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=cpp">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:rgba(234,45,46,0.1);padding:0;margin:0;" aria-hidden="true"><svg width="28" height="28" viewBox="0 0 32 32" fill="none"><path d="M15.2 5.2c1.6 1.8-.9 3.4-.9 5.2 0 1.2.9 2.1 1.7 2.8-1.7-1.1-3.1-2.1-3.1-3.8 0-1.9 2-2.7 2.3-4.2Zm4.1 1.6c.9 1.3-.9 2.5-.9 3.8 0 .9.7 1.6 1.2 2.2-1.4-.8-2.4-1.6-2.4-2.9 0-1.4 1.5-2.1 2.1-3.1Z" fill="#EA2D2E"/><path d="M8.5 15.5h12.2v4.6a5.4 5.4 0 0 1-5.4 5.4h-1.4a5.4 5.4 0 0 1-5.4-5.4v-4.6Z" fill="#5382A1"/><path d="M20.7 16.8h2a2.5 2.5 0 0 1 0 5h-2" stroke="#5382A1" stroke-width="2" stroke-linecap="round"/><path d="M7.5 27.6c4.2 1.2 10.6 1.2 14.8 0" stroke="#EA2D2E" stroke-width="2" stroke-linecap="round"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Java <code>--java</code></h3>
+          <p style="margin:0;font-size:14px;">Modern Gradle multi-project Java classes, methods, records, and collections with zero JVM startup overhead.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> settings.gradle.kts, build.gradle.kts, src/main/java/Main.java</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/java/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=java">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:rgba(55,118,171,0.12);padding:0;margin:0;" aria-hidden="true"><svg width="28" height="28" viewBox="0 0 32 32" fill="none"><path d="M15.8 4.5c-4.5 0-4.2 2-4.2 2v2.1h4.3v.7H9.9s-3.4-.4-3.4 4.3c0 4.6 3 4.4 3 4.4h1.8v-2.1s-.1-3 2.9-3h4.9s2.7 0 2.7-2.7V7.3s.4-2.8-6-2.8Zm-2.4 1.6a.9.9 0 1 1 0 1.8.9.9 0 0 1 0-1.8Z" fill="#3776AB"/><path d="M16.2 27.5c4.5 0 4.2-2 4.2-2v-2.1h-4.3v-.7h6s3.4.4 3.4-4.3c0-4.6-3-4.4-3-4.4h-1.8v2.1s.1 3-2.9 3h-4.9s-2.7 0-2.7 2.7v2.9s-.4 2.8 6 2.8Zm2.4-1.6a.9.9 0 1 1 0-1.8.9.9 0 0 1 0 1.8Z" fill="#FFD43B"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Python <code>--python</code></h3>
+          <p style="margin:0;font-size:14px;">Typed Python with strict zero-Any enforcement, f-strings, dataclasses, and list comprehensions.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> pyproject.toml, main.py</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/python/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=python">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:#734F96;padding:0;margin:0;" aria-hidden="true"><svg width="44" height="44" viewBox="0 0 44 44" fill="none"><rect width="44" height="44" rx="12" fill="#734F96"/><path d="M14 11h16v5.2h-2.8c-.4-1.8-1.4-2.6-3.6-2.6h-3.8v7.1h3.2c1.5 0 2.2-.6 2.6-2.1h2.3v6.8h-2.3c-.4-1.5-1.1-2.1-2.6-2.1h-3.2v6.6c0 1.1.6 1.5 2.4 1.6V33H14v-1.5c1.6-.1 2.2-.5 2.2-1.6V14.1c0-1.1-.6-1.5-2.2-1.6V11Z" fill="#fff"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Fortran <code>--fortran</code></h3>
+          <p style="margin:0;font-size:14px;">Modern Fortran 90+ modules, derived types, arrays, recursion, and math intrinsics compiled to compact WASI P2.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> fpm.toml, src/main.f90</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/fortran/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=fortran">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:#5E5086;padding:0;margin:0;" aria-hidden="true"><svg width="28" height="28" viewBox="0 0 32 32" fill="none"><polygon points="3,25 9.5,16 3,7 7.4,7 13.9,16 7.4,25" fill="#B6A8E5"/><polygon points="9.2,25 15.7,16 9.2,7 13.6,7 26.6,25 22.2,25 17.9,19.1 13.6,25" fill="#fff"/><polygon points="21.4,14.8 29,14.8 29,12.2 19.6,12.2" fill="#B6A8E5"/><polygon points="24.2,18.8 29,18.8 29,16.2 22.4,16.2" fill="#B6A8E5"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Haskell <code>--haskell</code></h3>
+          <p style="margin:0;font-size:14px;">Functional Haskell with pattern matching, guards, data records, and do-blocks compiled ahead of time without GHC.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> solid-quickstart.cabal, src/Main.hs</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/haskell/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=haskell">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:rgba(204,52,45,0.12);padding:0;margin:0;" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 32 32" fill="none"><polygon points="9,6 23,6 28,13 16,27 4,13" fill="#CC342D"/><polygon points="9,6 23,6 20,13 12,13" fill="#E65A50"/><polygon points="12,13 20,13 16,27" fill="#A81E1A"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Ruby <code>--ruby</code></h3>
+          <p style="margin:0;font-size:14px;">Idiomatic Ruby classes, def/end methods, string interpolation, and arrays compiled to compact Wasm.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> Gemfile, main.rb</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/ruby/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=ruby">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:#F05138;padding:0;margin:0;" aria-hidden="true"><svg width="44" height="44" viewBox="0 0 44 44" fill="none"><rect width="44" height="44" rx="12" fill="#F05138"/><path d="M26.5 11.5c5.8 4.4 7.7 11.7 4.7 17.5 1.8 1.5 2.4 3.4 2.1 4.6-1.4-1.8-4.2-1.8-6.4-.8-5.9 2.6-13.7.4-17.8-6.2 3.8 2.4 8.5 2.5 11.8.3-4.6-2.8-8.1-7.4-9.8-12.1 2.9 2.7 6.3 5 9.8 6.5-2.6-2.9-4.7-6.3-5.9-9.5 3.2 3.2 7.2 6.1 11.2 8 1.4-3.1.9-6.2.3-8.3Z" fill="#fff"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Swift <code>--swift</code></h3>
+          <p style="margin:0;font-size:14px;">Expressive Swift functions, structs, classes, optionals, and string interpolation targeting WASI Preview 2.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> Package.swift, Sources/main.swift</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/swift/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=swift">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:rgba(104,33,122,0.12);padding:0;margin:0;" aria-hidden="true"><svg width="28" height="28" viewBox="0 0 32 32" fill="none"><polygon points="16,2 28,9 28,23 16,30 4,23 4,9" fill="#68217A"/><polygon points="16,2 28,9 28,23 16,16" fill="#511960"/><path d="M15 9.8a6.2 6.2 0 1 0 5.3 9.3l-2.6-1.5A3.1 3.1 0 1 1 17.7 14.4l2.6-1.5A6.2 6.2 0 0 0 15 9.8Z" fill="#fff"/><path d="M21.8 13.5h1.1l-.4 5h-1.1l.4-5Zm2.6 0h1.1l-.4 5H24l.4-5Zm-3.6 1.3h5.2v.9h-5.2v-.9Zm-.2 2h5.2v.9h-5.2v-.9Z" fill="#fff"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">C# <code>--cs</code></h3>
+          <p style="margin:0;font-size:14px;">Modern C# classes, records, properties, string interpolation, and Console.WriteLine without a CLR runtime.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> SolidQuickstart.csproj, Program.cs</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/cs/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=cs">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:#512BD4;padding:0;margin:0;" aria-hidden="true"><svg width="44" height="44" viewBox="0 0 44 44" fill="none"><rect width="44" height="44" rx="12" fill="#512BD4"/><path d="M11.5 15h3.1l3.1 10.6L20.8 15h3l-4.6 14h-3.1l-4.6-14Zm13.8 0h5.4c2.6 0 4.2 1.2 4.2 3.3 0 1.5-.8 2.6-2.1 3 1.6.4 2.6 1.6 2.6 3.4 0 2.5-1.8 4.3-4.9 4.3h-5.2V15Zm3 5.5h2c1.1 0 1.8-.5 1.8-1.5s-.7-1.5-1.8-1.5h-2v3Zm0 6h2.3c1.3 0 2-.6 2-1.7s-.7-1.7-2-1.7h-2.3v3.4Z" fill="#fff"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Visual Basic <code>--vb</code></h3>
+          <p style="margin:0;font-size:14px;">Visual Basic Module/Sub/Function/Class programs compiled straight into deterministic WASI P2 modules.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> SolidQuickstart.vbproj, Program.vb</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/vb/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=vb">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:#1B7F4C;padding:0;margin:0;" aria-hidden="true"><svg width="44" height="44" viewBox="0 0 44 44" fill="none"><rect width="44" height="44" rx="12" fill="#1B7F4C"/><path d="M22 10v24M14 20l8-10 8 10M15 30h14" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">HTTP via wrapper</span>
+          </div>
+          <h3 style="margin:6px 0 0;">APL <code>--apl</code></h3>
+          <p style="margin:0;font-size:14px;">Classic APL (A Programming Language) with right-to-left evaluation, Unicode glyphs, iota, reductions, and recursive dfns.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> calc.apl, server.ts</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/apl/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=apl">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:#00529B;padding:0;margin:0;" aria-hidden="true"><svg width="44" height="44" viewBox="0 0 44 44" fill="none"><rect width="44" height="44" rx="12" fill="#00529B"/><path fill-rule="evenodd" clip-rule="evenodd" d="M10 13h24v18H10V13Zm4 4h4v2.5h-4V17Zm6 0h4v2.5h-4V17Zm6 0h4v2.5h-4V17Zm-12 5h10v2.5H14V22Zm12 0h4v2.5h-4V22Zm-12 4.5h6v2H14v-2Zm8 0h8v2h-8v-2Z" fill="#fff"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">COBOL <code>--cobol</code></h3>
+          <p style="margin:0;font-size:14px;">Classic COBOL DIVISIONS, WORKING-STORAGE PIC variables, PERFORM VARYING loops, COMPUTE, and DISPLAY without GnuCOBOL.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> main.cob</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/cobol/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=cobol">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:#7F52FF;padding:0;margin:0;" aria-hidden="true"><svg width="44" height="44" viewBox="0 0 44 44" fill="none"><defs><linearGradient id="ktg" x1="0" y1="44" x2="44" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#7F52FF"/><stop offset="55%" stop-color="#C711E1"/><stop offset="100%" stop-color="#E44857"/></linearGradient></defs><rect width="44" height="44" rx="12" fill="#1C1926"/><polygon points="11,11 33,11 22,22 33,33 11,33" fill="url(#ktg)"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Kotlin <code>--kotlin</code></h3>
+          <p style="margin:0;font-size:14px;">Modern Kotlin functions, data classes, when expressions, ranges, and string templates compiled ahead of time without JVM.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> build.gradle.kts, Main.kt</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/kotlin/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=kotlin">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:#F7A41D;padding:0;margin:0;" aria-hidden="true"><svg width="44" height="44" viewBox="0 0 44 44" fill="none"><rect width="44" height="44" rx="12" fill="#F7A41D"/><path d="M12 15h17l-11 14h14l-3 4H12l11-14H9l3-4Z" fill="#111"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Zig <code>--zig</code></h3>
+          <p style="margin:0;font-size:14px;">Solid-focused Zig structs, methods, loops, slices, and std.debug.print compiled cleanly with zero LLVM.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> build.zig, main.zig</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/zig/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=zig">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:#A90533;padding:0;margin:0;" aria-hidden="true"><svg width="44" height="44" viewBox="0 0 44 44" fill="none"><rect width="44" height="44" rx="12" fill="#A90533"/><path d="M29.8 26.8c-1.4 2.5-3.9 4.2-7.4 4.2-5.4 0-9.1-3.9-9.1-9.3 0-5.4 3.7-9.4 8.9-9.4 5.1 0 8.5 3.6 8.5 9.1v1.4H17.3c.3 3 2.3 4.9 5.3 4.9 2.2 0 3.7-.9 4.6-2.4l2.6 1.5Zm-12.4-7h9.2c-.3-2.5-1.9-4.3-4.5-4.3-2.6 0-4.3 1.7-4.7 4.3Z" fill="#fff"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Erlang <code>--erlang</code></h3>
+          <p style="margin:0;font-size:14px;">Functional Erlang modules with multi-clause pattern matching, when guards, lists, and io:format without BEAM.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> rebar.config, main.erl</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/erlang/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=erlang">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:rgba(0,0,128,0.12);padding:0;margin:0;" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 32 32" fill="none"><circle cx="15" cy="17" r="10.5" fill="#000080"/><circle cx="19.5" cy="12.5" r="3" fill="#fff"/><circle cx="26.5" cy="6.5" r="2.7" fill="#000080"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Lua <code>--lua</code></h3>
+          <p style="margin:0;font-size:14px;">Idiomatic Lua 5.4 scripts with 1-based tables, numeric/ipairs loops, string concat, and math stdlib.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> main.lua</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/lua/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=lua">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:#1E4E8C;padding:0;margin:0;" aria-hidden="true"><svg width="44" height="44" viewBox="0 0 44 44" fill="none"><rect width="44" height="44" rx="12" fill="#1E4E8C"/><polygon points="22,10 34,32 10,32" fill="none" stroke="#93C5FD" stroke-width="2" stroke-linejoin="round"/><path d="M18.5 29V16.5h4.8c2.6 0 4.2 1.4 4.2 3.7s-1.6 3.7-4.2 3.7h-2v5.1h-2.8Zm2.8-7.4h1.8c1 0 1.6-.5 1.6-1.4s-.6-1.4-1.6-1.4h-1.8v2.8Z" fill="#fff"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Pascal <code>--pascal</code></h3>
+          <p style="margin:0;font-size:14px;">Classic ISO/Free Pascal programs, records, functions, procedures, and WriteLn compiled directly to WASI P2.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> main.pas</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/pascal/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=pascal">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:#023E8A;padding:0;margin:0;" aria-hidden="true"><svg width="44" height="44" viewBox="0 0 44 44" fill="none"><rect width="44" height="44" rx="12" fill="#023E8A"/><path d="M22 11l9.5 22h-3.6l-2-5h-7.8l-2 5h-3.6L22 11Zm0 6.5-2.7 7.1h5.4L22 17.5Z" fill="#fff"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Direct HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Ada <code>--ada</code></h3>
+          <p style="margin:0;font-size:14px;">Strongly typed Ada procedures, nested functions, records, loops, attributes (&#x27;Image/&#x27;Length), and Ada.Text_IO without GNAT.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> main.adb</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/ada/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=ada">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:#C94A29;padding:0;margin:0;" aria-hidden="true"><svg width="44" height="44" viewBox="0 0 44 44" fill="none"><rect width="44" height="44" rx="12" fill="#C94A29"/><circle cx="15" cy="17" r="2.6" fill="#fff"/><circle cx="15" cy="27" r="2.6" fill="#fff"/><rect x="21" y="20.4" width="12" height="3.2" rx="1.6" fill="#fff"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">HTTP via wrapper</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Prolog <code>--prolog</code></h3>
+          <p style="margin:0;font-size:14px;">Logic programming in Prolog with facts, unification rules, arithmetic is, recursion, and write/writeln.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> rules.pl, server.ts</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/prolog/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=prolog">Quickstart &rarr;</a>
+          </div>
+        </article>
+        <article class="card" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div class="card-icon" style="background:rgba(85,142,255,0.14);padding:0;margin:0;" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg></div>
+            <span style="font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:rgba(0,113,227,0.08);color:#0071e3;">Static + SSR HTTP</span>
+          </div>
+          <h3 style="margin:6px 0 0;">Grexie Pages <code>--pages</code></h3>
+          <p style="margin:0;font-size:14px;">Compile a directory of GitHub Markdown, header/sidebar/footer layouts, cascading CSS, social embeds, and [login] into a portable .solid site.</p>
+          <p style="margin:0;font-size:12.5px;color:var(--ink-secondary);"><strong>Packaging:</strong> index.md, index.css</p>
+          <div style="margin-top:auto;padding-top:8px;display:flex;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:600;">
+            <a href="/langs/pages/">Spec &amp; Docs &rarr;</a>
+            <a href="/quickstart?lang=pages">Quickstart &rarr;</a>
+          </div>
+        </article>
       </div>
-      <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:10px;margin-bottom:28px;">
-        <a class="btn btn-secondary" href="/langs/swift">Swift <code>--swift</code></a>
-        <a class="btn btn-secondary" href="/langs/cpp">C++ <code>--cpp</code></a>
-        <a class="btn btn-secondary" href="/langs/cs">C# <code>--cs</code></a>
-        <a class="btn btn-secondary" href="/langs/vb">Visual Basic <code>--vb</code></a>
-        <a class="btn btn-secondary" href="/langs/apl">APL <code>--apl</code></a>
-        <a class="btn btn-secondary" href="/langs/cobol">COBOL <code>--cobol</code></a>
-        <a class="btn btn-secondary" href="/langs/kotlin">Kotlin <code>--kotlin</code></a>
-        <a class="btn btn-secondary" href="/langs/zig">Zig <code>--zig</code></a>
-        <a class="btn btn-secondary" href="/langs/erlang">Erlang <code>--erlang</code></a>
-        <a class="btn btn-secondary" href="/langs/lua">Lua <code>--lua</code></a>
-        <a class="btn btn-secondary" href="/langs/pascal">Pascal <code>--pascal</code></a>
-        <a class="btn btn-secondary" href="/langs/ada">Ada <code>--ada</code></a>
-        <a class="btn btn-secondary" href="/langs/prolog">Prolog <code>--prolog</code></a>
-        <a class="btn btn-secondary" href="/langs/pages">Grexie Pages <code>--pages</code></a>
-      </div>
-      <div style="text-align:center;">
-        <a class="btn btn-primary" href="/langs/">Explore All 22 Language Specs &amp; Live Browser Compilers →</a>
+      <div style="text-align:center;display:flex;flex-wrap:wrap;justify-content:center;gap:12px;">
+        <a class="btn btn-primary" href="/quickstart">Try Any Language in the 5-Minute Quickstart &rarr;</a>
+        <a class="btn btn-secondary" href="/langs/">Explore All 22 Language Specs + Grexie Pages &rarr;</a>
       </div>
     </div>
   </section>
@@ -491,14 +678,15 @@
           <!-- Quickstart -->
           <div class="doc-panel active" id="doc-quickstart">
             <h3>Quickstart &amp; Unified CLI</h3>
-            <p><code>solid-pkg</code> and <code>solid-cli</code> are unified into a single <code>solid</code> binary. Run <code>.solid</code> artifacts directly during development without needing a packaging step, or bundle them into standalone executables for distribution.</p>
+            <p>Looking for a step-by-step walkthrough with copyable commands, Docker Compose, or an AI agent prompt? Start with the <a href="/quickstart"><strong>5-minute Solid quickstart &rarr;</strong></a>.</p>
+            <p><code>solid-pkg</code> and <code>solid-cli</code> are unified into a single <code>solid</code> binary. Compile portable <code>.solid</code> components across 22 languages plus Grexie Pages, embed ahead-of-time <code>.cwasm</code> native code with <code>--precompile</code>, or package signed self-booting executables with <code>solid pkg</code> (stub + trailer pattern; zero-LLVM <code>pkg-&lt;platform&gt;</code> plugins also assemble standalone CLI executables).</p>
 
-            <h4>Quick Install (CLI + All 22 Language Host Plugins into <code>~/.solid</code>)</h4>
+            <h4>Quick Install (CLI + All 23 Plugins — 22 Languages + Grexie Pages — into <code>~/.solid</code>)</h4>
             <div class="code-wrap">
               <button class="copy-btn" data-copy>Copy</button>
               <pre>curl -fsSL https://solid.grexie.com/install.sh | sh</pre>
             </div>
-            <p>Downloads the prebuilt <code>solid</code> binary (macOS ARM64 &amp; Linux ARM64, with automatic source fallback) and all 22 portable <code>.solid-plugin</code> language hosts (plus Grexie Pages &amp; native packagers) into <code>~/.solid</code>, symlinking <code>~/.local/bin/solid</code> onto your <code>PATH</code>.</p>
+            <p>Downloads the prebuilt <code>solid</code> binary (macOS Apple silicon <code>darwin-arm64</code>, Linux ARM64 <code>linux-arm64</code>, and Linux x86_64 <code>linux-amd64</code>, with source fallback if unavailable) and all 23 portable <code>.solid-plugin</code> plugins (22 languages + Grexie Pages, plus native packagers) into <code>$SOLID_HOME</code> (default <code>~/.solid</code>), symlinking <code>~/.local/bin/solid</code> onto your <code>PATH</code>. Official multi-arch Docker images (<code>ghcr.io/grexie/solid-builder:0.9</code> and <code>ghcr.io/grexie/solid-runtime:0.9</code>) are also published for <code>linux/arm64</code> and <code>linux/amd64</code>.</p>
 
             <h4>Install &amp; Build from Source</h4>
             <div class="code-wrap">
@@ -706,6 +894,9 @@ impl solid_core::NetworkTunnel for MyMeshTunnel {
     <div class="container footer-inner">
       <div><strong>Solid</strong> · Composable WASI Preview 2 Runtime · Pure Rust · MIT / Apache-2.0</div>
       <div class="footer-links">
+        <a href="/quickstart">Quickstart</a>
+        <a href="/blog/">Blog</a>
+        <a href="/blog/rss.xml">RSS</a>
         <a href="/skill/SKILL.md">Agent Skill</a>
         <a href="/llms.txt">llms.txt</a>
         <a href="/wit/supervisor.wit">supervisor.wit</a>

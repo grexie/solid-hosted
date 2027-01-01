@@ -11,6 +11,7 @@
 //! - AWS Fargate Spot `SIGTERM` graceful drain + synchronous usage ledger flush
 
 pub mod api;
+pub mod error_page;
 pub mod mcp;
 pub mod oauth;
 pub mod passkey;
@@ -32,9 +33,12 @@ use solid_core::{
 };
 use solid_db::{DbExtension, DbProvider, GuardedDb, SqliteDbProvider, WorkerDbState};
 use solid_hosted_common::{
-    is_reserved_platform_hostname, AccountStore, BillingError, CloudflareSaasConfig,
-    CloudflareSaasError, CloudflareSaasState, CustomHostnameRecord, DcvValidationMethod,
-    StackRegistry, SubscriptionTier, TenantRecord, TenantRegistry, TierQuotas, UsageDelta,
+    hash_trial_identifier, is_custom_domain_hostname, is_reserved_platform_hostname, now_epoch_s,
+    AccountRecord, AccountStore, AppDiagnosticCode, AppUnavailabilityDiagnostic,
+    AppsWithoutPackagePolicy, CloudflareSaasConfig, CloudflareSaasError, CloudflareSaasState,
+    CustomHostnameRecord, DcvValidationMethod, PackageSlotRecord, PackageTier, SlotStatus,
+    StackRegistry, SubscriptionTier, TenantRecord, TenantRegistry, TierQuotas, TrialClaimRecord,
+    TrialConfig, UsageDelta, SECONDS_PER_BILLING_MONTH, SECONDS_PER_DAY,
 };
 use solid_hosted_dynamodb::{
     ControlPlaneStore, ControlPlaneVersion, ControlVersionBump, DynamoDbBucketProvider,
@@ -48,7 +52,7 @@ use solid_vnet::{
     validate_vnet_path_and_query, LocalVnetDispatcher, StackVnetBackend, StackVnetTunnel,
     VNET_AUTH_HEADER, VNET_HOPS_HEADER, VNET_TARGET_TENANT_HEADER,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,7 +65,7 @@ use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConf
 
 pub const WASMTIME_CACHE_TAG: &str = "wasmtime-50";
 pub const MAX_TENANT_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024; // 8 MiB inbound cap (SOLID-010)
-pub const MAX_GUEST_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB outbound guest cap (SOLID-010)
+pub const MAX_GUEST_RESPONSE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB outbound guest cap (supports 17-32+ MiB CLI tarballs)
 const CWASM_HMAC_MAGIC: &[u8; 4] = b"SCW1";
 const AUTH_MISS_CACHE_TTL: Duration = Duration::from_secs(5);
 const AUTH_MISS_CACHE_MAX: usize = 4096;
@@ -220,6 +224,18 @@ pub fn build_sandboxed_ui_extension() -> solid_ui::UiExtension {
         .with_surface(Arc::new(DisabledSurfaceBackend))
 }
 
+/// Parses `SOLID_BILLING_EXEMPT_TENANTS` (comma-separated tenant IDs; defaults to `"solid-official"`).
+pub fn billing_exempt_tenants_from_env() -> HashSet<String> {
+    match std::env::var("SOLID_BILLING_EXEMPT_TENANTS") {
+        Ok(raw) => raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Err(_) => HashSet::from(["solid-official".to_string()]),
+    }
+}
+
 /// Configuration for `SolidDaemon`.
 #[derive(Clone)]
 pub struct DaemonConfig {
@@ -236,6 +252,10 @@ pub struct DaemonConfig {
     pub stack_volumes_bucket: Option<String>,
     pub pooling_max_instances: u32,
     pub csolid_lru_capacity: usize,
+    /// Platform-owned tenants exempt from synchronous DynamoDB CAS billing debits (default: `solid-official`).
+    pub billing_exempt_tenants: HashSet<String>,
+    /// Server-side configuration for the automatic 40-day Starter free trial & abuse guardrails.
+    pub trial_config: TrialConfig,
 }
 
 impl Default for DaemonConfig {
@@ -251,8 +271,31 @@ impl Default for DaemonConfig {
             stack_volumes_bucket: None,
             pooling_max_instances: 64,
             csolid_lru_capacity: 64,
+            billing_exempt_tenants: billing_exempt_tenants_from_env(),
+            trial_config: TrialConfig::from_env(),
         }
     }
+}
+
+/// Availability evaluation result for a tenant app (computed BEFORE invoking Wasm).
+#[derive(Debug, Clone)]
+pub enum AppAvailability {
+    Available,
+    Unavailable {
+        public_kind: error_page::PublicUnavailableKind,
+        diagnostic: AppUnavailabilityDiagnostic,
+    },
+}
+
+/// Summary produced by `SolidDaemon::sweep_expired_slots_and_trials_at`.
+#[derive(Debug, Clone, Default)]
+pub struct SweepReport {
+    pub moved_to_grace: usize,
+    pub expired_slots: usize,
+    pub purged_trial_apps: usize,
+    pub closed_websockets: usize,
+    pub removed_inactive_tokens: usize,
+    pub removed_inactive_oauth_clients: usize,
 }
 
 /// Resolves `ADMIN_API_TOKEN`, failing closed in production (`has_prod_store == true`)
@@ -771,9 +814,1521 @@ impl SolidDaemon {
         Ok(())
     }
 
+    pub fn is_billing_exempt(&self, tenant_id: &str) -> bool {
+        self.config.billing_exempt_tenants.contains(tenant_id)
+    }
+
+    pub fn trial_hash_salt(&self) -> String {
+        std::env::var("SOLID_TRIAL_HASH_SALT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let tok = self.config.admin_token.trim();
+                if tok.is_empty() {
+                    None
+                } else {
+                    Some(tok.to_string())
+                }
+            })
+            .unwrap_or_else(|| self.ephemeral_cwasm_hmac_key.clone())
+    }
+
+    /// Evaluates whether a newly registering organisation is eligible for the automatic 40-day
+    /// Starter free trial, enforces per-IP daily signup rate limits and global active trial cap,
+    /// and atomically attaches the `TrialStarter` slot + permanent anti-duplicate-trial claim hashes.
+    ///
+    /// - Invited members joining an existing org (`consumed_invite.is_some()`) NEVER get a second trial.
+    /// - Returns `Err((429, ...))` when the source IP exceeds `max_signups_per_ip_per_day`.
+    pub async fn prepare_trial_grant_for_registration(
+        &self,
+        ok: &mut passkey::AuthSuccess,
+        client_ip: IpAddr,
+        now_s: u64,
+    ) -> std::result::Result<bool, (u16, String)> {
+        if ok.consumed_invite.is_some() {
+            return Ok(false);
+        }
+        let cfg = &self.config.trial_config;
+        let salt = self.trial_hash_salt();
+        let day_bucket = now_s / SECONDS_PER_DAY;
+        let ip_hash = hash_trial_identifier(&salt, "ip", &client_ip.to_string());
+
+        // 1. Per-IP daily signup rate limit (org creation + trial activation).
+        if cfg.max_signups_per_ip_per_day > 0 {
+            let ip_allowed = if let Some(store) = &self.control_store {
+                store
+                    .try_consume_ip_signup_atomic(
+                        day_bucket,
+                        &ip_hash,
+                        cfg.max_signups_per_ip_per_day,
+                        now_s.saturating_add(2 * SECONDS_PER_DAY),
+                    )
+                    .await
+                    .unwrap_or(true)
+            } else {
+                self.accounts.try_consume_ip_signup(
+                    day_bucket,
+                    &ip_hash,
+                    cfg.max_signups_per_ip_per_day,
+                )
+            };
+            if !ip_allowed {
+                return Err((
+                    429,
+                    "Too many accounts have been created from this network today. Please try again tomorrow.".to_string(),
+                ));
+            }
+        }
+
+        if cfg.require_card {
+            return Ok(false);
+        }
+
+        // 2. Anti-duplicate-trial check (salted SHA-256 hash of credential ID & original user ID).
+        let cred_hash = hash_trial_identifier(&salt, "cred", &ok.credential.credential_id);
+        let user_hash = hash_trial_identifier(&salt, "user", &ok.user.user_id);
+
+        let already_claimed = if let Some(store) = &self.control_store {
+            store.has_trial_claim(&cred_hash).await.unwrap_or(false)
+                || self.accounts.has_trial_claim(&cred_hash)
+        } else {
+            self.accounts.has_trial_claim(&cred_hash)
+        };
+        if already_claimed {
+            return Ok(false);
+        }
+
+        // 3. Enforce global active trial ceiling (`max_active_global`).
+        if self.accounts.count_active_trials(now_s) >= cfg.max_active_global {
+            return Ok(false);
+        }
+
+        // 4. Atomically claim trial hashes before granting the TrialStarter slot.
+        let cred_claim = TrialClaimRecord {
+            claim_hash: cred_hash.clone(),
+            kind: "cred".to_string(),
+            claimed_at_epoch_s: now_s,
+        };
+        let user_claim = TrialClaimRecord {
+            claim_hash: user_hash.clone(),
+            kind: "user".to_string(),
+            claimed_at_epoch_s: now_s,
+        };
+        if let Some(store) = &self.control_store {
+            match store.claim_trial_unique(&cred_claim).await {
+                Ok(true) => {
+                    let _ = store.claim_trial_unique(&user_claim).await;
+                }
+                Ok(false) => return Ok(false),
+                Err(e) => {
+                    tracing::error!("trial claim persistence failed: {e:#}");
+                    return Err((503, "Temporary authentication store error.".to_string()));
+                }
+            }
+        }
+        self.accounts.record_trial_claim(cred_claim);
+        self.accounts.record_trial_claim(user_claim);
+
+        // 5. Create the org's single 40-day TrialStarter slot atomically on `ok.account`.
+        let slot_id = format!("slot_trial_{}", passkey::PasskeyAuth::random_hex(8));
+        let slot = PackageSlotRecord::new_trial(&ok.account.account_id, slot_id.clone(), now_s, cfg);
+        ok.account.trial_granted = true;
+        ok.account.signup_at_epoch_s = now_s;
+        ok.account.apps_without_package = AppsWithoutPackagePolicy::HardStop;
+        ok.account.package_slots.push(slot.clone());
+        let ev = ok.account.record_audit(
+            Some(ok.user.user_id.clone()),
+            Some(ok.user.username.clone()),
+            "trial_granted",
+            serde_json::json!({
+                "slot_id": slot_id,
+                "tier": "trial_starter",
+                "duration_days": cfg.duration_days,
+                "expires_at_epoch_s": slot.paid_through_epoch_s,
+                "grace_until_epoch_s": slot.grace_until_epoch_s
+            }),
+            now_s,
+        );
+        if let Some(store) = &self.control_store {
+            let _ = store.save_audit_event(&ev).await;
+        }
+        Ok(true)
+    }
+
+    /// Evaluates whether a tenant app may serve public traffic right now (`now_s`), checking
+    /// trial expiry, package slot status, custom-domain trial restrictions, org fallback policy,
+    /// and monthly allowance ceilings BEFORE loading or invoking any Wasm module (zero Wasm / zero fuel).
+    pub fn evaluate_app_availability(
+        &self,
+        rec: &TenantRecord,
+        incoming_host: Option<&str>,
+        now_s: u64,
+    ) -> AppAvailability {
+        use crate::error_page::{PublicUnavailableKind, UsageLimitSubtype};
+
+        if self.is_billing_exempt(&rec.tenant_id) {
+            return AppAvailability::Available;
+        }
+
+        if let Some(org_id) = rec.owner_account_id.as_deref() {
+            let Some(org) = self.accounts.get_account(org_id) else {
+                return AppAvailability::Unavailable {
+                    public_kind: PublicUnavailableKind::NoActivePlan,
+                    diagnostic: AppUnavailabilityDiagnostic {
+                        code: AppDiagnosticCode::NoActivePlan,
+                        http_status: 402,
+                        message: "The owning organisation could not be found.".to_string(),
+                        started_at_epoch_s: None,
+                        expires_at_epoch_s: None,
+                        grace_until_epoch_s: None,
+                        next_reset_epoch_s: None,
+                        usage: serde_json::json!({}),
+                        limits: serde_json::json!({}),
+                        available_actions: vec!["choose_package".to_string()],
+                    },
+                };
+            };
+
+            let anchor = org.signup_at_epoch_s.max(org.created_at_epoch_s);
+
+            if let Some(slot) = org.slot_for_tenant(&rec.tenant_id) {
+                let eff_status = slot.effective_status(now_s);
+                let mut slot_view = slot.clone();
+                slot_view.maybe_reset_period(now_s);
+                let mut rec_view = rec.clone();
+                rec_view.maybe_reset_period(slot.started_at_epoch_s.max(anchor), now_s);
+                let allowance = slot_view.allowance();
+                let next_reset = slot_view.next_period_reset_epoch_s(now_s);
+
+                if eff_status != SlotStatus::Active {
+                    if slot.tier == PackageTier::TrialStarter {
+                        return AppAvailability::Unavailable {
+                            public_kind: PublicUnavailableKind::TrialEnded,
+                            diagnostic: AppUnavailabilityDiagnostic {
+                                code: AppDiagnosticCode::TrialEnded,
+                                http_status: 402,
+                                message: "Your 40-day Starter trial has ended. Assign a paid Starter, Pro or Scale package slot (or enable Pay-As-You-Go fallback with prepaid credits) to restore this app in-place.".to_string(),
+                                started_at_epoch_s: Some(slot.started_at_epoch_s),
+                                expires_at_epoch_s: Some(slot.paid_through_epoch_s),
+                                grace_until_epoch_s: Some(slot.grace_until_epoch_s),
+                                next_reset_epoch_s: None,
+                                usage: serde_json::json!({
+                                    "fuel_consumed": slot_view.period_fuel_consumed,
+                                    "egress_bytes": slot_view.period_egress_bytes,
+                                    "db_storage_bytes": rec.db_storage_bytes
+                                }),
+                                limits: serde_json::json!({
+                                    "fuel_per_month": allowance.included_fuel_per_month,
+                                    "egress_bytes_per_month": allowance.included_egress_bytes_per_month,
+                                    "db_storage_bytes": allowance.included_db_storage_bytes,
+                                    "custom_domains": allowance.max_custom_domains
+                                }),
+                                available_actions: vec![
+                                    "purchase_package".to_string(),
+                                    "assign_paid_slot".to_string(),
+                                    "enable_payg_fallback".to_string(),
+                                ],
+                            },
+                        };
+                    }
+                    // Paid slot in Grace / Expired / Cancelled: check org PAYG fallback if enabled & funded.
+                    if !(org.allows_payg_fallback() && org.prepaid_microcents > 0 && rec.subscription_active) {
+                        return AppAvailability::Unavailable {
+                            public_kind: PublicUnavailableKind::NoActivePlan,
+                            diagnostic: AppUnavailabilityDiagnostic {
+                                code: AppDiagnosticCode::NoActivePlan,
+                                http_status: 402,
+                                message: "This app's assigned package slot is no longer active. Renew the package, assign another active slot, or enable Pay-As-You-Go credits.".to_string(),
+                                started_at_epoch_s: Some(slot.started_at_epoch_s),
+                                expires_at_epoch_s: Some(slot.paid_through_epoch_s),
+                                grace_until_epoch_s: Some(slot.grace_until_epoch_s),
+                                next_reset_epoch_s: None,
+                                usage: serde_json::json!({
+                                    "fuel_consumed": slot_view.period_fuel_consumed,
+                                    "egress_bytes": slot_view.period_egress_bytes,
+                                    "db_storage_bytes": rec.db_storage_bytes
+                                }),
+                                limits: serde_json::json!({
+                                    "fuel_per_month": allowance.included_fuel_per_month,
+                                    "egress_bytes_per_month": allowance.included_egress_bytes_per_month,
+                                    "db_storage_bytes": allowance.included_db_storage_bytes
+                                }),
+                                available_actions: vec![
+                                    "purchase_package".to_string(),
+                                    "assign_paid_slot".to_string(),
+                                    "enable_payg_fallback".to_string(),
+                                ],
+                            },
+                        };
+                    }
+                } else {
+                    // Active slot! Enforce trial custom-domain block on request path too.
+                    if slot.tier == PackageTier::TrialStarter {
+                        if let Some(h) = incoming_host {
+                            if is_custom_domain_hostname(h) {
+                                return AppAvailability::Unavailable {
+                                    public_kind: PublicUnavailableKind::NoActivePlan,
+                                    diagnostic: AppUnavailabilityDiagnostic {
+                                        code: AppDiagnosticCode::NoActivePlan,
+                                        http_status: 402,
+                                        message: "Trial apps use only the default *.grexie.dev subdomain and cannot serve custom domains. Move this app to a paid Starter, Pro or Scale package to enable custom domains.".to_string(),
+                                        started_at_epoch_s: Some(slot.started_at_epoch_s),
+                                        expires_at_epoch_s: Some(slot.paid_through_epoch_s),
+                                        grace_until_epoch_s: Some(slot.grace_until_epoch_s),
+                                        next_reset_epoch_s: next_reset,
+                                        usage: serde_json::json!({}),
+                                        limits: serde_json::json!({ "custom_domains": 0 }),
+                                        available_actions: vec!["purchase_package".to_string(), "assign_paid_slot".to_string()],
+                                    },
+                                };
+                            }
+                        }
+                    }
+
+                    if !rec.subscription_active {
+                        return AppAvailability::Unavailable {
+                            public_kind: PublicUnavailableKind::NoActivePlan,
+                            diagnostic: AppUnavailabilityDiagnostic {
+                                code: AppDiagnosticCode::NoActivePlan,
+                                http_status: 402,
+                                message: "This app is currently paused.".to_string(),
+                                started_at_epoch_s: Some(slot.started_at_epoch_s),
+                                expires_at_epoch_s: Some(slot.paid_through_epoch_s),
+                                grace_until_epoch_s: Some(slot.grace_until_epoch_s),
+                                next_reset_epoch_s: next_reset,
+                                usage: serde_json::json!({}),
+                                limits: serde_json::json!({}),
+                                available_actions: vec!["assign_paid_slot".to_string()],
+                            },
+                        };
+                    }
+
+                    let rem_fuel = allowance
+                        .included_fuel_per_month
+                        .saturating_sub(slot_view.period_fuel_consumed)
+                        .min(
+                            allowance
+                                .included_fuel_per_month
+                                .saturating_sub(rec_view.app_period_covered_fuel),
+                        );
+                    let rem_egress = allowance
+                        .included_egress_bytes_per_month
+                        .saturating_sub(slot_view.period_egress_bytes)
+                        .min(
+                            allowance
+                                .included_egress_bytes_per_month
+                                .saturating_sub(rec_view.app_period_covered_egress),
+                        );
+                    let can_pay_overage =
+                        allowance.allows_overage_credits && org.prepaid_microcents > 0;
+                    let retry_after_secs = next_reset.map(|r| r.saturating_sub(now_s));
+
+                    if rem_fuel == 0 && !can_pay_overage {
+                        return AppAvailability::Unavailable {
+                            public_kind: PublicUnavailableKind::UsageLimitReached(
+                                UsageLimitSubtype::MonthlyAllowance { retry_after_secs },
+                            ),
+                            diagnostic: AppUnavailabilityDiagnostic {
+                                code: AppDiagnosticCode::FuelLimitReached,
+                                http_status: 402,
+                                message: "This app has reached its monthly compute fuel allowance.".to_string(),
+                                started_at_epoch_s: Some(slot_view.period_start_epoch_s),
+                                expires_at_epoch_s: (slot.paid_through_epoch_s > 0)
+                                    .then_some(slot.paid_through_epoch_s),
+                                grace_until_epoch_s: (slot.grace_until_epoch_s > 0)
+                                    .then_some(slot.grace_until_epoch_s),
+                                next_reset_epoch_s: next_reset,
+                                usage: serde_json::json!({
+                                    "fuel_consumed": slot_view.period_fuel_consumed,
+                                    "app_covered_fuel": rec_view.app_period_covered_fuel
+                                }),
+                                limits: serde_json::json!({
+                                    "fuel_per_month": allowance.included_fuel_per_month,
+                                    "allows_overage_credits": allowance.allows_overage_credits
+                                }),
+                                available_actions: if slot.tier.is_trial() {
+                                    vec!["purchase_package".to_string(), "assign_paid_slot".to_string()]
+                                } else {
+                                    vec!["upgrade_slot".to_string(), "top_up_credits".to_string()]
+                                },
+                            },
+                        };
+                    }
+
+                    if rem_egress == 0 && !can_pay_overage {
+                        return AppAvailability::Unavailable {
+                            public_kind: PublicUnavailableKind::UsageLimitReached(
+                                UsageLimitSubtype::MonthlyAllowance { retry_after_secs },
+                            ),
+                            diagnostic: AppUnavailabilityDiagnostic {
+                                code: AppDiagnosticCode::EgressLimitReached,
+                                http_status: 402,
+                                message: "This app has reached its monthly outbound egress allowance.".to_string(),
+                                started_at_epoch_s: Some(slot_view.period_start_epoch_s),
+                                expires_at_epoch_s: (slot.paid_through_epoch_s > 0)
+                                    .then_some(slot.paid_through_epoch_s),
+                                grace_until_epoch_s: (slot.grace_until_epoch_s > 0)
+                                    .then_some(slot.grace_until_epoch_s),
+                                next_reset_epoch_s: next_reset,
+                                usage: serde_json::json!({
+                                    "egress_bytes": slot_view.period_egress_bytes,
+                                    "app_covered_egress": rec_view.app_period_covered_egress
+                                }),
+                                limits: serde_json::json!({
+                                    "egress_bytes_per_month": allowance.included_egress_bytes_per_month,
+                                    "allows_overage_credits": allowance.allows_overage_credits
+                                }),
+                                available_actions: if slot.tier.is_trial() {
+                                    vec!["purchase_package".to_string(), "assign_paid_slot".to_string()]
+                                } else {
+                                    vec!["upgrade_slot".to_string(), "top_up_credits".to_string()]
+                                },
+                            },
+                        };
+                    }
+
+                    let db_limit = rec.effective_db_storage_limit_bytes_with_account(Some(&org), now_s);
+                    if db_limit > 0 && rec.db_storage_bytes > db_limit {
+                        return AppAvailability::Unavailable {
+                            public_kind: PublicUnavailableKind::UsageLimitReached(
+                                UsageLimitSubtype::StorageLimit,
+                            ),
+                            diagnostic: AppUnavailabilityDiagnostic {
+                                code: AppDiagnosticCode::DbStorageLimitReached,
+                                http_status: 402,
+                                message: "This app has reached its solid:db storage limit.".to_string(),
+                                started_at_epoch_s: Some(slot_view.period_start_epoch_s),
+                                expires_at_epoch_s: None,
+                                grace_until_epoch_s: None,
+                                next_reset_epoch_s: None,
+                                usage: serde_json::json!({ "db_storage_bytes": rec.db_storage_bytes }),
+                                limits: serde_json::json!({ "db_storage_limit_bytes": db_limit }),
+                                available_actions: if slot.tier.is_trial() {
+                                    vec!["purchase_package".to_string(), "assign_paid_slot".to_string()]
+                                } else {
+                                    vec!["upgrade_slot".to_string(), "top_up_credits".to_string()]
+                                },
+                            },
+                        };
+                    }
+
+                    return AppAvailability::Available;
+                }
+            }
+
+            // No explicit PackageSlotRecord assigned to this app.
+            if org.is_tenant_covered_by_legacy_base(&rec.tenant_id, now_s) {
+                if !rec.subscription_active {
+                    return AppAvailability::Unavailable {
+                        public_kind: PublicUnavailableKind::NoActivePlan,
+                        diagnostic: AppUnavailabilityDiagnostic {
+                            code: AppDiagnosticCode::NoActivePlan,
+                            http_status: 402,
+                            message: "This app's subscription is not active.".to_string(),
+                            started_at_epoch_s: None,
+                            expires_at_epoch_s: None,
+                            grace_until_epoch_s: None,
+                            next_reset_epoch_s: None,
+                            usage: serde_json::json!({}),
+                            limits: serde_json::json!({}),
+                            available_actions: vec!["purchase_package".to_string()],
+                        },
+                    };
+                }
+                let mut rec_view = rec.clone();
+                rec_view.maybe_reset_period(anchor, now_s);
+                let legacy = PackageTier::BaseLegacy.allowance();
+                let next_reset = rec_view
+                    .period_start_epoch_s
+                    .saturating_add(SECONDS_PER_BILLING_MONTH);
+                let retry_after_secs = Some(next_reset.saturating_sub(now_s));
+                if rec_view.period_fuel_consumed >= legacy.included_fuel_per_month
+                    && org.prepaid_microcents == 0
+                {
+                    return AppAvailability::Unavailable {
+                        public_kind: PublicUnavailableKind::UsageLimitReached(
+                            UsageLimitSubtype::MonthlyAllowance { retry_after_secs },
+                        ),
+                        diagnostic: AppUnavailabilityDiagnostic {
+                            code: AppDiagnosticCode::FuelLimitReached,
+                            http_status: 402,
+                            message: "This app has reached its monthly fuel allowance with zero overage credits.".to_string(),
+                            started_at_epoch_s: Some(rec_view.period_start_epoch_s),
+                            expires_at_epoch_s: None,
+                            grace_until_epoch_s: None,
+                            next_reset_epoch_s: Some(next_reset),
+                            usage: serde_json::json!({ "fuel_consumed": rec_view.period_fuel_consumed }),
+                            limits: serde_json::json!({ "fuel_per_month": legacy.included_fuel_per_month }),
+                            available_actions: vec!["top_up_credits".to_string(), "purchase_package".to_string()],
+                        },
+                    };
+                }
+                return AppAvailability::Available;
+            }
+
+            if org.allows_payg_fallback() {
+                if org.prepaid_microcents == 0 {
+                    return AppAvailability::Unavailable {
+                        public_kind: PublicUnavailableKind::NoActivePlan,
+                        diagnostic: AppUnavailabilityDiagnostic {
+                            code: AppDiagnosticCode::PaygCapacityExhausted,
+                            http_status: 402,
+                            message: "Your Pay-As-You-Go credit balance has been exhausted. Top up credits or assign a Starter, Pro or Scale package slot.".to_string(),
+                            started_at_epoch_s: None,
+                            expires_at_epoch_s: None,
+                            grace_until_epoch_s: None,
+                            next_reset_epoch_s: None,
+                            usage: serde_json::json!({ "prepaid_microcents": 0 }),
+                            limits: serde_json::json!({}),
+                            available_actions: vec!["top_up_credits".to_string(), "purchase_package".to_string()],
+                        },
+                    };
+                }
+                if !rec.subscription_active {
+                    return AppAvailability::Unavailable {
+                        public_kind: PublicUnavailableKind::NoActivePlan,
+                        diagnostic: AppUnavailabilityDiagnostic {
+                            code: AppDiagnosticCode::NoActivePlan,
+                            http_status: 402,
+                            message: "This app is currently paused.".to_string(),
+                            started_at_epoch_s: None,
+                            expires_at_epoch_s: None,
+                            grace_until_epoch_s: None,
+                            next_reset_epoch_s: None,
+                            usage: serde_json::json!({}),
+                            limits: serde_json::json!({}),
+                            available_actions: vec!["purchase_package".to_string(), "top_up_credits".to_string()],
+                        },
+                    };
+                }
+                return AppAvailability::Available;
+            }
+
+            // HardStop fallback & no active package slot!
+            if let Some(trial) = org.trial_slot() {
+                if !trial.is_usable_for_traffic(now_s) && !org.has_active_paid_slot(now_s) {
+                    return AppAvailability::Unavailable {
+                        public_kind: PublicUnavailableKind::TrialEnded,
+                        diagnostic: AppUnavailabilityDiagnostic {
+                            code: AppDiagnosticCode::TrialEnded,
+                            http_status: 402,
+                            message: "Your 40-day Starter trial has ended. Choose a Starter, Pro or Scale package or enable Pay-As-You-Go credits.".to_string(),
+                            started_at_epoch_s: Some(trial.started_at_epoch_s),
+                            expires_at_epoch_s: Some(trial.paid_through_epoch_s),
+                            grace_until_epoch_s: Some(trial.grace_until_epoch_s),
+                            next_reset_epoch_s: None,
+                            usage: serde_json::json!({}),
+                            limits: serde_json::json!({}),
+                            available_actions: vec!["purchase_package".to_string(), "enable_payg_fallback".to_string()],
+                        },
+                    };
+                }
+            }
+
+            return AppAvailability::Unavailable {
+                public_kind: PublicUnavailableKind::NoActivePlan,
+                diagnostic: AppUnavailabilityDiagnostic {
+                    code: AppDiagnosticCode::NoActivePlan,
+                    http_status: 402,
+                    message: "This app does not have an assigned package slot and organisation fallback is set to Hard stop.".to_string(),
+                    started_at_epoch_s: None,
+                    expires_at_epoch_s: None,
+                    grace_until_epoch_s: None,
+                    next_reset_epoch_s: None,
+                    usage: serde_json::json!({}),
+                    limits: serde_json::json!({}),
+                    available_actions: vec![
+                        "assign_paid_slot".to_string(),
+                        "purchase_package".to_string(),
+                        "enable_payg_fallback".to_string(),
+                    ],
+                },
+            };
+        }
+
+        // Standalone tenant (no owner_account_id)
+        if !rec.subscription_active {
+            return AppAvailability::Unavailable {
+                public_kind: PublicUnavailableKind::NoActivePlan,
+                diagnostic: AppUnavailabilityDiagnostic {
+                    code: AppDiagnosticCode::NoActivePlan,
+                    http_status: 402,
+                    message: "This app does not have an active plan.".to_string(),
+                    started_at_epoch_s: None,
+                    expires_at_epoch_s: None,
+                    grace_until_epoch_s: None,
+                    next_reset_epoch_s: None,
+                    usage: serde_json::json!({}),
+                    limits: serde_json::json!({}),
+                    available_actions: vec!["purchase_package".to_string()],
+                },
+            };
+        }
+        let mut rec_view = rec.clone();
+        rec_view.maybe_reset_period(rec.period_start_epoch_s, now_s);
+        let next_reset = rec_view
+            .period_start_epoch_s
+            .saturating_add(SECONDS_PER_BILLING_MONTH);
+        let retry_after_secs = Some(next_reset.saturating_sub(now_s));
+        if rec_view.period_fuel_consumed >= 50_000_000 && rec.prepaid_microcents == 0 {
+            return AppAvailability::Unavailable {
+                public_kind: PublicUnavailableKind::UsageLimitReached(
+                    UsageLimitSubtype::MonthlyAllowance { retry_after_secs },
+                ),
+                diagnostic: AppUnavailabilityDiagnostic {
+                    code: AppDiagnosticCode::FuelLimitReached,
+                    http_status: 402,
+                    message: "This app has reached its monthly fuel allowance.".to_string(),
+                    started_at_epoch_s: Some(rec_view.period_start_epoch_s),
+                    expires_at_epoch_s: None,
+                    grace_until_epoch_s: None,
+                    next_reset_epoch_s: Some(next_reset),
+                    usage: serde_json::json!({ "fuel_consumed": rec_view.period_fuel_consumed }),
+                    limits: serde_json::json!({ "fuel_per_month": 50_000_000 }),
+                    available_actions: vec!["top_up_credits".to_string()],
+                },
+            };
+        }
+        AppAvailability::Available
+    }
+
+    /// Server-side custom-domain entitlement enforcement (REST, MCP, CLI, stacks):
+    /// - `TrialStarter` allows **0 custom domains** (default `*.grexie.dev` only).
+    /// - Paid `Starter` (1), `Pro` (1), `Scale` (3), `BaseLegacy` (1).
+    /// Checked BEFORE acquiring any domain lock or creating a Cloudflare certificate!
+    pub fn check_custom_domain_entitlement(
+        &self,
+        rec: &TenantRecord,
+        org_id: &str,
+        adding_hostname: &str,
+        now_s: u64,
+    ) -> std::result::Result<(), (u16, String)> {
+        if self.is_billing_exempt(&rec.tenant_id) {
+            return Ok(());
+        }
+        let Some(org) = self.accounts.get_account(org_id) else {
+            return Ok(());
+        };
+        let clean_new = solid_hosted_common::normalize_domain_key(adding_hostname);
+        let existing_custom = rec.custom_domains_all();
+        let already_attached = existing_custom.iter().any(|d| d == &clean_new);
+
+        if let Some(slot) = org.slot_for_tenant(&rec.tenant_id) {
+            if !slot.is_usable_for_traffic(now_s) {
+                return Err((
+                    402,
+                    if slot.tier.is_trial() {
+                        "Your 40-day Starter trial has ended. Move this app to a paid Starter, Pro or Scale package to configure custom domains.".to_string()
+                    } else {
+                        "This app's package slot is no longer active. Assign an active paid package to configure custom domains.".to_string()
+                    },
+                ));
+            }
+            let allowance = slot.allowance();
+            if allowance.max_custom_domains == 0 {
+                return Err((
+                    402,
+                    "Trial apps use only the default *.grexie.dev subdomain. Move this app to a paid Starter, Pro or Scale package to unlock custom domains.".to_string(),
+                ));
+            }
+            let current_count = existing_custom.len() as u32;
+            if !already_attached && current_count >= allowance.max_custom_domains {
+                return Err((
+                    402,
+                    format!(
+                        "Your {} package includes up to {} custom domain(s) per app (currently {}). Upgrade to Scale for up to 3 custom domains per app, or remove an existing custom domain first.",
+                        allowance.display_name, allowance.max_custom_domains, current_count
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+
+        if org.is_tenant_covered_by_legacy_base(&rec.tenant_id, now_s) {
+            let max_d = PackageTier::BaseLegacy.allowance().max_custom_domains;
+            let current_count = existing_custom.len() as u32;
+            if !already_attached && current_count >= max_d {
+                return Err((
+                    402,
+                    format!(
+                        "Your legacy Base package includes up to {max_d} custom domain per app. Move to a Scale package for up to 3 custom domains."
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+
+        if org.allows_payg_fallback() && org.prepaid_microcents > 0 {
+            return Ok(());
+        }
+
+        Err((
+            402,
+            "An active paid Starter, Pro or Scale package (or Pay-As-You-Go fallback with prepaid credits) is required to attach custom domains.".to_string(),
+        ))
+    }
+
+    /// Assigns (or swaps) a package slot onto `app_id` atomically, checking same-org ownership,
+    /// custom-domain downgrade limits, in-place restoration of stopped/grace apps, and audit logging.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn assign_app_package(
+        &self,
+        org_id: &str,
+        app_id: &str,
+        slot_id: Option<&str>,
+        tier: Option<PackageTier>,
+        swap_with_app_id: Option<&str>,
+        remove_excess_domains: bool,
+        actor: Option<(&str, &str)>,
+        now_s: u64,
+    ) -> std::result::Result<serde_json::Value, (u16, String)> {
+        let Some(mut rec) = self.registry.get_tenant(app_id) else {
+            return Err((404, format!("App '{app_id}' was not found.")));
+        };
+        if rec.owner_account_id.as_deref() != Some(org_id) {
+            return Err((
+                403,
+                "Forbidden: you cannot assign a package slot to an app outside your organisation.".to_string(),
+            ));
+        }
+        let Some(org) = self.accounts.get_account(org_id) else {
+            return Err((404, "Organisation not found.".to_string()));
+        };
+
+        let resolved_slot_id = if let Some(sid) = slot_id.map(str::trim).filter(|s| !s.is_empty()) {
+            // Verify slot belongs to this org (reject cross-org assignment cleanly!).
+            if org.slot_by_id(sid).is_none() {
+                return Err((
+                    404,
+                    format!("Package slot '{sid}' was not found in your organisation."),
+                ));
+            }
+            sid.to_string()
+        } else if let Some(t) = tier {
+            org.find_unassigned_active_slot_id(now_s, Some(t))
+                .ok_or_else(|| {
+                    (
+                        409,
+                        format!(
+                            "No unassigned active {} package slot is available in your organisation.",
+                            t.display_name()
+                        ),
+                    )
+                })?
+        } else {
+            return Err((400, "Please specify either 'slot_id' or 'tier'.".to_string()));
+        };
+
+        let target_slot = org
+            .slot_by_id(&resolved_slot_id)
+            .ok_or_else(|| (404, format!("Package slot '{resolved_slot_id}' not found.")))?;
+        let target_max_domains = target_slot.allowance().max_custom_domains;
+        let existing_custom = rec.custom_domains_all();
+        if (existing_custom.len() as u32) > target_max_domains {
+            if !remove_excess_domains {
+                return Err((
+                    409,
+                    format!(
+                        "This app currently has {} custom domain(s), but {} allows at most {}. Remove the excess custom domain(s) first or pass remove_excess_domains: true to confirm removal.",
+                        existing_custom.len(),
+                        target_slot.tier.display_name(),
+                        target_max_domains
+                    ),
+                ));
+            }
+            // Remove excess custom domains (keep up to `target_max_domains`).
+            let to_remove: Vec<String> = existing_custom
+                .iter()
+                .skip(target_max_domains as usize)
+                .cloned()
+                .collect();
+            for dom in &to_remove {
+                rec.domains
+                    .retain(|d| !solid_hosted_common::normalize_domain_key(d).eq_ignore_ascii_case(dom));
+                rec.pending_domains
+                    .retain(|d| !solid_hosted_common::normalize_domain_key(d).eq_ignore_ascii_case(dom));
+                self.cloudflare_saas.remove_record(dom);
+                if let Some(store) = &self.control_store {
+                    let _ = store.release_domain_lock(dom, app_id).await;
+                }
+            }
+        }
+
+        // Also check swapped app's custom-domain compatibility if swapping!
+        let mut swapped_app_rec: Option<TenantRecord> = None;
+        if let Some(other_id) = target_slot
+            .assigned_tenant_id
+            .as_deref()
+            .filter(|id| *id != app_id)
+        {
+            if swap_with_app_id != Some(other_id) {
+                return Err((
+                    409,
+                    format!(
+                        "Package slot '{resolved_slot_id}' is currently assigned to app '{other_id}'. Pass swap_with_app_id: '{other_id}' to swap atomically."
+                    ),
+                ));
+            }
+            if let Some(other_t) = self.registry.get_tenant(other_id) {
+                let other_new_max = org
+                    .slot_for_tenant(app_id)
+                    .map(|s| s.allowance().max_custom_domains)
+                    .unwrap_or(0);
+                if other_t.custom_domain_count() > other_new_max && !remove_excess_domains {
+                    return Err((
+                        409,
+                        format!(
+                            "Cannot swap: app '{other_id}' has {} custom domain(s) which exceeds the swapped slot's limit ({other_new_max}).",
+                            other_t.custom_domain_count()
+                        ),
+                    ));
+                }
+                swapped_app_rec = Some(other_t);
+            }
+        }
+
+        let actor_uid = actor.map(|(u, _)| u.to_string());
+        let actor_uname = actor.map(|(_, n)| n.to_string());
+        let action_name = if swap_with_app_id.is_some() {
+            "slot_swapped"
+        } else {
+            "slot_assigned"
+        };
+
+        let mut assigned_slot_out: Option<PackageSlotRecord> = None;
+        let mut swapped_info_out: Option<(String, Option<String>)> = None;
+        let mut audit_ev_out = None;
+
+        let updated_org = if let Some(store) = &self.control_store {
+            match store
+                .update_account_cas(org_id, |acc| {
+                    let (slot, swapped) = acc
+                        .assign_slot_to_tenant(&resolved_slot_id, app_id, swap_with_app_id, now_s)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    let ev = acc.record_audit(
+                        actor_uid.clone(),
+                        actor_uname.clone(),
+                        action_name,
+                        serde_json::json!({
+                            "app_id": app_id,
+                            "slot_id": slot.slot_id,
+                            "tier": slot.tier,
+                            "swapped_with": swapped.as_ref().map(|(o, _)| o)
+                        }),
+                        now_s,
+                    );
+                    assigned_slot_out = Some(slot);
+                    swapped_info_out = swapped;
+                    audit_ev_out = Some(ev);
+                    Ok(())
+                })
+                .await
+            {
+                Ok(Some(a)) => a,
+                Ok(None) => return Err((404, "Organisation not found.".to_string())),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let code = if msg.contains("forbidden") {
+                        403
+                    } else if msg.contains("conflict") {
+                        409
+                    } else {
+                        400
+                    };
+                    return Err((code, msg));
+                }
+            }
+        } else {
+            let mut acc = org.clone();
+            let (slot, swapped) = acc
+                .assign_slot_to_tenant(&resolved_slot_id, app_id, swap_with_app_id, now_s)
+                .map_err(|e| {
+                    let code = if e.contains("forbidden") {
+                        403
+                    } else if e.contains("conflict") {
+                        409
+                    } else {
+                        400
+                    };
+                    (code, e)
+                })?;
+            acc.record_audit(
+                actor_uid,
+                actor_uname,
+                action_name,
+                serde_json::json!({
+                    "app_id": app_id,
+                    "slot_id": slot.slot_id,
+                    "tier": slot.tier,
+                    "swapped_with": swapped.as_ref().map(|(o, _)| o)
+                }),
+                now_s,
+            );
+            assigned_slot_out = Some(slot);
+            swapped_info_out = swapped;
+            acc
+        };
+
+        let assigned_slot = assigned_slot_out.unwrap();
+        // In-place upgrade/assignment automatically restores a stopped/grace app!
+        rec.assigned_slot_id = Some(assigned_slot.slot_id.clone());
+        rec.assigned_package_tier = Some(assigned_slot.tier);
+        rec.subscription_active = true;
+        if rec.period_start_epoch_s == 0 {
+            rec.period_start_epoch_s = assigned_slot.period_start_epoch_s;
+        }
+        if let Some(store) = &self.control_store {
+            if let Err(e) = store.save_tenant(&rec).await {
+                tracing::error!("save_tenant after slot assign failed: {e:#}");
+                return Err((503, "Temporary control-plane persistence error.".to_string()));
+            }
+            if let Some(ev) = &audit_ev_out {
+                let _ = store.save_audit_event(ev).await;
+            }
+        }
+        self.accounts.upsert_account(updated_org.clone());
+        self.registry.upsert_tenant(rec.clone());
+
+        if let (Some((other_tid, other_new_sid)), Some(mut other_t)) =
+            (&swapped_info_out, swapped_app_rec)
+        {
+            other_t.assigned_slot_id = other_new_sid.clone();
+            other_t.assigned_package_tier = other_new_sid
+                .as_deref()
+                .and_then(|sid| updated_org.slot_by_id(sid))
+                .map(|s| s.tier);
+            if other_t.assigned_slot_id.is_none() && !updated_org.allows_payg_fallback() {
+                other_t.subscription_active = false;
+                self.ws_hub
+                    .close_tenant(other_tid, 4002, "app temporarily unavailable");
+            }
+            if let Some(store) = &self.control_store {
+                let _ = store.save_tenant(&other_t).await;
+            }
+            self.registry.upsert_tenant(other_t);
+        }
+
+        Ok(serde_json::json!({
+            "app_id": app_id,
+            "slot": assigned_slot,
+            "swapped_with": swapped_info_out.map(|(other, sid)| serde_json::json!({
+                "app_id": other,
+                "new_slot_id": sid
+            })),
+            "subscription_active": rec.subscription_active
+        }))
+    }
+
+    /// Unassigns any package slot from `app_id` without resetting slot usage or expiry.
+    pub async fn unassign_app_package(
+        &self,
+        org_id: &str,
+        app_id: &str,
+        actor: Option<(&str, &str)>,
+        now_s: u64,
+    ) -> std::result::Result<serde_json::Value, (u16, String)> {
+        let Some(mut rec) = self.registry.get_tenant(app_id) else {
+            return Err((404, format!("App '{app_id}' was not found.")));
+        };
+        if rec.owner_account_id.as_deref() != Some(org_id) {
+            return Err((403, "Forbidden: app belongs to another organisation.".to_string()));
+        }
+        let actor_uid = actor.map(|(u, _)| u.to_string());
+        let actor_uname = actor.map(|(_, n)| n.to_string());
+        let mut released_slot: Option<PackageSlotRecord> = None;
+        let mut audit_ev = None;
+
+        let updated_org = if let Some(store) = &self.control_store {
+            match store
+                .update_account_cas(org_id, |acc| {
+                    released_slot = acc.unassign_tenant_slot(app_id);
+                    if let Some(ref s) = released_slot {
+                        audit_ev = Some(acc.record_audit(
+                            actor_uid.clone(),
+                            actor_uname.clone(),
+                            "slot_unassigned",
+                            serde_json::json!({ "app_id": app_id, "slot_id": s.slot_id, "tier": s.tier }),
+                            now_s,
+                        ));
+                    }
+                    Ok(())
+                })
+                .await
+            {
+                Ok(Some(a)) => a,
+                Ok(None) => return Err((404, "Organisation not found.".to_string())),
+                Err(e) => return Err((503, e.to_string())),
+            }
+        } else {
+            let Some(mut acc) = self.accounts.get_account(org_id) else {
+                return Err((404, "Organisation not found.".to_string()));
+            };
+            released_slot = acc.unassign_tenant_slot(app_id);
+            if let Some(ref s) = released_slot {
+                acc.record_audit(
+                    actor_uid,
+                    actor_uname,
+                    "slot_unassigned",
+                    serde_json::json!({ "app_id": app_id, "slot_id": s.slot_id, "tier": s.tier }),
+                    now_s,
+                );
+            }
+            acc
+        };
+
+        rec.assigned_slot_id = None;
+        rec.assigned_package_tier = None;
+        if !updated_org.allows_payg_fallback()
+            && !updated_org.is_tenant_covered_by_legacy_base(app_id, now_s)
+        {
+            rec.subscription_active = false;
+            self.ws_hub
+                .close_tenant(app_id, 4002, "app temporarily unavailable");
+        }
+        if let Some(store) = &self.control_store {
+            let _ = store.save_tenant(&rec).await;
+            if let Some(ev) = &audit_ev {
+                let _ = store.save_audit_event(ev).await;
+            }
+        }
+        self.accounts.upsert_account(updated_org.clone());
+        self.registry.upsert_tenant(rec);
+
+        Ok(serde_json::json!({
+            "app_id": app_id,
+            "released_slot": released_slot,
+            "apps_without_package": updated_org.apps_without_package
+        }))
+    }
+
+    /// Updates the organisation's `apps_without_package` fallback setting (`HardStop` vs `PaygCredits`),
+    /// restoring unassigned apps when switching to `PaygCredits` with positive balance or stopping
+    /// unassigned apps & closing WebSockets when switching to `HardStop`.
+    pub async fn set_org_fallback_policy(
+        &self,
+        org_id: &str,
+        policy: AppsWithoutPackagePolicy,
+        actor: Option<(&str, &str)>,
+        now_s: u64,
+    ) -> std::result::Result<AccountRecord, (u16, String)> {
+        let actor_uid = actor.map(|(u, _)| u.to_string());
+        let actor_uname = actor.map(|(_, n)| n.to_string());
+        let mut audit_ev = None;
+
+        let updated = if let Some(store) = &self.control_store {
+            match store
+                .update_account_cas(org_id, |acc| {
+                    let prev = acc.apps_without_package;
+                    acc.apps_without_package = policy;
+                    audit_ev = Some(acc.record_audit(
+                        actor_uid.clone(),
+                        actor_uname.clone(),
+                        "fallback_changed",
+                        serde_json::json!({ "previous": prev, "current": policy }),
+                        now_s,
+                    ));
+                    Ok(())
+                })
+                .await
+            {
+                Ok(Some(a)) => a,
+                Ok(None) => return Err((404, "Organisation not found.".to_string())),
+                Err(e) => return Err((503, e.to_string())),
+            }
+        } else {
+            self.accounts
+                .set_org_fallback(org_id, policy, actor_uid, actor_uname)
+                .ok_or_else(|| (404, "Organisation not found.".to_string()))?
+        };
+
+        if let (Some(store), Some(ev)) = (&self.control_store, &audit_ev) {
+            let _ = store.save_audit_event(ev).await;
+        }
+        self.accounts.upsert_account(updated.clone());
+
+        // Apply fallback policy immediately to apps without an active assigned slot.
+        for tid in &updated.owned_tenants {
+            let has_active_slot = updated
+                .slot_for_tenant(tid)
+                .map(|s| s.is_usable_for_traffic(now_s))
+                .unwrap_or(false)
+                || updated.is_tenant_covered_by_legacy_base(tid, now_s);
+            if has_active_slot {
+                continue;
+            }
+            if let Some(mut t) = self.registry.get_tenant(tid) {
+                let should_be_active =
+                    policy == AppsWithoutPackagePolicy::PaygCredits && updated.prepaid_microcents > 0;
+                if t.subscription_active != should_be_active {
+                    t.subscription_active = should_be_active;
+                    if !should_be_active {
+                        self.ws_hub
+                            .close_tenant(tid, 4002, "app temporarily unavailable");
+                    }
+                    if let Some(store) = &self.control_store {
+                        let _ = store.save_tenant(&t).await;
+                    }
+                    self.registry.upsert_tenant(t);
+                }
+            }
+        }
+
+        Ok(updated)
+    }
+
+    /// Prorated immediate upgrade for a paid package slot (`Starter -> Pro`, `Starter -> Scale`, `Pro -> Scale`).
+    pub async fn upgrade_package_slot(
+        &self,
+        org_id: &str,
+        slot_id: &str,
+        target_tier: PackageTier,
+        preview_only: bool,
+        actor: Option<(&str, &str)>,
+        now_s: u64,
+    ) -> std::result::Result<serde_json::Value, (u16, String)> {
+        let Some(org) = self.accounts.get_account(org_id) else {
+            return Err((404, "Organisation not found.".to_string()));
+        };
+        let Some(slot) = org.slot_by_id(slot_id).cloned() else {
+            return Err((404, format!("Package slot '{slot_id}' not found.")));
+        };
+        let preview = crate::stripe::preview_slot_upgrade(&slot, target_tier, now_s)
+            .map_err(|e| (400, e))?;
+        if preview_only {
+            return Ok(serde_json::json!({
+                "preview": true,
+                "upgrade": preview
+            }));
+        }
+
+        if let Err(e) = self.stripe.apply_subscription_upgrade(&slot, target_tier).await {
+            return Err((502, format!("Stripe upgrade failed: {e}")));
+        }
+
+        let actor_uid = actor.map(|(u, _)| u.to_string());
+        let actor_uname = actor.map(|(_, n)| n.to_string());
+        let mut updated_slot_out = None;
+        let mut audit_ev = None;
+
+        let updated_org = if let Some(store) = &self.control_store {
+            match store
+                .update_account_cas(org_id, |acc| {
+                    let s = acc
+                        .slot_by_id_mut(slot_id)
+                        .ok_or_else(|| anyhow::anyhow!("slot not found"))?;
+                    let old_tier = s.tier;
+                    s.tier = target_tier;
+                    s.scheduled_downgrade_tier = None;
+                    s.cancel_at_period_end = false;
+                    updated_slot_out = Some(s.clone());
+                    audit_ev = Some(acc.record_audit(
+                        actor_uid.clone(),
+                        actor_uname.clone(),
+                        "slot_upgraded",
+                        serde_json::json!({
+                            "slot_id": slot_id,
+                            "from_tier": old_tier,
+                            "to_tier": target_tier,
+                            "prorated_cents": preview.prorated_cents
+                        }),
+                        now_s,
+                    ));
+                    Ok(())
+                })
+                .await
+            {
+                Ok(Some(a)) => a,
+                Ok(None) => return Err((404, "Organisation not found.".to_string())),
+                Err(e) => return Err((503, e.to_string())),
+            }
+        } else {
+            let mut acc = org.clone();
+            let s = acc
+                .slot_by_id_mut(slot_id)
+                .ok_or_else(|| (404, "Slot not found.".to_string()))?;
+            let old_tier = s.tier;
+            s.tier = target_tier;
+            s.scheduled_downgrade_tier = None;
+            s.cancel_at_period_end = false;
+            updated_slot_out = Some(s.clone());
+            acc.record_audit(
+                actor_uid,
+                actor_uname,
+                "slot_upgraded",
+                serde_json::json!({
+                    "slot_id": slot_id,
+                    "from_tier": old_tier,
+                    "to_tier": target_tier,
+                    "prorated_cents": preview.prorated_cents
+                }),
+                now_s,
+            );
+            acc
+        };
+
+        let updated_slot = updated_slot_out.unwrap();
+        if let (Some(store), Some(ev)) = (&self.control_store, &audit_ev) {
+            let _ = store.save_audit_event(ev).await;
+        }
+        self.accounts.upsert_account(updated_org);
+
+        if let Some(ref tid) = updated_slot.assigned_tenant_id {
+            if let Some(mut t) = self.registry.get_tenant(tid) {
+                t.assigned_package_tier = Some(target_tier);
+                if let Some(store) = &self.control_store {
+                    let _ = store.save_tenant(&t).await;
+                }
+                self.registry.upsert_tenant(t);
+            }
+        }
+
+        Ok(serde_json::json!({
+            "upgraded": true,
+            "slot": updated_slot,
+            "preview": preview
+        }))
+    }
+
+    /// Scheduled period-end downgrade or cancellation for a paid package slot.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn downgrade_package_slot(
+        &self,
+        org_id: &str,
+        slot_id: &str,
+        target_tier: Option<PackageTier>,
+        cancel_at_period_end: bool,
+        preview_only: bool,
+        actor: Option<(&str, &str)>,
+        now_s: u64,
+    ) -> std::result::Result<serde_json::Value, (u16, String)> {
+        let Some(org) = self.accounts.get_account(org_id) else {
+            return Err((404, "Organisation not found.".to_string()));
+        };
+        let Some(slot) = org.slot_by_id(slot_id).cloned() else {
+            return Err((404, format!("Package slot '{slot_id}' not found.")));
+        };
+        let assigned_custom = slot
+            .assigned_tenant_id
+            .as_deref()
+            .and_then(|tid| self.registry.get_tenant(tid))
+            .map(|t| t.custom_domain_count())
+            .unwrap_or(0);
+        let preview = crate::stripe::preview_slot_downgrade(
+            &slot,
+            target_tier,
+            cancel_at_period_end,
+            assigned_custom,
+        )
+        .map_err(|e| (400, e))?;
+        if preview_only {
+            return Ok(serde_json::json!({
+                "preview": true,
+                "downgrade": preview
+            }));
+        }
+
+        if cancel_at_period_end {
+            if let Err(e) = self
+                .stripe
+                .apply_subscription_period_end_change(&slot, true)
+                .await
+            {
+                return Err((502, format!("Stripe cancellation update failed: {e}")));
+            }
+        }
+
+        let actor_uid = actor.map(|(u, _)| u.to_string());
+        let actor_uname = actor.map(|(_, n)| n.to_string());
+        let mut updated_slot_out = None;
+        let mut audit_ev = None;
+
+        let updated_org = if let Some(store) = &self.control_store {
+            match store
+                .update_account_cas(org_id, |acc| {
+                    let (sched_tier, eff_at) = {
+                        let s = acc
+                            .slot_by_id_mut(slot_id)
+                            .ok_or_else(|| anyhow::anyhow!("slot not found"))?;
+                        s.cancel_at_period_end = cancel_at_period_end;
+                        s.scheduled_downgrade_tier =
+                            if cancel_at_period_end { None } else { target_tier };
+                        updated_slot_out = Some(s.clone());
+                        (s.scheduled_downgrade_tier, s.paid_through_epoch_s)
+                    };
+                    audit_ev = Some(acc.record_audit(
+                        actor_uid.clone(),
+                        actor_uname.clone(),
+                        "slot_downgraded",
+                        serde_json::json!({
+                            "slot_id": slot_id,
+                            "scheduled_tier": sched_tier,
+                            "cancel_at_period_end": cancel_at_period_end,
+                            "effective_at_epoch_s": eff_at
+                        }),
+                        now_s,
+                    ));
+                    Ok(())
+                })
+                .await
+            {
+                Ok(Some(a)) => a,
+                Ok(None) => return Err((404, "Organisation not found.".to_string())),
+                Err(e) => return Err((503, e.to_string())),
+            }
+        } else {
+            let mut acc = org.clone();
+            let (sched_tier, eff_at) = {
+                let s = acc
+                    .slot_by_id_mut(slot_id)
+                    .ok_or_else(|| (404, "Slot not found.".to_string()))?;
+                s.cancel_at_period_end = cancel_at_period_end;
+                s.scheduled_downgrade_tier = if cancel_at_period_end { None } else { target_tier };
+                updated_slot_out = Some(s.clone());
+                (s.scheduled_downgrade_tier, s.paid_through_epoch_s)
+            };
+            acc.record_audit(
+                actor_uid,
+                actor_uname,
+                "slot_downgraded",
+                serde_json::json!({
+                    "slot_id": slot_id,
+                    "scheduled_tier": sched_tier,
+                    "cancel_at_period_end": cancel_at_period_end,
+                    "effective_at_epoch_s": eff_at
+                }),
+                now_s,
+            );
+            acc
+        };
+
+        if let (Some(store), Some(ev)) = (&self.control_store, &audit_ev) {
+            let _ = store.save_audit_event(ev).await;
+        }
+        self.accounts.upsert_account(updated_org);
+
+        Ok(serde_json::json!({
+            "scheduled": true,
+            "slot": updated_slot_out,
+            "preview": preview
+        }))
+    }
+
+    /// Background expiry, grace-period, and post-grace trial cleanup sweeper (runs every 60s
+    /// and is callable directly with an explicit timestamp in tests):
+    /// - Active -> Grace at `paid_through_epoch_s` (40d for trial): stops app, closes WebSockets,
+    ///   retains bundle, config, DB data, and `*.grexie.dev` hostname for the 7-day grace window.
+    /// - Grace -> Expired at `grace_until_epoch_s` (47d for trial): permanently deletes expired
+    ///   trial apps (tenant record, release artifacts, domain locks, DB data; NEVER deletes user
+    ///   BYO S3 bucket contents; retains anti-duplicate-trial claim record).
+    pub async fn sweep_expired_slots_and_trials_at(&self, now_s: u64) -> SweepReport {
+        let mut report = SweepReport::default();
+        let all_accounts = self.accounts.list_accounts();
+
+        for mut org in all_accounts {
+            let mut org_dirty = false;
+            let mut apps_to_stop: Vec<String> = Vec::new();
+            let mut trial_apps_to_purge: Vec<String> = Vec::new();
+            let mut new_audit_events = Vec::new();
+            let payg_active = org.allows_payg_fallback() && org.prepaid_microcents > 0;
+
+            for slot in &mut org.package_slots {
+                let eff = slot.effective_status(now_s);
+                if eff == slot.status {
+                    // Even if already Expired, ensure any lingering assigned trial app is purged.
+                    if eff == SlotStatus::Expired && slot.tier == PackageTier::TrialStarter {
+                        if let Some(tid) = slot.assigned_tenant_id.take() {
+                            if !payg_active {
+                                trial_apps_to_purge.push(tid);
+                                org_dirty = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let prev = slot.status;
+                slot.status = eff;
+                org_dirty = true;
+
+                match eff {
+                    SlotStatus::Grace => {
+                        report.moved_to_grace += 1;
+                        if let Some(ref tid) = slot.assigned_tenant_id {
+                            if !payg_active {
+                                apps_to_stop.push(tid.clone());
+                            }
+                        }
+                        new_audit_events.push((
+                            if slot.tier.is_trial() {
+                                "trial_expired_grace"
+                            } else {
+                                "slot_expired_grace"
+                            },
+                            serde_json::json!({
+                                "slot_id": slot.slot_id,
+                                "tier": slot.tier,
+                                "previous_status": prev,
+                                "grace_until_epoch_s": slot.grace_until_epoch_s,
+                                "app_id": slot.assigned_tenant_id
+                            }),
+                        ));
+                    }
+                    SlotStatus::Expired => {
+                        report.expired_slots += 1;
+                        if slot.tier == PackageTier::TrialStarter {
+                            if let Some(tid) = slot.assigned_tenant_id.take() {
+                                if !payg_active {
+                                    trial_apps_to_purge.push(tid.clone());
+                                }
+                                new_audit_events.push((
+                                    "trial_app_purged",
+                                    serde_json::json!({
+                                        "slot_id": slot.slot_id,
+                                        "app_id": tid
+                                    }),
+                                ));
+                            }
+                        } else if let Some(ref tid) = slot.assigned_tenant_id {
+                            if !payg_active {
+                                apps_to_stop.push(tid.clone());
+                            }
+                            new_audit_events.push((
+                                "slot_expired",
+                                serde_json::json!({
+                                    "slot_id": slot.slot_id,
+                                    "tier": slot.tier,
+                                    "app_id": tid
+                                }),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if !org_dirty && apps_to_stop.is_empty() && trial_apps_to_purge.is_empty() {
+                continue;
+            }
+
+            for (action, details) in new_audit_events {
+                let ev = org.record_audit(None, None, action, details, now_s);
+                if let Some(store) = &self.control_store {
+                    let _ = store.save_audit_event(&ev).await;
+                }
+            }
+            org.sync_paid_app_slots_counter(now_s);
+
+            for tid in &apps_to_stop {
+                report.closed_websockets +=
+                    self.ws_hub
+                        .close_tenant(tid, 4002, "app temporarily unavailable");
+                if let Some(mut t) = self.registry.get_tenant(tid) {
+                    if t.subscription_active {
+                        t.subscription_active = false;
+                        if let Some(store) = &self.control_store {
+                            let _ = store.save_tenant(&t).await;
+                        }
+                        self.registry.upsert_tenant(t);
+                    }
+                }
+            }
+
+            for tid in &trial_apps_to_purge {
+                report.closed_websockets +=
+                    self.ws_hub
+                        .close_tenant(tid, 4002, "app temporarily unavailable");
+                org.owned_tenants.retain(|x| x != tid);
+                if let Some(tenant) = self.registry.remove_tenant(tid) {
+                    report.purged_trial_apps += 1;
+                    // Drop runtime (releases GuardedDb handle; never touches user BYO S3 buckets!).
+                    self.tenant_runtimes.write().unwrap().remove(tid);
+                    for dom in tenant.domains.iter().chain(tenant.pending_domains.iter()) {
+                        self.cloudflare_saas.remove_record(dom);
+                        if let Some(store) = &self.control_store {
+                            let _ = store.release_domain_lock(dom, tid).await;
+                        }
+                    }
+                    if let Some(sha) = tenant.active_release_sha256.as_deref() {
+                        self.release_cache
+                            .lock()
+                            .unwrap()
+                            .pop(&(tid.clone(), sha.to_string()));
+                        let _ = self.artifacts.delete_release_dir(tid, sha).await;
+                    }
+                    if let Some(store) = &self.control_store {
+                        let _ = store.delete_tenant_atomic(tid, &org).await;
+                    }
+                }
+            }
+
+            if let Some(store) = &self.control_store {
+                let _ = store.save_account(&org).await;
+            }
+            self.accounts.upsert_account(org);
+        }
+
+        let (removed_tokens, removed_clients) = self.sweep_inactive_connections_at(now_s).await;
+        report.removed_inactive_tokens = removed_tokens;
+        report.removed_inactive_oauth_clients = removed_clients;
+
+        report
+    }
+
+    /// Background cleanup pass terminating and removing any MCP/API token, OAuth token,
+    /// fallback MCP session binding, or dynamically registered OAuth client inactive for
+    /// >= 3 months (`INACTIVE_CONNECTION_TTL_SECS`, 90 days).
+    /// Bumps DynamoDB `CONTROL#VERSION` ONLY when at least one expired record is removed.
+    pub async fn sweep_inactive_connections_at(&self, now_s: u64) -> (usize, usize) {
+        let mut ddb_removed_hashes = std::collections::HashSet::new();
+        let mut ddb_removed_clients = std::collections::HashSet::new();
+
+        if let Some(store) = &self.control_store {
+            if let Ok((_, _, hashes, clients)) =
+                store.purge_inactive_connections_and_clients(now_s).await
+            {
+                for h in hashes {
+                    self.accounts.remove_mcp_token(&h);
+                    self.oauth.unbind_mcp_session_by_token_sha256(&h);
+                    ddb_removed_hashes.insert(h);
+                }
+                for cid in clients {
+                    self.oauth.remove_client(&cid);
+                    ddb_removed_clients.insert(cid);
+                }
+            }
+        }
+
+        let local_removed_tokens = self.accounts.purge_inactive_mcp_tokens(now_s);
+        for tok in &local_removed_tokens {
+            self.oauth.unbind_mcp_session_by_token_sha256(&tok.token_sha256);
+            if !ddb_removed_hashes.contains(&tok.token_sha256) {
+                if let Some(store) = &self.control_store {
+                    let _ = store.delete_mcp_token(&tok.token_sha256).await;
+                }
+                ddb_removed_hashes.insert(tok.token_sha256.clone());
+            }
+        }
+
+        let local_removed_clients = self.oauth.purge_inactive_clients(now_s, |cid| {
+            self.accounts.has_active_tokens_for_client(cid, now_s)
+        });
+        for cli in &local_removed_clients {
+            if !ddb_removed_clients.contains(&cli.client_id) {
+                if let Some(store) = &self.control_store {
+                    let _ = store.delete_oauth_client(&cli.client_id).await;
+                }
+                ddb_removed_clients.insert(cli.client_id.clone());
+            }
+        }
+
+        self.oauth.prune_expired_transient(now_s);
+
+        (ddb_removed_hashes.len(), ddb_removed_clients.len())
+    }
+
     /// Registers a custom hostname for `rec` strictly in `PendingValidation` / `pending_domains`
-    /// after acquiring a global domain lock. Traffic is NEVER routed to `hostname` in `domain_index`
-    /// until `sync_custom_hostname_dcv_status` confirms BOTH Cloudflare status and SSL are `"active"`!
+    /// after verifying package custom-domain entitlement and acquiring a global domain lock.
+    /// Traffic is NEVER routed to `hostname` in `domain_index` until `sync_custom_hostname_dcv_status`
+    /// confirms BOTH Cloudflare status and SSL are `"active"`!
     pub async fn register_pending_custom_domain(
         &self,
         mut rec: TenantRecord,
@@ -781,6 +2336,10 @@ impl SolidDaemon {
         hostname: &str,
         method: DcvValidationMethod,
     ) -> std::result::Result<CustomHostnameRecord, (u16, String)> {
+        // Enforce package custom-domain allowance (TrialStarter = 0, Starter = 1, Pro = 1, Scale = 3)
+        // BEFORE acquiring any domain lock or creating a Cloudflare certificate!
+        self.check_custom_domain_entitlement(&rec, org_id, hostname, now_epoch_s())?;
+
         if let Err(e) = self
             .claim_domain_globally(hostname, &rec.tenant_id, Some(org_id), false)
             .await
@@ -1040,16 +2599,14 @@ impl SolidDaemon {
     }
 
     /// Computes the effective DB storage limit for `rec`, consulting the owning organisation's
-    /// shared `AccountRecord.prepaid_microcents` so org-owned apps properly unlock paid storage tiers
-    /// above the 10 MiB included allocation (SOLID-013).
+    /// assigned package slot (TrialStarter 10 MB hard cap, Starter 10 MB, Pro 50 MB, Scale 250 MB)
+    /// and shared `AccountRecord.prepaid_microcents` (SOLID-013).
     pub fn effective_db_storage_limit_for_tenant(&self, rec: &TenantRecord) -> u64 {
-        let org_prepaid = rec
+        let org = rec
             .owner_account_id
             .as_deref()
-            .and_then(|oid| self.accounts.get_account(oid))
-            .map(|a| a.prepaid_microcents)
-            .unwrap_or(0);
-        rec.effective_db_storage_limit_bytes_with_org(org_prepaid)
+            .and_then(|oid| self.accounts.get_account(oid));
+        rec.effective_db_storage_limit_bytes_with_account(org.as_ref(), now_epoch_s())
     }
 
     pub(crate) fn get_or_init_tenant_runtime(&self, rec: &TenantRecord) -> Arc<TenantRuntime> {
@@ -1129,6 +2686,12 @@ impl SolidDaemon {
             false,
         );
 
+        // Platform-exempt tenants (default: `solid-official`) skip synchronous DynamoDB CAS billing
+        // debits so burst public documentation/asset traffic never triggers 503 persistence contention.
+        if self.is_billing_exempt(&rec.tenant_id) {
+            return Ok(());
+        }
+
         let compute_cost = self
             .registry
             .authorize_and_charge_compute_with_org(
@@ -1186,6 +2749,8 @@ impl SolidDaemon {
                             self.registry.upsert_tenant(updated_tenant);
                         }
                         Ok(None) => {
+                            self.registry
+                                .refund_tenant_overage(&rec.tenant_id, compute_cost);
                             return Err((
                                 402,
                                 format!(
@@ -1195,8 +2760,15 @@ impl SolidDaemon {
                             ));
                         }
                         Err(e) => {
+                            self.registry
+                                .refund_tenant_overage(&rec.tenant_id, compute_cost);
                             let msg = e.to_string();
                             if msg.contains("insufficient") {
+                                if let Ok(Some(fresh)) =
+                                    store.load_tenant_consistent(&rec.tenant_id).await
+                                {
+                                    self.registry.upsert_tenant(fresh);
+                                }
                                 return Err((402, format!("payment required: {msg}")));
                             }
                             tracing::error!(
@@ -1299,14 +2871,23 @@ impl SolidDaemon {
                             self.registry.upsert_tenant(t);
                         }
                         Ok(None) => {
+                            self.registry
+                                .refund_tenant_overage(&rec.tenant_id, storage_cost);
                             return Err((
                                 402,
                                 format!("payment required: tenant '{}' not found", rec.tenant_id),
                             ));
                         }
                         Err(e) => {
+                            self.registry
+                                .refund_tenant_overage(&rec.tenant_id, storage_cost);
                             let msg = e.to_string();
                             if msg.contains("insufficient") {
+                                if let Ok(Some(fresh)) =
+                                    store.load_tenant_consistent(&rec.tenant_id).await
+                                {
+                                    self.registry.upsert_tenant(fresh);
+                                }
                                 return Err((402, format!("payment required: {msg}")));
                             }
                             return Err((503, "temporary billing persistence error".to_string()));
@@ -1701,6 +3282,10 @@ impl SolidDaemon {
             }
             Err(e) => Err(e),
         };
+        let accept_hdr = guest_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("accept"))
+            .map(|(_, v)| v.as_str());
         match invoke_res {
             Ok(mut guest_resp) => {
                 let io_bytes = body.len().saturating_add(guest_resp.body.len());
@@ -1708,6 +3293,17 @@ impl SolidDaemon {
                     .record_db_metering(rec, rt, guest_resp.fuel_consumed, io_bytes, quotas)
                     .await
                 {
+                    if status == 402 {
+                        let kind = self.classify_metering_402_kind(rec, &msg, now_epoch_s());
+                        let validated_host =
+                            error_page::resolve_validated_tenant_host(&rec.domains, host);
+                        return error_page::build_unavailable_response(
+                            kind,
+                            &validated_host,
+                            method,
+                            accept_hdr,
+                        );
+                    }
                     return json_resp(status, &serde_json::json!({"error": msg}).to_string());
                 }
                 if is_head {
@@ -2882,6 +4478,32 @@ impl SolidDaemon {
         .await
     }
 
+    fn classify_metering_402_kind(
+        &self,
+        rec: &TenantRecord,
+        msg: &str,
+        now_s: u64,
+    ) -> error_page::PublicUnavailableKind {
+        use error_page::{PublicUnavailableKind, UsageLimitSubtype};
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("storage") {
+            return PublicUnavailableKind::UsageLimitReached(UsageLimitSubtype::StorageLimit);
+        }
+        if lower.contains("hardstop") || lower.contains("payg") || lower.contains("no longer active") {
+            return PublicUnavailableKind::NoActivePlan;
+        }
+        let retry_after_secs = rec
+            .owner_account_id
+            .as_deref()
+            .and_then(|oid| self.accounts.get_account(oid))
+            .and_then(|org| org.slot_for_tenant(&rec.tenant_id).cloned())
+            .and_then(|slot| slot.next_period_reset_epoch_s(now_s))
+            .map(|r| r.saturating_sub(now_s));
+        PublicUnavailableKind::UsageLimitReached(UsageLimitSubtype::MonthlyAllowance {
+            retry_after_secs,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_tenant_record(
         &self,
@@ -2900,11 +4522,22 @@ impl SolidDaemon {
             return json_resp(404, r#"{"error":"not found"}"#);
         }
 
-        // Zero free tier: must be paid up front.
-        if let Err(BillingError::PaymentRequired(msg)) =
-            self.registry.authorize_paid_execution(&rec.tenant_id)
+        // Check app availability BEFORE calling `load_cached_release` or instantiating Wasm
+        // (zero Wasm invocation, zero fuel consumed; returns neutral public HTTP 503!).
+        let now_s = now_epoch_s();
+        let accept_hdr = incoming_headers.get("accept").and_then(|v| v.to_str().ok());
+        if let AppAvailability::Unavailable { public_kind, .. } =
+            self.evaluate_app_availability(&rec, Some(host), now_s)
         {
-            return json_resp(402, &serde_json::json!({"error": msg}).to_string());
+            let validated_host = error_page::resolve_validated_tenant_host(&rec.domains, host);
+            return error_page::build_unavailable_response_at(
+                public_kind,
+                &validated_host,
+                method,
+                accept_hdr,
+                now_s,
+                None,
+            );
         }
 
         let rt = self.get_or_init_tenant_runtime(&rec);
@@ -3170,6 +4803,17 @@ impl SolidDaemon {
                         .record_db_metering(&rec, &rt, fuel, io_bytes, &quotas)
                         .await
                     {
+                        if status == 402 {
+                            let kind = self.classify_metering_402_kind(&rec, &msg, now_epoch_s());
+                            let validated_host =
+                                error_page::resolve_validated_tenant_host(&rec.domains, host);
+                            return error_page::build_unavailable_response(
+                                kind,
+                                &validated_host,
+                                method,
+                                accept_hdr,
+                            );
+                        }
                         return json_resp(status, &serde_json::json!({"error": msg}).to_string());
                     }
                     rt.debug_hub.emit(
@@ -3226,6 +4870,39 @@ impl SolidDaemon {
                 }
                 daemon_flush.sync_tenants_from_control_plane().await;
                 daemon_flush.sync_ws_mesh_peers(mesh_url_bg.as_deref()).await;
+            }
+        });
+
+        // Background trial & package slot expiry/grace/cleanup sweeper (every 60 seconds).
+        let daemon_sweep = self.clone();
+        tokio::spawn(async move {
+            let period = Duration::from_secs(60);
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            loop {
+                interval.tick().await;
+                if daemon_sweep.is_draining() {
+                    break;
+                }
+                let rep = daemon_sweep
+                    .sweep_expired_slots_and_trials_at(now_epoch_s())
+                    .await;
+                if rep.moved_to_grace > 0
+                    || rep.expired_slots > 0
+                    || rep.purged_trial_apps > 0
+                    || rep.removed_inactive_tokens > 0
+                    || rep.removed_inactive_oauth_clients > 0
+                {
+                    tracing::info!(
+                        moved_to_grace = rep.moved_to_grace,
+                        expired_slots = rep.expired_slots,
+                        purged_trial_apps = rep.purged_trial_apps,
+                        closed_websockets = rep.closed_websockets,
+                        removed_inactive_tokens = rep.removed_inactive_tokens,
+                        removed_inactive_oauth_clients = rep.removed_inactive_oauth_clients,
+                        "completed trial, package & inactivity expiry sweep"
+                    );
+                }
             }
         });
 
@@ -3802,8 +5479,10 @@ impl SolidDaemon {
             let Ok(body) = api::collect_body_bounded(req.into_body(), max_bytes).await else {
                 return json_resp(413, r#"{"error":"request payload too large"}"#);
             };
-            if let Some(resp) =
-                api::maybe_handle_platform_route(self, &method, &path, &headers, body).await
+            if let Some(resp) = api::maybe_handle_platform_route_with_ip(
+                self, &method, &path, &headers, body, client_ip,
+            )
+            .await
             {
                 return resp;
             }
@@ -5362,6 +7041,7 @@ mod tests {
             owned_tenants: vec!["app_demo_1234".into()],
             env_vars: Default::default(),
             created_at_epoch_s: 1,
+            ..AccountRecord::default()
         };
         daemon.accounts.upsert_account(org.clone());
 
@@ -5399,16 +7079,8 @@ mod tests {
             ..TenantRecord::default()
         });
 
-        let dev_ctx = solid_hosted_common::AuthContext {
-            org: org.clone(),
-            user: dev_user,
-            scopes: None,
-        };
-        let viewer_ctx = solid_hosted_common::AuthContext {
-            org,
-            user: viewer_user,
-            scopes: None,
-        };
+        let dev_ctx = solid_hosted_common::AuthContext::from_session(org.clone(), dev_user);
+        let viewer_ctx = solid_hosted_common::AuthContext::from_session(org, viewer_user);
 
         // Viewer is denied by RBAC.
         let req_body = serde_json::json!({
@@ -5669,6 +7341,7 @@ mod tests {
             env_vars: std::collections::BTreeMap::new(),
             stripe_customer_id: None,
             created_at_epoch_s: 1,
+            ..AccountRecord::default()
         };
         let user = OrgUser {
             user_id: "usr_owner1".into(),

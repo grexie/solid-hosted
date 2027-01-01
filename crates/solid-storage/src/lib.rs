@@ -36,11 +36,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_OBJECT_BYTES: usize = 32 * 1024 * 1024; // 32 MiB per file cap
+pub const MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per file cap (supports 17-32+ MiB CLI download tarballs)
 const MAX_S3_WIRE_RESPONSE_BYTES: usize = MAX_OBJECT_BYTES + 2 * 1024 * 1024;
 const MAX_OPEN_HANDLES: usize = 128; // SOLID-020: cap concurrent open handles per S3VirtualFs
-const MAX_TOTAL_HANDLE_BYTES: usize = 64 * 1024 * 1024; // SOLID-020: 64 MiB cumulative open-handle RAM cap
-const RO_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per read-only mount cache
+pub const MAX_TOTAL_HANDLE_BYTES: usize = 128 * 1024 * 1024; // SOLID-020: 128 MiB cumulative open-handle RAM cap
+pub const RO_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024; // 128 MiB per read-only mount cache
 const RO_CACHE_TTL: Duration = Duration::from_secs(60);
 const RO_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(15);
 const MAX_CACHED_BACKENDS: usize = 256;
@@ -1492,6 +1492,7 @@ mod tests {
                                 env_vars: BTreeMap::new(),
                                 stripe_customer_id: None,
                                 created_at_epoch_s: 1,
+                                ..AccountRecord::default()
                             });
                         }
                         Err(actual) => cur = actual,
@@ -1512,6 +1513,7 @@ mod tests {
             env_vars: BTreeMap::new(),
             stripe_customer_id: None,
             created_at_epoch_s: 1,
+            ..AccountRecord::default()
         });
         reg.upsert_tenant(TenantRecord {
             tenant_id: "t_s3".into(),

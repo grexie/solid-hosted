@@ -16,7 +16,7 @@ Parameters:
     Description: Comma-separated list of at least two private NAT-backed subnet IDs across availability zones for ECS tasks (AssignPublicIp DISABLED).
   DaemonImageUri:
     Type: String
-    Default: 013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-daemon@sha256:1f215096484c9a2a0dd82a5a15372651b62b9a653c7838c9be9597a1a788abe8
+    Default: 013969385921.dkr.ecr.eu-west-1.amazonaws.com/solid-hosted/solid-daemon@sha256:47c9bd5d4b9b256e4c9d94eff43cacefa4195ab3368f2da23fc7473b381d0c5e
     AllowedPattern: '^.+@sha256:[0-9a-f]{64}$'
     ConstraintDescription: Must be a digest-qualified container image URI (<repo>@sha256:<64-hex>).
     Description: Digest-qualified container image URI for solid-daemon (ARM64).
@@ -75,6 +75,55 @@ Parameters:
     Default: UNSET
     MinLength: 1
     Description: Stripe webhook signing secret (use UNSET sentinel when Stripe webhooks are not yet configured).
+  BillingExemptTenants:
+    Type: String
+    Default: solid-official
+    Description: Comma-separated tenant IDs exempt from per-request synchronous DynamoDB CAS billing debits (e.g. platform docs site solid-official).
+  TrialDurationDays:
+    Type: Number
+    Default: 40
+    Description: Length of the automatic free Starter trial in days from account sign-up.
+  TrialGraceDays:
+    Type: Number
+    Default: 7
+    Description: Post-expiry grace retention window in days before expired trial apps are purged.
+  TrialRequireCard:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Whether to require a payment card before granting the automatic Starter trial.
+  TrialMaxActiveGlobal:
+    Type: Number
+    Default: 10000
+    Description: Global ceiling on concurrently active automatic free trial slots.
+  TrialMaxSignupsPerIpDay:
+    Type: Number
+    Default: 5
+    Description: Maximum new trial-eligible organisation sign-ups per source IP per UTC day.
+  StripePriceStarterAnnual:
+    Type: String
+    Default: price_0Ut29DITbGmBssBWBeX1TBRv
+    Description: Stripe Price ID for Starter Annual ($10/year per app slot; prod_VursO42i17fWwb).
+  StripePriceStarterMonthly:
+    Type: String
+    Default: price_0Ut29EITbGmBssBWHQSpc9y6
+    Description: Stripe Price ID for Starter Monthly ($1/month per app slot; prod_VursO42i17fWwb).
+  StripePriceProAnnual:
+    Type: String
+    Default: price_0Ut29EITbGmBssBW8J6JAeDo
+    Description: Stripe Price ID for Pro Annual ($30/year per app slot; prod_Vurszi3sfEhs9p).
+  StripePriceProMonthly:
+    Type: String
+    Default: price_0Ut29FITbGmBssBWk2kBM1B8
+    Description: Stripe Price ID for Pro Monthly ($3/month per app slot; prod_Vurszi3sfEhs9p).
+  StripePriceScaleAnnual:
+    Type: String
+    Default: price_0Ut29FITbGmBssBWuCuMz7MA
+    Description: Stripe Price ID for Scale Annual ($100/year per app slot; prod_Vurs5AAY7EhpLs).
+  StripePriceScaleMonthly:
+    Type: String
+    Default: price_0Ut29GITbGmBssBWuxp6gsW9
+    Description: Stripe Price ID for Scale Monthly ($10/month per app slot; prod_Vurs5AAY7EhpLs).
   SecretsEncryptionKey:
     Type: String
     NoEcho: true
@@ -846,6 +895,30 @@ Resources:
               Value: !Sub 'https://${CloudflareFallbackOrigin}'
             - Name: SOLID_PLAYGROUND_ALLOWLIST
               Value: solid-official
+            - Name: SOLID_BILLING_EXEMPT_TENANTS
+              Value: !Ref BillingExemptTenants
+            - Name: SOLID_TRIAL_DURATION_DAYS
+              Value: !Ref TrialDurationDays
+            - Name: SOLID_TRIAL_GRACE_DAYS
+              Value: !Ref TrialGraceDays
+            - Name: SOLID_TRIAL_REQUIRE_CARD
+              Value: !Ref TrialRequireCard
+            - Name: SOLID_TRIAL_MAX_ACTIVE_GLOBAL
+              Value: !Ref TrialMaxActiveGlobal
+            - Name: SOLID_TRIAL_MAX_SIGNUPS_PER_IP_DAY
+              Value: !Ref TrialMaxSignupsPerIpDay
+            - Name: STRIPE_PRICE_STARTER_ANNUAL
+              Value: !Ref StripePriceStarterAnnual
+            - Name: STRIPE_PRICE_STARTER_MONTHLY
+              Value: !Ref StripePriceStarterMonthly
+            - Name: STRIPE_PRICE_PRO_ANNUAL
+              Value: !Ref StripePriceProAnnual
+            - Name: STRIPE_PRICE_PRO_MONTHLY
+              Value: !Ref StripePriceProMonthly
+            - Name: STRIPE_PRICE_SCALE_ANNUAL
+              Value: !Ref StripePriceScaleAnnual
+            - Name: STRIPE_PRICE_SCALE_MONTHLY
+              Value: !Ref StripePriceScaleMonthly
             - Name: POOLING_MAX_INSTANCES
               Value: '32'
           Secrets:

@@ -275,8 +275,18 @@ pub async fn prepare_stack_deploy(
     if !ctx.user.role.can_deploy_and_edit_apps() {
         bail!("forbidden: Developer, Manager, or Owner role required to deploy stacks");
     }
+    if ctx.trial_scoped {
+        if let Some(bound_app) = &ctx.bound_app_id {
+            bail!(
+                "forbidden: this trial-scoped agent credential is restricted to app '{bound_app}' and cannot deploy additional stack services"
+            );
+        }
+    }
 
     let mut manifest = SolidStackManifest::from_yaml_str(&req.stack_yaml)?;
+    if ctx.trial_scoped && manifest.services.len() > 1 {
+        bail!("forbidden: a trial-scoped agent credential can deploy at most 1 service");
+    }
     if let Some(explicit_name) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         manifest.name = Some(explicit_name.to_string());
     }
@@ -403,8 +413,13 @@ pub async fn prepare_stack_deploy(
             );
         }
 
-        // SOLID-001: Validate declared custom domains early (fail closed on reserved platform
-        // domains or cross-tenant domain collisions before staging any artifacts!).
+        // SOLID-001 + Custom-domain package entitlement check BEFORE staging any artifacts:
+        let now_check = now_epoch_s();
+        let org_latest = daemon
+            .accounts
+            .get_account(&ctx.org.account_id)
+            .unwrap_or_else(|| ctx.org.clone());
+        let mut clean_custom_domains: Vec<String> = Vec::new();
         for cd in &svc_spec.domains {
             let clean = cd.trim().trim_end_matches('.').to_ascii_lowercase();
             if clean.is_empty() {
@@ -426,6 +441,61 @@ pub async fn prepare_stack_deploy(
                 if cf_rec.tenant_id != tenant_id {
                     bail!(
                         "conflict: custom domain '{clean}' on service '{svc_name}' is already registered to another app"
+                    );
+                }
+            }
+            if !clean_custom_domains.contains(&clean) {
+                clean_custom_domains.push(clean);
+            }
+        }
+        if !clean_custom_domains.is_empty() {
+            if let Some(ref existing_t) = existing_tenant {
+                for clean in &clean_custom_domains {
+                    daemon
+                        .check_custom_domain_entitlement(
+                            existing_t,
+                            &ctx.org.account_id,
+                            clean,
+                            now_check,
+                        )
+                        .map_err(|(_, msg)| anyhow::anyhow!(msg))?;
+                }
+                if let Some(slot) = org_latest.slot_for_tenant(&existing_t.tenant_id) {
+                    let max_d = slot.tier.allowance().max_custom_domains as usize;
+                    if clean_custom_domains.len() > max_d {
+                        bail!(
+                            "Your {} package allows up to {max_d} custom domain(s) per app (service '{svc_name}' declared {}).",
+                            slot.tier.allowance().display_name,
+                            clean_custom_domains.len()
+                        );
+                    }
+                }
+            } else {
+                // Prospective new service: determine the slot tier it would receive.
+                let next_slot_tier = org_latest
+                    .find_unassigned_active_slot_id(now_check, None)
+                    .and_then(|sid| org_latest.slot_by_id(&sid).map(|s| s.tier));
+                let allowed_max = match next_slot_tier {
+                    Some(solid_hosted_common::PackageTier::TrialStarter) => {
+                        bail!(
+                            "Trial apps use only the default *.grexie.dev subdomain. Move this app to a paid Starter, Pro or Scale package to unlock custom domains."
+                        );
+                    }
+                    Some(paid_tier) => paid_tier.allowance().max_custom_domains as usize,
+                    None if org_latest.unmodeled_legacy_base_slots(now_check) > 0 => 1,
+                    None if org_latest.allows_payg_fallback() && org_latest.prepaid_microcents > 0 => {
+                        usize::MAX
+                    }
+                    None => {
+                        bail!(
+                            "Custom domains require an active paid Starter, Pro or Scale package (or Pay-As-You-Go credits)."
+                        );
+                    }
+                };
+                if clean_custom_domains.len() > allowed_max {
+                    bail!(
+                        "Service '{svc_name}' declares {} custom domains, exceeding the limit of {allowed_max} per app for your available package.",
+                        clean_custom_domains.len()
                     );
                 }
             }
@@ -907,6 +977,18 @@ pub async fn commit_stack_tx(
                 AccountRecord,
                 Vec<(String, String)>,
             )> = async {
+                // Release slots of removed services BEFORE assigning slots to new services so a
+                // stack rename/service replacement reuses freed slots cleanly!
+                for removed_tid in &tx.removed_tenant_ids {
+                    new_account.owned_tenants.retain(|t| t != removed_tid);
+                    new_account.unassign_tenant_slot(removed_tid);
+                    if let Some(old_t) = daemon.registry.get_tenant(removed_tid) {
+                        if let Some(sha) = old_t.active_release_sha256 {
+                            superseded_releases.push((removed_tid.clone(), sha));
+                        }
+                    }
+                }
+
                 for (svc_name, plan) in &tx.service_plans {
                     let active_sha = plan
                         .staged
@@ -919,6 +1001,55 @@ pub async fn commit_stack_tx(
                     {
                         if old_sha != new_sha {
                             superseded_releases.push((plan.tenant_id.clone(), old_sha.clone()));
+                        }
+                    }
+
+                    // Ensure owned_tenants contains tenant_id and assign an active package slot if available.
+                    if !new_account.owned_tenants.iter().any(|t| t == &plan.tenant_id) {
+                        new_account.owned_tenants.push(plan.tenant_id.clone());
+                    }
+                    let assigned_slot = if let Some(s) = new_account.slot_for_tenant(&plan.tenant_id) {
+                        Some(s.clone())
+                    } else if let Some(sid) = new_account.find_unassigned_active_slot_id(now, None) {
+                        if let Some(slot) = new_account.slot_by_id_mut(&sid) {
+                            slot.assigned_tenant_id = Some(plan.tenant_id.clone());
+                            Some(slot.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    // Re-verify custom-domain entitlement for the assigned slot BEFORE claiming DOMAIN# or CF certs!
+                    if !plan.custom_domains.is_empty() {
+                        let clean_cds: Vec<String> = plan
+                            .custom_domains
+                            .iter()
+                            .map(|c| c.trim().trim_end_matches('.').to_ascii_lowercase())
+                            .filter(|c| !c.is_empty())
+                            .collect();
+                        if !clean_cds.is_empty() {
+                            if let Some(ref slot) = assigned_slot {
+                                if slot.tier == solid_hosted_common::PackageTier::TrialStarter {
+                                    bail!(
+                                        "Trial apps use only the default *.grexie.dev subdomain. Move this app to a paid Starter, Pro or Scale package to unlock custom domains."
+                                    );
+                                }
+                                let max_d = slot.tier.allowance().max_custom_domains as usize;
+                                if clean_cds.len() > max_d {
+                                    bail!(
+                                        "Your {} package allows up to {max_d} custom domain(s) per app.",
+                                        slot.tier.allowance().display_name
+                                    );
+                                }
+                            } else if !new_account.is_tenant_covered_by_legacy_base(&plan.tenant_id, now)
+                                && !(new_account.allows_payg_fallback() && new_account.prepaid_microcents > 0)
+                            {
+                                bail!(
+                                    "Custom domains require an active paid Starter, Pro or Scale package (or Pay-As-You-Go credits)."
+                                );
+                            }
                         }
                     }
 
@@ -1049,11 +1180,23 @@ pub async fn commit_stack_tx(
                         stack_hostname: Some(plan.hostname.clone()),
                         stack_networks: plan.networks.clone(),
                         stack_volumes: plan.volumes.clone(),
+                        assigned_slot_id: assigned_slot.as_ref().map(|s| s.slot_id.clone()),
+                        assigned_package_tier: assigned_slot.as_ref().map(|s| s.tier),
+                        period_start_epoch_s: existing_tenant
+                            .as_ref()
+                            .map(|t| t.period_start_epoch_s)
+                            .filter(|&ts| ts > 0)
+                            .unwrap_or(now),
+                        app_period_covered_fuel: existing_tenant
+                            .as_ref()
+                            .map(|t| t.app_period_covered_fuel)
+                            .unwrap_or(0),
+                        app_period_covered_egress: existing_tenant
+                            .as_ref()
+                            .map(|t| t.app_period_covered_egress)
+                            .unwrap_or(0),
                     };
 
-                    if !new_account.owned_tenants.iter().any(|t| t == &plan.tenant_id) {
-                        new_account.owned_tenants.push(plan.tenant_id.clone());
-                    }
                     new_tenants.push(tenant);
 
                     stack_services.insert(
@@ -1071,16 +1214,6 @@ pub async fn commit_stack_tx(
                             allow_egress_tunnel: plan.allow_egress_tunnel,
                         },
                     );
-                }
-
-                // Detach removed services from account and schedule their release dirs for cleanup.
-                for removed_tid in &tx.removed_tenant_ids {
-                    new_account.owned_tenants.retain(|t| t != removed_tid);
-                    if let Some(old_t) = daemon.registry.get_tenant(removed_tid) {
-                        if let Some(sha) = old_t.active_release_sha256 {
-                            superseded_releases.push((removed_tid.clone(), sha));
-                        }
-                    }
                 }
 
                 let new_stack = StackRecord {
@@ -1320,6 +1453,7 @@ pub async fn delete_stack_atomic(
     let mut releases_to_delete = Vec::new();
     for tid in &tenant_ids {
         new_account.owned_tenants.retain(|t| t != tid);
+        new_account.unassign_tenant_slot(tid);
         if let Some(t) = daemon.registry.get_tenant(tid) {
             if let Some(sha) = t.active_release_sha256 {
                 releases_to_delete.push((tid.clone(), sha));

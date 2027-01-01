@@ -1,0 +1,931 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Build and run your first Solid app in 5 minutes | Solid</title>
+  <meta name="description" content="5-minute developer quickstart for Solid: give an AI agent a ready-made prompt or build a working app locally in any of 22 languages plus Grexie Pages, then self-host with Docker or deploy to your automatic 40-day Solid Hosted Starter trial." />
+  <link rel="canonical" href="https://solid.grexie.com/quickstart" />
+  <link rel="alternate" type="application/rss+xml" title="Solid Blog" href="https://solid.grexie.com/blog/rss.xml" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d" />
+  <meta property="og:type" content="website" />
+  <meta property="og:locale" content="en_GB" />
+  <meta property="og:site_name" content="Solid" />
+  <meta property="og:url" content="https://solid.grexie.com/quickstart" />
+  <meta property="og:title" content="Build and run your first Solid app in 5 minutes | Solid" />
+  <meta property="og:description" content="Choose from 22 languages plus Grexie Pages. Use the AI agent prompt with one-click MCP Passkey sign-up or follow the hands-on guide to Docker or Solid Hosted." />
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Build and run your first Solid app in 5 minutes | Solid" />
+  <meta name="twitter:description" content="Build and run a portable WASI Preview 2 app in 22 languages plus Grexie Pages, then self-host with Docker or deploy on Solid Hosted." />
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
+  <link rel="stylesheet" href="/styles.css?v=20261224" />
+  <link rel="stylesheet" href="/hosted.css?v=20270101a" />
+  <link rel="stylesheet" href="/quickstart/quickstart.css?v=20270101" />
+  <meta name="posthog-token" content="phc_tSF2nrSdG2W2uPfxxtgde7UYxqQZSD6PSs4MvJdoETLx" />
+  <meta name="posthog-host" content="https://p.grexie.com" />
+  <meta name="posthog-ui-host" content="https://us.posthog.com" />
+  <meta name="posthog-app" content="solid-hosted" />
+  <script src="/console-guard.js"></script>
+  <script src="/posthog.js?v=20261231" defer></script>
+  <script src="/quickstart/quickstart.js?v=20270101" defer></script>
+</head>
+<body class="qs-page">
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24" />
+        <span>Solid Hosted</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a class="active" href="/quickstart" aria-current="page">Quickstart</a>
+        <a href="/#pricing">Pricing</a>
+        <a href="/runtime/">Solid Runtime</a>
+        <a href="/langs/">Languages</a>
+        <a href="/blog/">Blog</a>
+        <a class="nav-cta" href="/console/">Sign in with Passkey</a>
+      </nav>
+    </div>
+  </header>
+
+  <section class="qs-hero">
+    <div class="qs-container">
+      <div class="qs-hero-inner">
+        <div class="qs-kicker">5-minute developer quickstart</div>
+        <h1>Build and run your first Solid app in 5 minutes</h1>
+        <p class="qs-intro">
+          Solid compiles your code into a portable, metered WASI Preview 2 (<code>.solid</code>) component that runs identically on your laptop, inside a minimal Docker container, or on Solid Hosted. Either give a ready-made prompt to your AI agent or follow the hands-on steps below in any of <strong>22 languages plus Grexie Pages</strong>. Every command is ready to copy.
+        </p>
+        <ul class="qs-badges" aria-label="Quickstart environment and timings">
+          <li>Solid CLI v0.9</li>
+          <li>22 languages + Grexie Pages</li>
+          <li>About 5 min locally (prebuilt CLI)</li>
+          <li>Docker ending: ~3–5 min · Solid Hosted ending: ~2 min</li>
+          <li>40-day free Starter trial (no card)</li>
+        </ul>
+        <p class="qs-prereq">
+          <strong>Before you start:</strong> macOS (Apple silicon) or Linux (arm64 or x86_64) with <code>curl</code> (Windows via WSL or Docker); Docker with Compose for the self-hosted path only; a Passkey-capable device for the Solid Hosted path only. Building the CLI from source or pulling Docker base images for the first time takes a few minutes longer.
+        </p>
+        <div class="qs-hero-actions">
+          <a class="qs-btn qs-btn-primary" href="#choose-route">Get started</a>
+          <a class="qs-btn qs-btn-secondary" href="https://github.com/grexie/solid" target="_blank" rel="noopener noreferrer">View on GitHub</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Language selector + Initial AI Agent vs Hands-On split -->
+  <section class="qs-setup-band" id="choose-route" aria-label="Language and starting route">
+    <div class="qs-lang-bar">
+      <div class="qs-lang-controls">
+        <div class="qs-field">
+          <label for="qs-lang-select">Choose your language</label>
+          <select id="qs-lang-select" class="qs-select" aria-label="Choose your language">
+            <optgroup label="22 Languages">
+              <option value="typescript" selected>TypeScript</option>
+              <option value="rust">Rust</option>
+              <option value="go">Go</option>
+              <option value="c">C</option>
+              <option value="cpp">C++</option>
+              <option value="java">Java</option>
+              <option value="python">Python</option>
+              <option value="fortran">Fortran</option>
+              <option value="haskell">Haskell</option>
+              <option value="ruby">Ruby</option>
+              <option value="swift">Swift</option>
+              <option value="cs">C#</option>
+              <option value="vb">Visual Basic</option>
+              <option value="apl">APL — HTTP via wrapper</option>
+              <option value="cobol">COBOL</option>
+              <option value="kotlin">Kotlin</option>
+              <option value="zig">Zig</option>
+              <option value="erlang">Erlang</option>
+              <option value="lua">Lua</option>
+              <option value="pascal">Pascal</option>
+              <option value="ada">Ada</option>
+              <option value="prolog">Prolog — HTTP via wrapper</option>
+            </optgroup>
+            <optgroup label="Site Generator">
+              <option value="pages">Grexie Pages</option>
+            </optgroup>
+          </select>
+        </div>
+        <div class="qs-field" style="max-width:240px">
+          <label for="qs-lang-filter">Filter languages</label>
+          <input id="qs-lang-filter" class="qs-input" type="search" placeholder="Search 22 languages + Pages…" autocomplete="off" />
+        </div>
+      </div>
+      <div class="qs-lang-meta">
+        <span class="qs-lang-flag" id="qs-lang-flag">--typescript</span>
+        <a id="qs-lang-spec-link" href="/langs/typescript/">TypeScript specification &rarr;</a>
+      </div>
+    </div>
+
+    <div id="qs-wrapper-callout" class="qs-callout qs-callout-warn qs-hidden" role="note"></div>
+    <div id="qs-lang-notice" class="qs-lang-notice qs-hidden" role="status" aria-live="polite"></div>
+
+    <!-- Two equally prominent starting panels -->
+    <div class="qs-start-grid">
+      <article class="qs-start-card" id="qs-start-agent">
+        <span class="qs-card-kicker">Fastest with an AI coding agent</span>
+        <h2>Don&rsquo;t want to code? Give your AI agent this prompt</h2>
+        <p>Copy this prompt into Cursor, Claude Code, Antigravity, or VS Code. It updates automatically for your selected language and ending.</p>
+
+        <div class="qs-ending-toggle" role="group" aria-label="Choose deployment ending for AI agent prompt">
+          <button type="button" class="qs-ending-btn is-active" data-agent-ending="hosted" aria-pressed="true">Solid Hosted (40-day free trial)</button>
+          <button type="button" class="qs-ending-btn" data-agent-ending="docker" aria-pressed="false">Self-host with Docker</button>
+        </div>
+
+        <div class="qs-code-wrap" style="margin:0">
+          <div class="qs-code-bar">
+            <span class="qs-code-label">AI agent prompt (ready to paste)</span>
+            <div class="qs-code-actions">
+              <button class="qs-copy-btn" type="button" data-copy-target="qs-agent-prompt-text" data-copy-step="agent-prompt" data-copy-block="initial_agent_prompt">Copy</button>
+            </div>
+          </div>
+          <pre class="qs-wrap-pre"><code id="qs-agent-prompt-text">Connect the Solid Hosted MCP server at https://solid.grexie.com/mcp, using https://solid.grexie.com/skill/hosted/SKILL.md for instructions. Use the one-click Passkey sign-up for Solid Hosted; every new account automatically includes one free Starter package slot for 40 days from sign-up, with no credit card required (using the default *.grexie.dev subdomain during the trial). Then build a small TypeScript "hello" HTTP app using the quickstart files at https://solid.grexie.com/quickstart/typescript.zip and https://solid.grexie.com/langs/typescript, compile it with Solid, and deploy it to Solid Hosted. Check that the app responds correctly, and give me the live URL and the date my trial ends, which is 40 days after sign-up. Explain that after the trial I can choose a paid Starter package ($10/year or $1/month per app), Pro package ($30/year or $3/month per app), or Scale package ($100/year or $10/month per app) to keep the app running and unlock custom domains, but do not buy anything without my approval.</code></pre>
+        </div>
+
+        <div class="qs-mcp-bar" aria-label="Connect Solid Hosted MCP server">
+          <a class="qs-btn qs-btn-primary qs-btn-sm" href="cursor://anysphere.cursor-deeplink/mcp/install?name=solid-hosted&amp;config=eyJ1cmwiOiJodHRwczovL3NvbGlkLmdyZXhpZS5jb20vbWNwIn0=">Add to Cursor</a>
+          <a class="qs-btn qs-btn-secondary qs-btn-sm" href="vscode:mcp/install?%7B%22name%22%3A%22solid-hosted%22%2C%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fsolid.grexie.com%2Fmcp%22%7D">Add to VS Code</a>
+          <button class="qs-btn qs-btn-secondary qs-btn-sm" type="button" data-copy-target="qs-claude-mcp-cmd" data-copy-step="agent-prompt" data-copy-block="claude_mcp_cmd">Copy Claude Code cmd</button>
+          <button class="qs-btn qs-btn-secondary qs-btn-sm" type="button" data-copy-target="qs-agy-mcp-json" data-copy-step="agent-prompt" data-copy-block="antigravity_mcp_json">Copy Antigravity config</button>
+        </div>
+        <span class="qs-mcp-note">
+          One Passkey prompt creates your account, starts your free 40-day Starter trial (no card), and connects <code>https://solid.grexie.com/mcp</code> via OAuth 2.1 + PKCE — zero manual token copying.
+        </span>
+        <div class="qs-hidden">
+          <code id="qs-claude-mcp-cmd">claude mcp add --transport http solid-hosted https://solid.grexie.com/mcp</code>
+          <code id="qs-agy-mcp-json">{
+  "mcpServers": {
+    "solid-hosted": {
+      "serverUrl": "https://solid.grexie.com/mcp"
+    }
+  }
+}</code>
+        </div>
+
+        <div style="margin-top:auto">
+          <button class="qs-btn qs-btn-dark qs-btn-sm" type="button" id="qs-btn-start-agent">Follow 2-step agent checklist</button>
+        </div>
+      </article>
+
+      <article class="qs-start-card" id="qs-start-hands-on">
+        <span class="qs-card-kicker">Step-by-step in your terminal</span>
+        <h2>Build it yourself</h2>
+        <p>Install the Solid CLI, download a minimal project in your chosen language, compile it to a portable <code>.solid</code> HTTP component, and test it locally in 5 steps.</p>
+        <p>After step 5, choose where to run it live:</p>
+        <ul style="margin:0;padding-left:18px;font-size:14px;color:var(--qs-ink-2)">
+          <li><strong>Self-host with Docker</strong> (4 extra steps): ahead-of-time <code>.cwasm</code> precompilation, Ed25519 signing, multi-arch image, Docker Compose, optional Caddy HTTPS.</li>
+          <li><strong>Solid Hosted</strong> (3 extra steps): Passkey account with automatic 40-day Starter trial (no card), instant <code>https://&lt;slug&gt;.grexie.dev</code> deployment.</li>
+        </ul>
+        <div style="margin-top:auto">
+          <button class="qs-btn qs-btn-primary" type="button" id="qs-btn-start-hands-on">Start hands-on quickstart</button>
+        </div>
+      </article>
+    </div>
+
+    <div id="qs-route-banner" class="qs-route-banner qs-hidden">
+      <span id="qs-route-banner-text">Showing the hands-on guide.</span>
+      <button type="button" class="qs-route-switch" id="qs-route-switch">Switch route</button>
+    </div>
+  </section>
+
+  <!-- Mobile sticky progress bar (< 960px) -->
+  <div class="qs-mobile-bar" aria-label="Quickstart progress">
+    <span class="qs-mobile-count" id="qs-mobile-count">0 / 5 core done</span>
+    <div class="qs-mobile-track" aria-hidden="true">
+      <div class="qs-mobile-fill" id="qs-mobile-fill"></div>
+    </div>
+    <a class="qs-mobile-jump" id="qs-mobile-jump" href="#step-5">Finish</a>
+  </div>
+
+  <main class="qs-shell">
+    <!-- Sticky left progress sidebar -->
+    <aside class="qs-sidebar" aria-label="Quickstart progress">
+      <div class="qs-sidebar-head">
+        <span class="qs-sidebar-title">Progress</span>
+        <span class="qs-sidebar-progress" id="qs-sidebar-progress">0 / 5</span>
+      </div>
+      <p class="qs-sidebar-sub" id="qs-sidebar-sub">0 / 5 — then choose Docker or Solid Hosted</p>
+      <ol class="qs-progress-list" id="qs-progress-list"></ol>
+      <div class="qs-sidebar-foot">
+        <button type="button" class="qs-reset-btn" id="qs-reset-progress">Reset progress</button>
+        <a href="#choose-route" style="font-size:12px;color:var(--qs-accent);text-decoration:none">Change language</a>
+      </div>
+    </aside>
+
+    <div class="qs-content">
+      <!-- ==================== AGENT ROUTE (2 steps) ==================== -->
+      <div id="qs-agent-flow" class="qs-hidden" style="display:flex;flex-direction:column;gap:24px">
+        <section class="qs-step" id="step-agent-1" data-step-id="agent-prompt" aria-labelledby="step-agent-1-h">
+          <div class="qs-step-head">
+            <div class="qs-step-title-wrap">
+              <span class="qs-step-num">1</span>
+              <h2 id="step-agent-1-h">Copy the prompt and give it to your AI agent</h2>
+            </div>
+            <button class="qs-done-toggle" type="button" data-step-toggle="agent-prompt" aria-pressed="false">Mark done</button>
+          </div>
+          <p>Paste the prompt below into Cursor, Claude Code, Antigravity, or VS Code. For Solid Hosted, connect the MCP server first or let your agent trigger the one-click Passkey OAuth 2.1 flow automatically.</p>
+
+          <div class="qs-code-wrap">
+            <div class="qs-code-bar">
+              <span class="qs-code-label">AI agent prompt</span>
+              <div class="qs-code-actions">
+                <button class="qs-copy-btn" type="button" data-copy-target="qs-agent-step-prompt-text" data-copy-step="agent-prompt" data-copy-block="agent_step_prompt">Copy</button>
+              </div>
+            </div>
+            <pre class="qs-wrap-pre"><code id="qs-agent-step-prompt-text"></code></pre>
+          </div>
+
+          <h3>Connect the MCP server (Solid Hosted ending)</h3>
+          <div class="qs-mcp-bar" style="margin-bottom:10px">
+            <a class="qs-btn qs-btn-primary qs-btn-sm" href="cursor://anysphere.cursor-deeplink/mcp/install?name=solid-hosted&amp;config=eyJ1cmwiOiJodHRwczovL3NvbGlkLmdyZXhpZS5jb20vbWNwIn0=">Add to Cursor</a>
+            <a class="qs-btn qs-btn-secondary qs-btn-sm" href="vscode:mcp/install?%7B%22name%22%3A%22solid-hosted%22%2C%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fsolid.grexie.com%2Fmcp%22%7D">Add to VS Code</a>
+          </div>
+          <div class="qs-code-wrap">
+            <div class="qs-code-bar">
+              <span class="qs-code-label">Claude Code CLI</span>
+              <div class="qs-code-actions">
+                <button class="qs-copy-btn" type="button" data-copy-target="qs-agent-claude-code" data-copy-step="agent-prompt" data-copy-block="agent_claude_code">Copy</button>
+              </div>
+            </div>
+            <pre><code id="qs-agent-claude-code">claude mcp add --transport http solid-hosted https://solid.grexie.com/mcp</code></pre>
+          </div>
+          <p class="qs-mcp-note">For <strong>Claude Desktop</strong>, add a custom connector with URL <code>https://solid.grexie.com/mcp</code>. For <strong>Antigravity</strong>, go to <strong>Plugins &rarr; MCP Servers &rarr; + Custom</strong> and enter <code>https://solid.grexie.com/mcp</code> (or paste the <code>mcp_config.json</code> snippet above).</p>
+        </section>
+
+        <section class="qs-step" id="step-agent-2" data-step-id="agent-result" aria-labelledby="step-agent-2-h">
+          <div class="qs-step-head">
+            <div class="qs-step-title-wrap">
+              <span class="qs-step-num">2</span>
+              <h2 id="step-agent-2-h">See the result</h2>
+            </div>
+            <button class="qs-done-toggle" type="button" data-step-toggle="agent-result" aria-pressed="false">Mark done</button>
+          </div>
+
+          <div id="qs-agent-result-hosted">
+            <p>Once your agent finishes, verify the live URL it returned (for example <code>https://my-app.grexie.dev</code>) using <code>curl</code> or your browser. Enter it below to open it directly — this stays entirely in your browser and is never sent to analytics.</p>
+            <div class="qs-code-wrap">
+              <div class="qs-code-bar">
+                <span class="qs-code-label">bash (verify your live app)</span>
+                <div class="qs-code-actions">
+                  <button class="qs-copy-btn" type="button" data-copy-target="qs-agent-curl-cmd" data-copy-step="agent-result" data-copy-block="agent_curl">Copy</button>
+                </div>
+              </div>
+              <pre><code id="qs-agent-curl-cmd">curl -i https://YOUR-APP-SLUG.grexie.dev/</code></pre>
+            </div>
+          </div>
+
+          <div id="qs-agent-result-docker" class="qs-hidden">
+            <p>Once your agent finishes starting Docker Compose, verify the local URL (<code>http://127.0.0.1:8080/</code>) with <code>curl</code> or your browser.</p>
+            <div class="qs-code-wrap">
+              <div class="qs-code-bar">
+                <span class="qs-code-label">bash (verify your local container)</span>
+                <div class="qs-code-actions">
+                  <button class="qs-copy-btn" type="button" data-copy-target="qs-agent-docker-curl" data-copy-step="agent-result" data-copy-block="agent_docker_curl">Copy</button>
+                </div>
+              </div>
+              <pre><code id="qs-agent-docker-curl">curl -i http://127.0.0.1:8080/</code></pre>
+            </div>
+          </div>
+
+          <div class="qs-verify-row">
+            <input id="qs-agent-url-input" class="qs-input" type="url" placeholder="https://my-app.grexie.dev or http://127.0.0.1:8080" aria-label="Your live app URL" />
+            <a id="qs-agent-open-app" class="qs-btn qs-btn-secondary qs-btn-sm" href="#">Open my app</a>
+            <button id="qs-agent-complete-btn" class="qs-btn qs-btn-primary qs-btn-sm" type="button">I deployed it</button>
+          </div>
+          <p id="qs-agent-url-err" style="color:#c93400;font-size:13px;margin:0"></p>
+          <div id="qs-agent-complete-note" class="qs-callout qs-callout-success qs-complete-note qs-hidden" role="status"></div>
+
+          <div class="qs-upgrade-card">
+            <h3>After your 40-day free trial</h3>
+            <p>Every new Solid Hosted account automatically includes one free <strong>Starter</strong> package slot for 40 days from sign-up (no card required; default <code>*.grexie.dev</code> subdomain only). To keep the same app running afterwards — and unlock custom domains — assign a paid <strong>Starter</strong> ($10/year or $1/month per app, 1 custom domain), <strong>Pro</strong> ($30/year or $3/month per app, 1 custom domain), or <strong>Scale</strong> ($100/year or $10/month per app, 3 custom domains) package, or switch to Pay-As-You-Go prepaid credits.</p>
+            <div style="display:flex;flex-wrap:wrap;gap:10px">
+              <a class="qs-btn qs-btn-primary qs-btn-sm" href="/console/#billing">Manage packages in Console</a>
+              <a class="qs-btn qs-btn-secondary qs-btn-sm" href="/#pricing">Compare pricing</a>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- ==================== HANDS-ON ROUTE (5 Core + Fork) ==================== -->
+      <div id="qs-hands-on-flow" style="display:flex;flex-direction:column;gap:24px">
+        <!-- Step 1 -->
+        <section class="qs-step" id="step-1" data-step-id="core-install" aria-labelledby="step-1-h">
+          <div class="qs-step-head">
+            <div class="qs-step-title-wrap">
+              <span class="qs-step-num">1</span>
+              <h2 id="step-1-h">Install the CLI</h2>
+            </div>
+            <button class="qs-done-toggle" type="button" data-step-toggle="core-install" aria-pressed="false">Mark done</button>
+          </div>
+          <p>Install the <code>solid</code> CLI and all 23 plugins (22 languages + Grexie Pages) into <code>~/.solid</code>, linked at <code>~/.local/bin/solid</code>. You can <a href="/install.sh" target="_blank" rel="noopener noreferrer">inspect <code>install.sh</code></a> before running it.</p>
+
+          <div class="qs-tabs" role="tablist" aria-label="Operating system and architecture">
+            <button class="qs-tab is-active" type="button" role="tab" aria-selected="true" data-platform-tab="darwin-arm64">macOS Apple silicon</button>
+            <button class="qs-tab" type="button" role="tab" aria-selected="false" data-platform-tab="linux-arm64">Linux arm64</button>
+            <button class="qs-tab" type="button" role="tab" aria-selected="false" data-platform-tab="linux-amd64">Linux x86_64</button>
+            <button class="qs-tab" type="button" role="tab" aria-selected="false" data-platform-tab="source">Build from source</button>
+          </div>
+
+          <div class="qs-code-wrap">
+            <div class="qs-code-bar">
+              <span class="qs-code-label" id="qs-install-label">zsh (macOS Apple silicon)</span>
+              <div class="qs-code-actions">
+                <a class="qs-dl-link" href="/install.sh" target="_blank" rel="noopener noreferrer">View install.sh</a>
+                <button class="qs-copy-btn" type="button" data-copy-target="qs-install-code" data-copy-step="1" data-copy-block="install_cli">Copy</button>
+              </div>
+            </div>
+            <pre><code id="qs-install-code">curl -fsSL https://solid.grexie.com/install.sh | sh
+export PATH="$HOME/.local/bin:$HOME/.solid:$PATH"
+solid --version &amp;&amp; solid plugins</code></pre>
+          </div>
+
+          <div class="qs-expected">
+            <div class="qs-expected-head">Expected output</div>
+            <pre><code id="qs-install-expected">solid 0.9.0
+23 plugins installed in ~/.solid (22 languages + Grexie Pages)</code></pre>
+          </div>
+
+          <div class="qs-callout">
+            <strong>PATH &amp; Windows notes:</strong> The installer appends <code>$HOME/.local/bin</code> and your chosen <code>$SOLID_HOME</code> (default <code>~/.solid</code>) to your shell profile for future terminals, and the <code>export PATH=…</code> line above makes <code>solid</code> available immediately in your current terminal. If you still see <code>command not found</code>, run <code>hash -r</code> or open a new terminal. On <strong>Windows</strong>, run the Linux commands inside <strong>WSL 2</strong> or build inside Docker using <code>ghcr.io/grexie/solid-builder:0.9</code> (note: <code>solid pkg --platform windows/amd64</code> can cross-package Windows executables, while the CLI itself runs on macOS and Linux).
+          </div>
+        </section>
+
+        <!-- Step 2 -->
+        <section class="qs-step" id="step-2" data-step-id="core-create" aria-labelledby="step-2-h">
+          <div class="qs-step-head">
+            <div class="qs-step-title-wrap">
+              <span class="qs-step-num">2</span>
+              <h2 id="step-2-h">Create the project</h2>
+            </div>
+            <button class="qs-done-toggle" type="button" data-step-toggle="core-create" aria-pressed="false">Mark done</button>
+          </div>
+          <p id="qs-step2-desc">Zero-LLVM strict TypeScript compiler supporting modern syntax, interfaces, discriminated unions, and WASI HTTP.</p>
+          <p>Download and unpack the complete project archive into a fresh directory, or copy/download the individual files below. Read the full <a id="qs-step2-spec-link" href="/langs/typescript/">TypeScript specification</a> for language details.</p>
+
+          <div class="qs-code-wrap">
+            <div class="qs-code-bar">
+              <span class="qs-code-label">bash (download &amp; unpack archive)</span>
+              <div class="qs-code-actions">
+                <a class="qs-dl-link" id="qs-zip-download" href="/quickstart/typescript.zip" download="typescript.zip" data-download-file="/quickstart/typescript.zip">Download typescript.zip</a>
+                <button class="qs-copy-btn" type="button" data-copy-target="qs-create-cmd" data-copy-step="2" data-copy-block="download_zip">Copy</button>
+              </div>
+            </div>
+            <pre><code id="qs-create-cmd">mkdir -p solid-quickstart-typescript &amp;&amp; cd solid-quickstart-typescript
+curl -fsSLO https://solid.grexie.com/quickstart/typescript.zip
+unzip -o typescript.zip &amp;&amp; rm typescript.zip
+ls -la</code></pre>
+          </div>
+
+          <h3>Project source &amp; manifest files</h3>
+          <div id="qs-source-files">
+            <!-- Default TypeScript files rendered in initial HTML for instant load without JS -->
+            <div class="qs-code-wrap">
+              <div class="qs-code-bar">
+                <span class="qs-code-label">package.json</span>
+                <div class="qs-code-actions">
+                  <a class="qs-dl-link" href="/quickstart/typescript/package.json" download="package.json" data-download-file="/quickstart/typescript/package.json">Download</a>
+                  <button class="qs-copy-btn" type="button" data-copy-target="qs-init-pkg" data-copy-step="2" data-copy-block="package.json">Copy</button>
+                </div>
+              </div>
+              <pre><code id="qs-init-pkg">{
+  "name": "solid-quickstart-typescript",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "solid": {
+    "entry": "src/index.ts"
+  }
+}</code></pre>
+            </div>
+            <div class="qs-code-wrap">
+              <div class="qs-code-bar">
+                <span class="qs-code-label">src/index.ts</span>
+                <div class="qs-code-actions">
+                  <a class="qs-dl-link" href="/quickstart/typescript/src/index.ts" download="index.ts" data-download-file="/quickstart/typescript/src/index.ts">Download</a>
+                  <button class="qs-copy-btn" type="button" data-copy-target="qs-init-src" data-copy-step="2" data-copy-block="src/index.ts">Copy</button>
+                </div>
+              </div>
+              <pre><code id="qs-init-src">export function handleRequest(method: string, path: string): string {
+  const custom: string = process.env.GREETING ?? "";
+  if (custom.length > 0) {
+    return custom + "\n";
+  }
+  return "Hello from Solid!\n";
+}</code></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- Step 3 -->
+        <section class="qs-step" id="step-3" data-step-id="core-build" aria-labelledby="step-3-h">
+          <div class="qs-step-head">
+            <div class="qs-step-title-wrap">
+              <span class="qs-step-num">3</span>
+              <h2 id="step-3-h">Build the app</h2>
+            </div>
+            <button class="qs-done-toggle" type="button" data-step-toggle="core-build" aria-pressed="false">Mark done</button>
+          </div>
+          <p>Compile your project into a portable <code>app.solid</code> WASI Preview 2 HTTP component, then inspect its metadata.</p>
+
+          <div class="qs-code-wrap">
+            <div class="qs-code-bar">
+              <span class="qs-code-label">bash (compile to app.solid)</span>
+              <div class="qs-code-actions">
+                <button class="qs-copy-btn" type="button" data-copy-target="qs-build-cmd" data-copy-step="3" data-copy-block="build_app">Copy</button>
+              </div>
+            </div>
+            <pre><code id="qs-build-cmd">solid build --typescript . -o app.solid
+solid inspect app.solid</code></pre>
+          </div>
+
+          <div class="qs-expected">
+            <div class="qs-expected-head">Expected output (shortened)</div>
+            <pre><code id="qs-build-expected">Built app.solid (entry=wasi:http/incoming-handler@0.2.0)</code></pre>
+          </div>
+        </section>
+
+        <!-- Step 4 -->
+        <section class="qs-step" id="step-4" data-step-id="core-run" aria-labelledby="step-4-h">
+          <div class="qs-step-head">
+            <div class="qs-step-title-wrap">
+              <span class="qs-step-num">4</span>
+              <h2 id="step-4-h">Run it locally</h2>
+            </div>
+            <button class="qs-done-toggle" type="button" data-step-toggle="core-run" aria-pressed="false">Mark done</button>
+          </div>
+          <p>Run the exact <code>app.solid</code> artefact you just built, bound to your local machine on port <code>8080</code>. Leave this terminal open and open a second terminal for step 5.</p>
+
+          <div class="qs-code-wrap">
+            <div class="qs-code-bar">
+              <span class="qs-code-label">bash (start local HTTP server)</span>
+              <div class="qs-code-actions">
+                <button class="qs-copy-btn" type="button" data-copy-target="qs-run-cmd" data-copy-step="4" data-copy-block="run_local">Copy</button>
+              </div>
+            </div>
+            <pre><code id="qs-run-cmd">solid run app.solid --bind 127.0.0.1:8080</code></pre>
+          </div>
+
+          <div class="qs-expected">
+            <div class="qs-expected-head">Expected output</div>
+            <pre><code>Listening on http://127.0.0.1:8080</code></pre>
+          </div>
+          <p id="qs-watch-note" style="font-size:13.5px;color:var(--qs-muted)">Tip: during local development you can also use <code>solid run --typescript .</code> for quick iteration, though running <code>app.solid</code> verifies the exact artefact you will package or deploy.</p>
+        </section>
+
+        <!-- Step 5 -->
+        <section class="qs-step" id="step-5" data-step-id="core-curl" aria-labelledby="step-5-h">
+          <div class="qs-step-head">
+            <div class="qs-step-title-wrap">
+              <span class="qs-step-num">5</span>
+              <h2 id="step-5-h">Curl it</h2>
+            </div>
+            <button class="qs-done-toggle" type="button" data-step-toggle="core-curl" aria-pressed="false">Mark done</button>
+          </div>
+          <p>In a second terminal, send an HTTP request to your running app.</p>
+
+          <div class="qs-code-wrap">
+            <div class="qs-code-bar">
+              <span class="qs-code-label">bash (test HTTP endpoint)</span>
+              <div class="qs-code-actions">
+                <button class="qs-copy-btn" type="button" data-copy-target="qs-curl-cmd" data-copy-step="5" data-copy-block="curl_local">Copy</button>
+              </div>
+            </div>
+            <pre><code id="qs-curl-cmd">curl -i http://127.0.0.1:8080/</code></pre>
+          </div>
+
+          <div class="qs-expected">
+            <div class="qs-expected-head">Expected output</div>
+            <pre><code id="qs-curl-expected">HTTP/1.1 200 OK
+content-type: text/plain; charset=utf-8
+
+Hello from Solid!</code></pre>
+          </div>
+
+          <div class="qs-callout">
+            <strong>Before continuing to Docker:</strong> press <code>Ctrl+C</code> in the first terminal to stop the local server so port <code>8080</code> is free. If port 8080 is already in use, bind to another port (<code>--bind 127.0.0.1:8081</code>); if you see a missing plugin error, check <code>solid plugins</code>; if <code>curl</code> reports connection refused, verify the server terminal is still running.
+          </div>
+        </section>
+
+        <!-- ==================== FORK: DOCKER vs SOLID HOSTED ==================== -->
+        <section class="qs-fork-section" id="choose-path" aria-labelledby="fork-heading">
+          <div class="qs-fork-head">
+            <h2 id="fork-heading">Where do you want to run your app?</h2>
+            <span class="qs-lang-flag" id="qs-fork-lang-badge">Selected: TypeScript (--typescript)</span>
+          </div>
+          <p style="margin:0;font-size:14.5px;color:var(--qs-ink-2)">Both paths use the exact project you just built and end with a live working app. You can switch paths at any time without redoing steps 1–5.</p>
+
+          <div class="qs-fork-grid">
+            <button type="button" class="qs-fork-card" id="qs-fork-docker" aria-pressed="false">
+              <span class="qs-fork-meta">Path A · 9 steps total · ~3–5 min</span>
+              <h3>Self-host with Docker</h3>
+              <p>Precompile ahead of time (<code>.cwasm</code>), sign with Ed25519 via BuildKit secrets, build a minimal multi-arch container image (<code>linux/arm64</code> &amp; <code>linux/amd64</code>), and run with Docker Compose and optional Caddy HTTPS.</p>
+            </button>
+
+            <button type="button" class="qs-fork-card" id="qs-fork-hosted" aria-pressed="false">
+              <span class="qs-fork-meta">Path B · 8 steps total · ~2 min</span>
+              <h3>Solid Hosted</h3>
+              <p>Create a Passkey account — automatically including one free <strong>Starter</strong> slot for <strong>40 days from sign-up</strong> with no payment card — and deploy to instant <code>https://&lt;slug&gt;.grexie.dev</code> HTTPS.</p>
+            </button>
+          </div>
+        </section>
+
+        <!-- ==================== PATH A: DOCKER (Steps 6-9) ==================== -->
+        <div id="qs-branch-docker" class="qs-hidden" style="display:flex;flex-direction:column;gap:24px">
+          <!-- Step 6 -->
+          <section class="qs-step" id="step-docker-6" data-step-id="docker-aot" aria-labelledby="step-docker-6-h">
+            <div class="qs-step-head">
+              <div class="qs-step-title-wrap">
+                <span class="qs-step-num">6</span>
+                <h2 id="step-docker-6-h">Compile ahead of time and sign</h2>
+              </div>
+              <button class="qs-done-toggle" type="button" data-step-toggle="docker-aot" aria-pressed="false">Mark done</button>
+            </div>
+            <p>
+              Solid separates portable artefacts from ahead-of-time native executables: <code>app.solid</code> is a portable WASI Preview 2 component; adding <code>--precompile</code> embeds ahead-of-time compiled native machine code (<code>.cwasm</code>) for the target CPU architecture; and <code>solid pkg app.solid -o dist/solid-app --sign-key …</code> wraps it into a <strong>signed stub + trailer self-booting executable</strong> that deserialises the precompiled native code at startup with zero JIT overhead and verifies its Ed25519 signature when <code>SOLID_TRUSTED_KEY</code> is set.
+            </p>
+
+            <div class="qs-code-wrap">
+              <div class="qs-code-bar">
+                <span class="qs-code-label">bash (generate Ed25519 keypair &amp; test local signed AOT build)</span>
+                <div class="qs-code-actions">
+                  <button class="qs-copy-btn" type="button" data-copy-target="qs-docker-aot-cmd" data-copy-step="6" data-copy-block="docker_aot">Copy</button>
+                </div>
+              </div>
+              <pre><code id="qs-docker-aot-cmd"></code></pre>
+            </div>
+
+            <div class="qs-callout qs-callout-warn">
+              <strong>Keep signing keys private:</strong> never commit <code>.solid-signing.key</code> to Git, bake it into a Docker image, or pass it with <code>--build-arg</code> (which leaks into image history). In step 7 we pass it through a Docker BuildKit secret mount. If you are on macOS, step 7 runs the Linux precompilation and packaging inside the official Linux builder image (<code>ghcr.io/grexie/solid-builder:0.9</code>) so the container receives a genuine Linux binary.
+            </div>
+          </section>
+
+          <!-- Step 7 -->
+          <section class="qs-step" id="step-docker-7" data-step-id="docker-build" aria-labelledby="step-docker-7-h">
+            <div class="qs-step-head">
+              <div class="qs-step-title-wrap">
+                <span class="qs-step-num">7</span>
+                <h2 id="step-docker-7-h">Build the Docker image</h2>
+              </div>
+              <button class="qs-done-toggle" type="button" data-step-toggle="docker-build" aria-pressed="false">Mark done</button>
+            </div>
+            <p>
+              The multi-stage <code>Dockerfile</code> builds and signs your app inside the official multi-architecture builder image (<code>ghcr.io/grexie/solid-builder:0.9</code>) and copies only the resulting executable into the minimal non-root runtime image (<code>ghcr.io/grexie/solid-runtime:0.9</code>, UID <code>65532</code>, with <code>ca-certificates</code>, <code>tzdata</code>, exec-form <code>ENTRYPOINT</code> for clean <code>SIGTERM</code> shutdown, and <code>0.0.0.0:8080</code> binding).
+            </p>
+
+            <div class="qs-code-wrap">
+              <div class="qs-code-bar">
+                <span class="qs-code-label">bash (local image + optional multi-arch buildx)</span>
+                <div class="qs-code-actions">
+                  <button class="qs-copy-btn" type="button" data-copy-target="qs-docker-build-cmd" data-copy-step="7" data-copy-block="docker_build">Copy</button>
+                </div>
+              </div>
+              <pre><code id="qs-docker-build-cmd"></code></pre>
+            </div>
+
+            <div id="qs-docker-build-files"></div>
+          </section>
+
+          <!-- Step 8 -->
+          <section class="qs-step" id="step-docker-8" data-step-id="docker-compose" aria-labelledby="step-docker-8-h">
+            <div class="qs-step-head">
+              <div class="qs-step-title-wrap">
+                <span class="qs-step-num">8</span>
+                <h2 id="step-docker-8-h">Run with Docker Compose</h2>
+              </div>
+              <button class="qs-done-toggle" type="button" data-step-toggle="docker-compose" aria-pressed="false">Mark done</button>
+            </div>
+            <p>Start the container with persistent writable storage, environment configuration, Solid runtime metering limits (<code>SOLID_FUEL_DEFAULT</code>, <code>SOLID_TIMEOUT_MS</code>, <code>SOLID_MAX_MEMORY_BYTES</code>), and Docker resource limits.</p>
+
+            <div class="qs-code-wrap">
+              <div class="qs-code-bar">
+                <span class="qs-code-label">bash (start, inspect logs, stop)</span>
+                <div class="qs-code-actions">
+                  <button class="qs-copy-btn" type="button" data-copy-target="qs-compose-cmd" data-copy-step="8" data-copy-block="docker_compose_up">Copy</button>
+                </div>
+              </div>
+              <pre><code id="qs-compose-cmd">cp .env.example .env
+docker compose up --build -d
+docker compose logs -f app</code></pre>
+            </div>
+
+            <ul>
+              <li><strong>Port mapping:</strong> binds to <code>127.0.0.1:8080:8080</code> locally so it is not exposed on LAN/public interfaces by accident. On a public server, either put Caddy in front (below) or change to <code>8080:8080</code> behind your reverse proxy.</li>
+              <li><strong>Environment &amp; secrets:</strong> edit <code>.env</code> (ignored by Git and <code>.dockerignore</code>) for ordinary config like <code>GREETING</code>. For sensitive credentials, uncomment the <code>secrets:</code> section in <code>docker-compose.yml</code> so Docker mounts them read-only under <code>/run/secrets/</code>.</li>
+              <li id="qs-docker-volume-note">Writable storage: the named volume <code>app_data</code> mounts at <code>/data</code> via <code>SOLID_MOUNT=/data:/data</code> while the container root filesystem stays read-only.</li>
+              <li><strong>Metering &amp; limits:</strong> Solid enforces <code>SOLID_FUEL_DEFAULT</code> (10M fuel), <code>SOLID_TIMEOUT_MS</code> (2000 ms), and <code>SOLID_MAX_MEMORY_BYTES</code> (32 MiB) inside the sandbox, paired with Docker's <code>mem_limit: 128m</code> and <code>cpus: 0.5</code>.</li>
+            </ul>
+
+            <div id="qs-docker-compose-files"></div>
+
+            <details style="margin-top:14px;border:1px solid var(--qs-line-strong);border-radius:10px;padding:12px 14px;background:var(--qs-subtle)">
+              <summary style="font-weight:600;cursor:pointer">Optional: Automatic HTTPS with Caddy (does not add a required step)</summary>
+              <p style="margin-top:10px">Enable the built-in <code>https</code> profile to proxy ports <code>80</code> and <code>443</code> to <code>app:8080</code> over the internal Compose network while keeping the app bound only to loopback. With the default <code>SITE_DOMAIN=localhost</code>, Caddy provisions a local CA certificate automatically; on a server, point a DNS <code>A</code>/<code>AAAA</code> record at your host and set <code>SITE_DOMAIN=app.example.com</code> in <code>.env</code> for automatic Let&rsquo;s Encrypt TLS.</p>
+              <div class="qs-code-wrap">
+                <div class="qs-code-bar">
+                  <span class="qs-code-label">bash (start with Caddy HTTPS)</span>
+                  <div class="qs-code-actions">
+                    <button class="qs-copy-btn" type="button" data-copy-target="qs-caddy-cmd" data-copy-step="8" data-copy-block="caddy_up">Copy</button>
+                  </div>
+                </div>
+                <pre><code id="qs-caddy-cmd">docker compose --profile https up --build -d
+curl -ik https://localhost/</code></pre>
+              </div>
+              <div id="qs-docker-caddy-files"></div>
+            </details>
+          </section>
+
+          <!-- Step 9 -->
+          <section class="qs-step" id="step-docker-9" data-step-id="docker-result" aria-labelledby="step-docker-9-h">
+            <div class="qs-step-head">
+              <div class="qs-step-title-wrap">
+                <span class="qs-step-num">9</span>
+                <h2 id="step-docker-9-h">See the result</h2>
+              </div>
+              <button class="qs-done-toggle" type="button" data-step-toggle="docker-result" aria-pressed="false">Mark done</button>
+            </div>
+            <p>Confirm your container serves the exact same HTTP response as your local run, or open <a href="http://127.0.0.1:8080/" target="_blank" rel="noopener noreferrer"><code>http://127.0.0.1:8080/</code></a> in your browser.</p>
+
+            <div class="qs-code-wrap">
+              <div class="qs-code-bar">
+                <span class="qs-code-label">bash (verify running container)</span>
+                <div class="qs-code-actions">
+                  <button class="qs-copy-btn" type="button" data-copy-target="qs-docker-curl-cmd" data-copy-step="9" data-copy-block="docker_verify">Copy</button>
+                </div>
+              </div>
+              <pre><code id="qs-docker-curl-cmd">curl -i http://127.0.0.1:8080/</code></pre>
+            </div>
+
+            <div class="qs-expected">
+              <div class="qs-expected-head">Expected output</div>
+              <pre><code id="qs-docker-curl-expected">HTTP/1.1 200 OK
+content-type: text/plain; charset=utf-8
+
+Hello from Solid!</code></pre>
+            </div>
+
+            <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:14px 0">
+              <button type="button" class="qs-btn qs-btn-primary" id="qs-docker-complete-btn">It&rsquo;s running</button>
+              <a class="qs-btn qs-btn-secondary" href="#choose-path">Try the same app on Solid Hosted</a>
+            </div>
+            <div id="qs-docker-complete-note" class="qs-callout qs-callout-success qs-complete-note qs-hidden" role="status"></div>
+
+            <h3>Clean up when you&rsquo;re finished</h3>
+            <div class="qs-code-wrap">
+              <div class="qs-code-bar">
+                <span class="qs-code-label">bash (stop &amp; remove containers)</span>
+                <div class="qs-code-actions">
+                  <button class="qs-copy-btn" type="button" data-copy-target="qs-docker-clean-cmd" data-copy-step="9" data-copy-block="docker_cleanup">Copy</button>
+                </div>
+              </div>
+              <pre><code id="qs-docker-clean-cmd">docker compose --profile https down
+# To also delete the persistent named volume:
+# docker compose --profile https down -v
+rm -f .solid-signing.key</code></pre>
+            </div>
+          </section>
+        </div>
+
+        <!-- ==================== PATH B: SOLID HOSTED (Steps 6-8) ==================== -->
+        <div id="qs-branch-hosted" class="qs-hidden" style="display:flex;flex-direction:column;gap:24px">
+          <!-- Step 6 -->
+          <section class="qs-step" id="step-hosted-6" data-step-id="hosted-account" aria-labelledby="step-hosted-6-h">
+            <div class="qs-step-head">
+              <div class="qs-step-title-wrap">
+                <span class="qs-step-num">6</span>
+                <h2 id="step-hosted-6-h">Create an account with a Passkey</h2>
+              </div>
+              <button class="qs-done-toggle" type="button" data-step-toggle="hosted-account" aria-pressed="false">Mark done</button>
+            </div>
+            <p>
+              Solid Hosted uses WebAuthn Passkeys only — no email address and no password. Open the <a href="/console/" target="_blank" rel="noopener noreferrer">Solid Hosted Console</a>, choose an organisation name and username, and complete one Passkey ceremony.
+            </p>
+            <ul>
+              <li><strong>Automatic 40-day free trial:</strong> every new account automatically includes one free <strong>Starter</strong> package slot for <strong>40 days from sign-up</strong> — nothing separate to activate, no payment card required, hard caps (10M fuel/month, 10 MB <code>solid:db</code>, 256 MiB egress/month), and no automatic charge.</li>
+              <li><strong>Hosted subdomain:</strong> trial apps run on instant HTTPS at <code>https://&lt;slug&gt;.grexie.dev</code>. Custom domains are unlocked when you assign a paid Starter, Pro, or Scale package.</li>
+              <li><strong>After 40 days:</strong> if you haven&rsquo;t assigned a paid package or enabled Pay-As-You-Go credits, the app pauses gracefully and retains its data for a 7-day grace period so you can upgrade in place without losing your URL or data.</li>
+              <li><strong>Existing users:</strong> simply sign in with your existing Passkey — signing in again does not create a second trial or extend an existing trial.</li>
+            </ul>
+            <div style="display:flex;flex-wrap:wrap;gap:10px">
+              <a class="qs-btn qs-btn-primary qs-btn-sm" href="/console/" target="_blank" rel="noopener noreferrer">Open Solid Console &rarr;</a>
+            </div>
+          </section>
+
+          <!-- Step 7 -->
+          <section class="qs-step" id="step-hosted-7" data-step-id="hosted-deploy" aria-labelledby="step-hosted-7-h">
+            <div class="qs-step-head">
+              <div class="qs-step-title-wrap">
+                <span class="qs-step-num">7</span>
+                <h2 id="step-hosted-7-h">Deploy your app</h2>
+              </div>
+              <button class="qs-done-toggle" type="button" data-step-toggle="hosted-deploy" aria-pressed="false">Mark done</button>
+            </div>
+            <p>Upload your portable <code>app.solid</code> directly (no extra bundling step is required for single-component quickstart apps). Choose whichever deployment method you prefer:</p>
+
+            <div class="qs-tabs" role="tablist" aria-label="Deployment method">
+              <button class="qs-tab is-active" type="button" role="tab" aria-selected="true" data-deploy-tab="console">Console</button>
+              <button class="qs-tab" type="button" role="tab" aria-selected="false" data-deploy-tab="cli">CLI</button>
+              <button class="qs-tab" type="button" role="tab" aria-selected="false" data-deploy-tab="mcp">AI agent (MCP)</button>
+            </div>
+
+            <div data-deploy-panel="console">
+              <ol style="padding-left:20px;font-size:14.5px;color:var(--qs-ink-2)">
+                <li>In the <a href="/console/" target="_blank" rel="noopener noreferrer">Solid Console</a>, verify your <strong>Starter (trial)</strong> slot appears in your package inventory with its 40-day expiry date.</li>
+                <li>Open <strong>Applications &rarr; Create App</strong>, enter an app name (or accept the auto-generated three-word alias), and click <strong>Create App</strong>. It automatically binds to your Starter trial slot.</li>
+                <li>Select <strong>Deploy <code>.solid</code></strong>, choose your built <code>app.solid</code> file, and wait a few seconds while Solid precompiles the <code>.csolid</code> cache.</li>
+                <li>Copy the live HTTPS URL (<code>https://&lt;slug&gt;.grexie.dev</code>) shown on the app card.</li>
+              </ol>
+            </div>
+
+            <div data-deploy-panel="cli" class="qs-hidden">
+              <p>Deploy your single <code>app.solid</code> directly from the terminal using browser Passkey OAuth 2.1 + PKCE:</p>
+              <div class="qs-code-wrap">
+                <div class="qs-code-bar">
+                  <span class="qs-code-label">bash (deploy single app with solid deploy)</span>
+                  <div class="qs-code-actions">
+                    <button class="qs-copy-btn" type="button" data-copy-target="qs-cli-deploy-cmd" data-copy-step="7" data-copy-block="cli_deploy">Copy</button>
+                  </div>
+                </div>
+                <pre><code id="qs-cli-deploy-cmd">solid deploy app.solid</code></pre>
+              </div>
+              <p style="font-size:13.5px;color:var(--qs-muted)">On first run, <code>solid deploy</code> opens your browser to authenticate with your Passkey and returns your live <code>https://&lt;slug&gt;.grexie.dev</code> URL.</p>
+            </div>
+
+            <div data-deploy-panel="mcp" class="qs-hidden">
+              <p><strong>Recommended — one-click OAuth 2.1 + Passkey:</strong> add <code>https://solid.grexie.com/mcp</code> to your AI agent. One Passkey ceremony creates or signs into your account and binds a scoped MCP connection automatically (connections inactive for 3 months are automatically terminated and removed).</p>
+              <div class="qs-mcp-bar" style="margin-bottom:12px">
+                <a class="qs-btn qs-btn-primary qs-btn-sm" href="cursor://anysphere.cursor-deeplink/mcp/install?name=solid-hosted&amp;config=eyJ1cmwiOiJodHRwczovL3NvbGlkLmdyZXhpZS5jb20vbWNwIn0=">Add to Cursor</a>
+                <a class="qs-btn qs-btn-secondary qs-btn-sm" href="vscode:mcp/install?%7B%22name%22%3A%22solid-hosted%22%2C%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fsolid.grexie.com%2Fmcp%22%7D">Add to VS Code</a>
+                <button class="qs-btn qs-btn-secondary qs-btn-sm" type="button" data-copy-target="qs-claude-mcp-cmd" data-copy-step="7" data-copy-block="hosted_claude_cmd">Copy Claude Code cmd</button>
+                <button class="qs-btn qs-btn-secondary qs-btn-sm" type="button" data-copy-target="qs-agy-mcp-json" data-copy-step="7" data-copy-block="hosted_agy_json">Copy Antigravity config</button>
+              </div>
+              <p>Then send your agent this prompt:</p>
+              <div class="qs-code-wrap">
+                <div class="qs-code-bar">
+                  <span class="qs-code-label">AI agent deployment prompt</span>
+                  <div class="qs-code-actions">
+                    <button class="qs-copy-btn" type="button" data-copy-target="qs-hosted-mcp-prompt" data-copy-step="7" data-copy-block="hosted_mcp_prompt">Copy</button>
+                  </div>
+                </div>
+                <pre class="qs-wrap-pre"><code id="qs-hosted-mcp-prompt">Build this TypeScript project with Solid and deploy it to my Solid Hosted 40-day free trial. Then check that the live https://&lt;slug&gt;.grexie.dev URL responds correctly and give me the URL and my trial end date.</code></pre>
+              </div>
+
+              <details style="margin-top:12px">
+                <summary style="font-weight:600;font-size:13.5px;cursor:pointer">Fallback: manually minted bearer token</summary>
+                <p style="margin-top:8px;font-size:13.5px">If your client does not support OAuth 2.1, mint a personal token in <a href="/console/#mcp" target="_blank" rel="noopener noreferrer">Console &rarr; MCP Tokens</a>. Keep your real token secret and never commit it to Git.</p>
+                <div class="qs-code-wrap">
+                  <div class="qs-code-bar">
+                    <span class="qs-code-label">mcp.json (manual token fallback — placeholder only)</span>
+                    <div class="qs-code-actions">
+                      <button class="qs-copy-btn" type="button" data-copy-target="qs-manual-mcp-json" data-copy-step="7" data-copy-block="manual_mcp_json">Copy</button>
+                    </div>
+                  </div>
+                  <pre><code id="qs-manual-mcp-json">{
+  "mcpServers": {
+    "solid-hosted": {
+      "url": "https://solid.grexie.com/mcp",
+      "headers": {
+        "Authorization": "Bearer sh_live_YOUR_PASSKEY_MINTED_TOKEN"
+      }
+    }
+  }
+}</code></pre>
+                </div>
+              </details>
+            </div>
+          </section>
+
+          <!-- Step 8 -->
+          <section class="qs-step" id="step-hosted-8" data-step-id="hosted-result" aria-labelledby="step-hosted-8-h">
+            <div class="qs-step-head">
+              <div class="qs-step-title-wrap">
+                <span class="qs-step-num">8</span>
+                <h2 id="step-hosted-8-h">See the result</h2>
+              </div>
+              <button class="qs-done-toggle" type="button" data-step-toggle="hosted-result" aria-pressed="false">Mark done</button>
+            </div>
+            <p>Test your live hosted app with <code>curl</code>, or paste its URL below to validate and open it directly (stored locally in your browser only).</p>
+
+            <div class="qs-code-wrap">
+              <div class="qs-code-bar">
+                <span class="qs-code-label">bash (verify live Solid Hosted app)</span>
+                <div class="qs-code-actions">
+                  <button class="qs-copy-btn" type="button" data-copy-target="qs-hosted-curl-cmd" data-copy-step="8" data-copy-block="hosted_verify">Copy</button>
+                </div>
+              </div>
+              <pre><code id="qs-hosted-curl-cmd">curl -i https://YOUR-APP-SLUG.grexie.dev/</code></pre>
+            </div>
+
+            <div class="qs-expected">
+              <div class="qs-expected-head">Expected output</div>
+              <pre><code id="qs-hosted-curl-expected">HTTP/2 200
+content-type: text/plain; charset=utf-8
+
+Hello from Solid!</code></pre>
+            </div>
+
+            <div class="qs-verify-row">
+              <input id="qs-hosted-url-input" class="qs-input" type="url" placeholder="https://my-app.grexie.dev" aria-label="Your Solid Hosted app URL" />
+              <a id="qs-hosted-open-app" class="qs-btn qs-btn-secondary qs-btn-sm" href="#">Open my app</a>
+              <button id="qs-hosted-complete-btn" class="qs-btn qs-btn-primary qs-btn-sm" type="button">I deployed it</button>
+            </div>
+            <p id="qs-hosted-url-err" style="color:#c93400;font-size:13px;margin:0"></p>
+            <div id="qs-hosted-complete-note" class="qs-callout qs-callout-success qs-complete-note qs-hidden" role="status"></div>
+
+            <div class="qs-upgrade-card">
+              <h3>After your 40-day free trial</h3>
+              <p>Keep the exact same app, URL, database, environment variables, and secrets running by assigning a paid package in the console: <strong>Starter</strong> ($10/year or $1/month per app; 10M fuel/mo, 10 MB <code>solid:db</code>, 256 MiB egress/mo, <strong>1 custom domain</strong>), <strong>Pro</strong> ($30/year or $3/month per app; 50M fuel/mo, 50 MB <code>solid:db</code>, 1 GiB egress/mo, <strong>1 custom domain</strong>), or <strong>Scale</strong> ($100/year or $10/month per app; 200M fuel/mo, 250 MB <code>solid:db</code>, 5 GiB egress/mo, <strong>3 custom domains</strong>) — or enable Pay-As-You-Go prepaid credits.</p>
+              <div style="display:flex;flex-wrap:wrap;gap:10px">
+                <a class="qs-btn qs-btn-primary qs-btn-sm" href="/console/#billing">Assign package in Console</a>
+                <a class="qs-btn qs-btn-secondary qs-btn-sm" href="/#pricing">View full pricing</a>
+                <a class="qs-btn qs-btn-secondary qs-btn-sm" href="#choose-path">Try Docker self-hosting</a>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <!-- ==================== CLOSING SECTIONS ==================== -->
+      <section class="qs-closing" aria-labelledby="qs-trouble-h">
+        <h2 id="qs-trouble-h">Something went wrong?</h2>
+        <details>
+          <summary><code>solid: command not found</code> after running the installer</summary>
+          <p>Run <code>export PATH="$HOME/.local/bin:$HOME/.solid:$PATH"</code> in your current shell (or open a new terminal). If you set a custom <code>SOLID_HOME</code>, add that directory instead.</p>
+        </details>
+        <details>
+          <summary>Port <code>8080</code> is already in use</summary>
+          <p>Stop any earlier <code>solid run</code> process with <code>Ctrl+C</code> before starting Docker Compose, or change the host binding (for example <code>--bind 127.0.0.1:8081</code> or <code>"127.0.0.1:8081:8080"</code> in <code>docker-compose.yml</code>).</p>
+        </details>
+        <details>
+          <summary>Missing language plugin error during <code>solid build</code></summary>
+          <p>Run <code>solid plugins</code> to verify all 23 plugins are present in <code>$SOLID_HOME</code> (default <code>~/.solid</code>). Re-run <code>curl -fsSL https://solid.grexie.com/install.sh | sh</code> to refresh them.</p>
+        </details>
+        <details id="qs-closing-docker">
+          <summary>Docker build fails with signing key or BuildKit error</summary>
+          <p>Make sure Docker BuildKit is enabled (<code>DOCKER_BUILDKIT=1</code>) and that <code>.solid-signing.key</code> exists (or omit the <code>--secret</code> flag to build an unsigned local image for testing). On macOS, Docker Desktop builds Linux binaries inside the Linux builder stage automatically.</p>
+        </details>
+        <details id="qs-closing-hosted">
+          <summary>Custom domain setup is blocked on Solid Hosted</summary>
+          <p>Trial apps run exclusively on the default <code>https://&lt;slug&gt;.grexie.dev</code> subdomain. Move your app to a paid Starter, Pro, or Scale package in <a href="/console/#billing">Console &rarr; Billing &amp; Packages</a> to unlock custom domains automatically.</p>
+        </details>
+      </section>
+
+      <section class="qs-closing" aria-labelledby="qs-happened-h">
+        <h2 id="qs-happened-h">What just happened</h2>
+        <p style="margin:0;font-size:14.5px;color:var(--qs-ink-2)">
+          Your source code compiled directly into a sandboxed WASI Preview 2 component exporting <code>wasi:http/incoming-handler@0.2.0</code> — with no host language runtime, no ambient filesystem access, and deterministic fuel and memory limits. Whether you ran it locally with <code>solid run</code>, precompiled it into a signed AOT container executable with Docker, or deployed the portable <code>.solid</code> bundle to Solid Hosted's ECS Fargate ARM64 fleet, the exact same WebAssembly contract handled every request.
+        </p>
+      </section>
+
+      <section class="qs-closing" aria-labelledby="qs-next-h">
+        <h2 id="qs-next-h">Next steps</h2>
+        <div class="qs-next-grid">
+          <a class="qs-next-card" id="qs-next-spec-link" href="/langs/typescript/">
+            <strong id="qs-next-spec-title">TypeScript language guide</strong>
+            <span>Full syntax, standard library, and compiler specification.</span>
+          </a>
+          <a class="qs-next-card" href="/runtime/">
+            <strong>Solid Runtime &amp; <code>solid.toml</code></strong>
+            <span>Virtual filesystems, metering, <code>solid:db</code>, signing, and packaging.</span>
+          </a>
+          <a class="qs-next-card" href="/console/">
+            <strong>Solid Hosted Console</strong>
+            <span>Manage apps, packages, secrets, BYO S3 storage, and custom domains.</span>
+          </a>
+          <a class="qs-next-card" href="/skill/hosted/SKILL.md">
+            <strong>Hosted MCP Skill</strong>
+            <span>Complete API, OAuth 2.1, and tool guide for AI coding agents.</span>
+          </a>
+          <a class="qs-next-card" href="/skill/SKILL.md">
+            <strong>Solid Runtime Skill</strong>
+            <span>CLI reference for all 22 languages, Grexie Pages, and <code>solid pkg</code>.</span>
+          </a>
+          <a class="qs-next-card" href="/blog/">
+            <strong>Solid Blog</strong>
+            <span>Release notes, engineering deep dives, and architecture guides.</span>
+          </a>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div>
+      <strong>Solid Hosted</strong> ·
+      <a href="/quickstart">Quickstart</a> ·
+      <a href="/runtime/">Solid Runtime</a> ·
+      <a href="/langs/">Languages</a> ·
+      <a href="/blog/">Blog</a> ·
+      <a href="/blog/rss.xml">RSS</a> ·
+      <a href="/console/">Passkey Console</a> ·
+      <a href="/skill/hosted/SKILL.md">Hosted MCP Skill</a> ·
+      <a href="/skill/SKILL.md">Runtime Skill</a> ·
+      <a href="/llms.txt">llms.txt</a>
+    </div>
+  </footer>
+</body>
+</html>

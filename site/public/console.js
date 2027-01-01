@@ -1,7 +1,20 @@
-// Solid Hosted — Passkey-Only WebAuthn Console (Zero Email / Zero Password)
+// Solid Hosted — Passkey-Only WebAuthn Console (Trial, Per-App Packages, Fallback & 90-Day MCP)
 (() => {
   const $ = (id) => document.getElementById(id);
-  let state = { me: null, apps: [], users: [], pendingDelete: null };
+  let state = { me: null, apps: [], users: [], billing: null, pendingDelete: null };
+
+  const TIER_LABEL = {
+    trial_starter: "Starter (trial)",
+    starter: "Starter",
+    pro: "Pro",
+    scale: "Scale",
+    base_legacy: "Base (legacy)",
+  };
+
+  const TIER_PRICES = {
+    year: { starter: 10, pro: 30, scale: 100 },
+    month: { starter: 1, pro: 3, scale: 10 },
+  };
 
   function escapeHtml(value) {
     return String(value ?? "")
@@ -10,6 +23,24 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function fmtDate(epochSec) {
+    if (!epochSec) return "—";
+    try {
+      return new Date(Number(epochSec) * 1000).toISOString().slice(0, 10);
+    } catch (_) {
+      return "—";
+    }
+  }
+
+  function fmtDateTime(epochSec) {
+    if (!epochSec) return "—";
+    try {
+      return new Date(Number(epochSec) * 1000).toISOString().replace("T", " ").slice(0, 16) + " UTC";
+    } catch (_) {
+      return "—";
+    }
   }
 
   function toast(msg, isErr = false) {
@@ -21,7 +52,7 @@
     el.textContent = msg;
     el.style.background = isErr ? "#c91d1d" : "#1d1d1f";
     el.classList.remove("hidden");
-    setTimeout(() => el.classList.add("hidden"), 4500);
+    setTimeout(() => el.classList.add("hidden"), 4800);
   }
 
   function b64uToBytes(s) {
@@ -52,7 +83,7 @@
     let json = {};
     try { json = JSON.parse(text); } catch (_) { json = { error: text }; }
     if (!resp.ok) {
-      const reason = json.error || `HTTP ${resp.status}`;
+      const reason = json.error || json.message || `HTTP ${resp.status}`;
       console.error("[solid:api] request failed", {
         method: opts.method || "GET",
         path,
@@ -156,7 +187,7 @@
       : `Requested from dashboard.`;
     $("delete-approval-title").textContent = `Permanently delete ${kind} ${approval.app_id}?`;
     $("delete-approval-desc").textContent =
-      `${originNote} Domains (${domains}) and active release artifacts will be removed and your Base Package app slot(s) will be freed. Fresh WebAuthn Passkey verification is required.`;
+      `${originNote} Domains (${domains}) and active release artefacts will be removed and any assigned package slot will be freed for reassignment. Fresh WebAuthn Passkey verification is required.`;
     panel.classList.remove("hidden");
     panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
@@ -168,7 +199,7 @@
     if (params.has("approve_delete")) {
       params.delete("approve_delete");
       const qs = params.toString();
-      window.history.replaceState({}, "", qs ? `/console.html?${qs}` : "/console.html");
+      window.history.replaceState({}, "", qs ? `/console/?${qs}` : "/console/");
     }
   }
 
@@ -219,6 +250,62 @@
     el.classList.toggle("hidden", !count);
   }
 
+  function switchTab(name) {
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-tab") === name);
+    });
+    document.querySelectorAll(".tab-pane").forEach((p) => {
+      p.classList.toggle("hidden", p.id !== `tab-${name}`);
+    });
+  }
+
+  function buildPackageOptionsHtml(app) {
+    const slots = state.billing?.slots || state.me?.org?.package_slots || [];
+    const activeSlots = slots.filter((s) => s.status === "active" || s.status === "grace");
+    const curSlotId = app.assigned_slot_id || "";
+
+    const opts = [];
+    if (curSlotId) {
+      const curSlot = activeSlots.find((s) => s.slot_id === curSlotId);
+      const curLabel = curSlot
+        ? `${TIER_LABEL[curSlot.tier] || curSlot.tier} (${curSlot.slot_id.slice(0, 8)})`
+        : `${TIER_LABEL[app.assigned_package_tier] || app.assigned_package_tier || "Assigned"}`;
+      opts.push(`<option value="slot:${escapeHtml(curSlotId)}" selected>${escapeHtml(curLabel)}</option>`);
+    } else {
+      const fb = state.billing?.apps_without_package || state.me?.org?.apps_without_package || "hard_stop";
+      opts.push(
+        `<option value="unassign" selected>${fb === "payg_credits" ? "Pay-As-You-Go (no package)" : "No package (Hard stop)"}</option>`
+      );
+    }
+
+    // Free slots available for assignment
+    activeSlots
+      .filter((s) => !s.assigned_tenant_id && s.slot_id !== curSlotId)
+      .forEach((s) => {
+        const exp = s.expires_at_epoch_s ? ` · exp ${fmtDate(s.expires_at_epoch_s)}` : "";
+        opts.push(
+          `<option value="slot:${escapeHtml(s.slot_id)}">Assign ${escapeHtml(TIER_LABEL[s.tier] || s.tier)} (${escapeHtml(s.slot_id.slice(0, 8))}${escapeHtml(exp)})</option>`
+        );
+      });
+
+    // Swap options with other apps that have slots
+    state.apps
+      .filter((other) => other.app_id !== app.app_id && other.assigned_slot_id)
+      .forEach((other) => {
+        const label = TIER_LABEL[other.assigned_package_tier] || other.assigned_package_tier || "slot";
+        opts.push(
+          `<option value="swap:${escapeHtml(other.app_id)}">Swap with ${escapeHtml(formatAppDisplayName(other.app_id))} (${escapeHtml(label)})</option>`
+        );
+      });
+
+    if (curSlotId) {
+      opts.push(`<option value="mode:payg">Unassign → Pay-As-You-Go</option>`);
+      opts.push(`<option value="unassign">Unassign (No package)</option>`);
+    }
+    opts.push(`<option value="buy">+ Buy another package slot…</option>`);
+    return opts.join("");
+  }
+
   function renderApps() {
     const tbody = $("apps-tbody");
     const selects = [$("deploy-app-select"), $("s3-app-select"), $("env-app-select")];
@@ -238,7 +325,7 @@
     updateCountPill("apps-count", state.apps.length);
     if (!tbody) return;
     if (!state.apps.length) {
-      tbody.innerHTML = `<tr><td colspan="5" style="color:var(--ink-secondary)">No apps yet. Purchase Base App slots or prepaid PAYG credits in Billing, then create your first app.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" style="color:var(--ink-secondary)">No apps yet. Create your first app above using your free 40-day Starter (trial) slot or a paid package.</td></tr>`;
       return;
     }
     tbody.innerHTML = state.apps
@@ -247,6 +334,12 @@
         const displayName = formatAppDisplayName(a.app_id);
         const safeName = escapeHtml(displayName);
         const isDeployed = Boolean(a.active_release_sha256);
+        const diag = a.unavailability_diagnostic;
+        const diagHtml = diag
+          ? `<div style="margin-top:4px;font-size:11.5px;color:#b42318;background:#fef3f2;border:1px solid #fecdca;border-radius:6px;padding:3px 7px;line-height:1.35">
+               <strong>Paused (${escapeHtml(diag.reason || "unavailable")}):</strong> ${escapeHtml(diag.detail || diag.recommended_action || "Choose a plan or add capacity in Billing.")}
+             </div>`
+          : "";
         const subIdHtml = displayName !== a.app_id
           ? `<button class="app-id-sub" type="button" data-copy-val="${safeId}" data-copy-label="app ID" title="Click to copy ${safeId}">${safeId}</button>`
           : "";
@@ -282,40 +375,87 @@
               })
               .join("")}</div>`
           : `<span class="cell-empty">—</span>`;
+
+        const isTrialSlot = a.assigned_package_tier === "trial_starter";
+        const domainBtnTitle = isTrialSlot
+          ? "Custom domains require paid Starter, Pro, or Scale"
+          : "Add custom domain via Cloudflare for SaaS";
+
         return `<tr>
           <td>
             <div class="app-cell">
               <div class="app-name-row">
-                <span class="status-dot ${isDeployed ? "live" : "idle"}" title="${isDeployed ? "Deployed" : "Not deployed"}"></span>
+                <span class="status-dot ${diag ? "idle" : isDeployed ? "live" : "idle"}" title="${diag ? "Paused" : isDeployed ? "Deployed" : "Not deployed"}"></span>
                 <span class="app-name" title="${safeId}">${safeName}</span>
               </div>
               ${subIdHtml}
+              ${diagHtml}
             </div>
+          </td>
+          <td>
+            <select class="pkg-select" data-app-pkg="${safeId}" aria-label="Package for ${safeName}" style="max-width:190px;height:32px;padding:0 8px;border-radius:8px;border:1px solid rgba(0,0,0,0.16);background:#fff;font-size:12.5px">
+              ${buildPackageOptionsHtml(a)}
+            </select>
           </td>
           <td>${domainsCell}</td>
           <td>${shaCell}</td>
           <td>${mountsCell}</td>
           <td class="col-actions">
             <div class="table-actions">
-              <button class="btn btn-ghost btn-xs" data-add-domain="${safeId}" type="button">+ Domain</button>
+              <button class="btn btn-ghost btn-xs" data-add-domain="${safeId}" title="${escapeHtml(domainBtnTitle)}" type="button">+ Domain</button>
               <button class="btn btn-danger btn-xs" data-delete-app="${safeId}" type="button">Delete</button>
             </div>
           </td>
         </tr>`;
       })
       .join("");
+
     tbody.querySelectorAll("[data-copy-val]").forEach((btn) => {
       btn.addEventListener("click", () => {
         copyText(btn.getAttribute("data-copy-val"), btn.getAttribute("data-copy-label") || "value");
       });
     });
+
+    tbody.querySelectorAll("[data-app-pkg]").forEach((sel) => {
+      sel.addEventListener("change", async () => {
+        const appId = sel.getAttribute("data-app-pkg");
+        const val = sel.value;
+        if (val === "buy") {
+          switchTab("billing");
+          await refreshAll();
+          return;
+        }
+        let payload = {};
+        if (val.startsWith("slot:")) {
+          payload = { slot_id: val.slice(5) };
+        } else if (val.startsWith("swap:")) {
+          payload = { swap_with_app_id: val.slice(5) };
+        } else if (val === "mode:payg") {
+          payload = { mode: "payg" };
+        } else {
+          payload = { mode: "unassign" };
+        }
+        try {
+          await api(`/api/apps/${encodeURIComponent(appId)}/package`, {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          toast("Updated app package assignment.");
+          await refreshAll();
+        } catch (e) {
+          toast(e.message, true);
+          await refreshAll();
+        }
+      });
+    });
+
     tbody.querySelectorAll("[data-add-domain]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const appId = btn.getAttribute("data-add-domain");
         const hostname = window.prompt("Enter custom hostname (e.g. app.example.com):");
         if (!hostname) return;
         try {
-          const ch = await api(`/api/apps/${appId}/domains`, {
+          const ch = await api(`/api/apps/${encodeURIComponent(appId)}/domains`, {
             method: "POST",
             body: JSON.stringify({ hostname, validation_method: "delegated_dcv" }),
           });
@@ -324,6 +464,7 @@
         } catch (e) { toast(e.message, true); }
       });
     });
+
     tbody.querySelectorAll("[data-delete-app]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const appId = btn.getAttribute("data-delete-app");
@@ -336,7 +477,111 @@
         } catch (e) { toast(e.message, true); }
       });
     });
+
     renderAppEnv();
+  }
+
+  function renderInventory() {
+    const b = state.billing;
+    if (!b) return;
+    const fbSel = $("org-fallback-select");
+    if (fbSel && b.apps_without_package) {
+      fbSel.value = b.apps_without_package;
+    }
+
+    const slots = b.slots || [];
+    const byTier = {};
+    for (const s of slots) {
+      if (!byTier[s.tier]) byTier[s.tier] = { total: 0, assigned: 0, available: 0 };
+      byTier[s.tier].total += 1;
+      if (s.assigned_tenant_id) byTier[s.tier].assigned += 1;
+      else if (s.status === "active") byTier[s.tier].available += 1;
+    }
+
+    const sumEl = $("inventory-summary");
+    if (sumEl) {
+      const order = ["trial_starter", "starter", "pro", "scale", "base_legacy"];
+      const cards = order
+        .filter((t) => byTier[t])
+        .map((t) => {
+          const c = byTier[t];
+          return `<div class="metric-chip" style="padding:12px 14px">
+            <strong>${c.assigned} / ${c.total}</strong>
+            <span>${escapeHtml(TIER_LABEL[t] || t)} (${c.available} free)</span>
+          </div>`;
+        });
+      sumEl.innerHTML = cards.length
+        ? cards.join("")
+        : `<div style="font-size:13.5px;color:var(--ink-secondary)">No package slots yet.</div>`;
+    }
+
+    const tbody = $("slots-tbody");
+    if (tbody) {
+      if (!slots.length) {
+        tbody.innerHTML = `<tr><td colspan="5" style="color:var(--ink-secondary)">No active package slots. Purchase Starter, Pro, or Scale slots below.</td></tr>`;
+      } else {
+        tbody.innerHTML = slots
+          .map((s) => {
+            const label = TIER_LABEL[s.tier] || s.tier;
+            const assigned = s.assigned_tenant_id
+              ? `<code>${escapeHtml(formatAppDisplayName(s.assigned_tenant_id))}</code>`
+              : `<span style="color:#1f8a3c;font-weight:600">Available</span>`;
+            const intervalStr = s.tier === "trial_starter" ? "40-day trial" : (s.interval || "annual");
+            const expStr = s.expires_at_epoch_s ? fmtDate(s.expires_at_epoch_s) : "—";
+            const fuelM = ((s.period_fuel_consumed || 0) / 1_000_000).toFixed(2);
+            const egMiB = ((s.period_egress_bytes || 0) / (1024 * 1024)).toFixed(1);
+            return `<tr>
+              <td><code>${escapeHtml((s.slot_id || "").slice(0, 10))}</code></td>
+              <td><strong>${escapeHtml(label)}</strong></td>
+              <td><span class="badge ${s.status === "active" ? "badge-public" : "badge-pending"}">${escapeHtml(s.status || "active")}</span> ${assigned}</td>
+              <td>${escapeHtml(intervalStr)} · exp ${escapeHtml(expStr)}</td>
+              <td>${fuelM}M fuel · ${egMiB} MiB egress</td>
+            </tr>`;
+          })
+          .join("");
+      }
+    }
+
+    // Top banner for trial expiry or legacy Base renewal
+    const banner = $("org-notice-banner");
+    const noticeText = $("org-notice-text");
+    const trialPill = $("trial-status-pill");
+    const trial = b.trial || state.me?.org?.trial;
+    if (trial && trial.active) {
+      if (trialPill) {
+        trialPill.textContent = `Starter (trial) · exp ${fmtDate(trial.expires_at_epoch_s)}`;
+        trialPill.classList.remove("hidden");
+      }
+      if (banner && noticeText) {
+        noticeText.innerHTML =
+          `<strong>40-Day Free Starter Trial active</strong> (expires <strong>${escapeHtml(fmtDate(trial.expires_at_epoch_s))}</strong>). ` +
+          `Trial apps run on the default <code>*.grexie.dev</code> subdomain; assign a paid Starter ($10/yr), Pro ($30/yr), or Scale ($100/yr) slot any time to unlock custom domains and keep running seamlessly.`;
+        banner.classList.remove("hidden");
+      }
+    } else if (trial && trial.in_grace) {
+      if (trialPill) {
+        trialPill.textContent = `Trial grace · ends ${fmtDate(trial.grace_ends_at_epoch_s)}`;
+        trialPill.className = "badge badge-pending";
+        trialPill.classList.remove("hidden");
+      }
+      if (banner && noticeText) {
+        banner.style.borderColor = "#f3d08a";
+        banner.style.background = "#fff8eb";
+        noticeText.style.color = "#5c3700";
+        noticeText.innerHTML =
+          `<strong>Your 40-day free trial has ended.</strong> Your app data and URL are retained during the 7-day grace window until <strong>${escapeHtml(fmtDate(trial.grace_ends_at_epoch_s))}</strong>. Assign a paid Starter, Pro, or Scale package to restore your app in place.`;
+        banner.classList.remove("hidden");
+      }
+    } else if ((b.legacy_base_slots || []).length > 0) {
+      if (banner && noticeText) {
+        noticeText.innerHTML =
+          `<strong>Legacy Base Package notice:</strong> Existing Base slots keep their terms until period end. Before renewal, choose Starter, Pro, or Scale in Billing (Base does not auto-renew).`;
+        banner.classList.remove("hidden");
+      }
+    } else {
+      trialPill?.classList.add("hidden");
+      banner?.classList.add("hidden");
+    }
   }
 
   function renderEnvTable(container, countId, vars, onDelete) {
@@ -391,7 +636,7 @@
     const app = state.apps.find((a) => a.app_id === appId);
     renderEnvTable($("app-env-tbody"), "app-env-count", app?.env_vars || [], async (key) => {
       try {
-        await api(`/api/apps/${appId}/env`, { method: "PUT", body: JSON.stringify({ key, value: null }) });
+        await api(`/api/apps/${encodeURIComponent(appId)}/env`, { method: "PUT", body: JSON.stringify({ key, value: null }) });
         toast(`Deleted app env var ${key}`);
         await refreshAll();
       } catch (e) { toast(e.message, true); }
@@ -455,25 +700,37 @@
     if (!tbody) return;
     const list = state.me?.mcp_tokens || [];
     if (!list.length) {
-      tbody.innerHTML = `<tr><td colspan="3" style="color:var(--ink-secondary)">No active MCP tokens yet. Mint one above to connect your AI agent.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="4" style="color:var(--ink-secondary)">No active MCP or API connections yet. Connect your AI agent above via one-click OAuth 2.1 or mint a manual fallback token.</td></tr>`;
       return;
     }
     tbody.innerHTML = list
-      .map(
-        (t) => `<tr>
-          <td><strong>${escapeHtml(t.name)}</strong></td>
+      .map((t) => {
+        const clientBadge = t.client_name
+          ? `<span class="badge badge-public" style="margin-left:6px">${escapeHtml(t.client_name)}</span>`
+          : "";
+        const trialBadge = t.trial_scoped
+          ? `<span class="badge badge-pending" style="margin-left:6px">trial-scoped</span>`
+          : "";
+        const lastUsed = t.last_used_at ? fmtDateTime(t.last_used_at) : `Created ${fmtDate(t.created_at_epoch_s)}`;
+        const inactiveExp = t.inactive_expires_at ? fmtDate(t.inactive_expires_at) : "90d idle";
+        return `<tr>
+          <td><strong>${escapeHtml(t.name)}</strong>${clientBadge}${trialBadge}</td>
           <td><div class="scope-list">${(t.scopes || [])
             .map((s) => `<span class="scope-chip">${escapeHtml(s)}</span>`)
             .join("")}</div></td>
+          <td style="font-size:12.5px;color:var(--ink-secondary)">
+            <div>Last used: ${escapeHtml(lastUsed)}</div>
+            <div>Auto-removes if idle: ${escapeHtml(inactiveExp)}</div>
+          </td>
           <td class="col-actions"><div class="table-actions"><button class="btn btn-danger btn-xs" data-revoke-tok="${escapeHtml(t.token_id)}" type="button">Revoke</button></div></td>
-        </tr>`
-      )
+        </tr>`;
+      })
       .join("");
     tbody.querySelectorAll("[data-revoke-tok]").forEach((b) => {
       b.addEventListener("click", async () => {
         try {
           await api(`/api/auth/mcp-tokens/${b.getAttribute("data-revoke-tok")}`, { method: "DELETE" });
-          toast("MCP token revoked");
+          toast("MCP connection revoked");
           await refreshAll();
         } catch (e) { toast(e.message, true); }
       });
@@ -492,19 +749,27 @@
       $("user-role-badge").textContent = role;
       $("user-role-badge").className = `badge badge-${role}`;
       $("user-subtitle").textContent = `Signed in via Passkey as @${state.me.user.username} · Org ID: ${state.me.org.org_id}`;
-      $("stat-slots").textContent = `${state.me.org.used_apps} / ${state.me.org.paid_app_slots}`;
+
+      const [appsResp, usersResp, billingResp] = await Promise.all([
+        api("/api/apps"),
+        api("/api/org/users"),
+        api("/api/billing/packages").catch(() => null),
+      ]);
+      state.apps = appsResp.apps || [];
+      state.users = usersResp.users || [];
+      state.billing = billingResp;
+
+      const slots = billingResp?.slots || state.me.org.package_slots || [];
+      const activeSlots = slots.filter((s) => s.status === "active");
+      const assignedCount = activeSlots.filter((s) => s.assigned_tenant_id).length;
+      $("stat-slots").textContent = `${assignedCount} / ${activeSlots.length}`;
+
       const prepaidNum = parseFloat(state.me.org.prepaid_usd || "0");
       $("stat-credits").textContent = Number.isFinite(prepaidNum)
         ? `$${prepaidNum.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
         : `$${state.me.org.prepaid_usd}`;
 
-      const [appsResp, usersResp] = await Promise.all([
-        api("/api/apps"),
-        api("/api/org/users"),
-      ]);
-      state.apps = appsResp.apps || [];
-      state.users = usersResp.users || [];
-
+      renderInventory();
       renderApps();
       renderOrgEnv();
       renderTeam();
@@ -518,6 +783,32 @@
     }
   }
 
+  $("btn-go-billing")?.addEventListener("click", () => switchTab("billing"));
+
+  $("org-fallback-select")?.addEventListener("change", async (ev) => {
+    try {
+      await api("/api/org/fallback", {
+        method: "PUT",
+        body: JSON.stringify({ apps_without_package: ev.target.value }),
+      });
+      toast("Updated organisation fallback setting.");
+      await refreshAll();
+    } catch (e) {
+      toast(e.message, true);
+      await refreshAll();
+    }
+  });
+
+  $("btn-copy-claude-cmd")?.addEventListener("click", () =>
+    copyText("claude mcp add --transport http solid-hosted https://solid.grexie.com/mcp", "Claude Code command")
+  );
+  $("btn-copy-agy-cfg")?.addEventListener("click", () =>
+    copyText(
+      JSON.stringify({ mcpServers: { "solid-hosted": { serverUrl: "https://solid.grexie.com/mcp" } } }, null, 2),
+      "Antigravity MCP config"
+    )
+  );
+
   $("btn-confirm-delete-passkey")?.addEventListener("click", async () => {
     const pending = state.pendingDelete;
     if (!pending?.approval_id) return;
@@ -526,9 +817,7 @@
       hideDeleteApprovalPanel();
       toast(`Deleted ${res.app_id} (approved via Passkey by @${res.approved_by})`);
       await refreshAll();
-    } catch (e) {
-      toast(e.message, true);
-    }
+    } catch (e) { toast(e.message, true); }
   });
 
   $("btn-cancel-delete-passkey")?.addEventListener("click", async () => {
@@ -547,13 +836,7 @@
 
   // Tabs
   document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.getAttribute("data-tab");
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".tab-pane").forEach((p) => p.classList.add("hidden"));
-      btn.classList.add("active");
-      $(`tab-${target}`)?.classList.remove("hidden");
-    });
+    btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
   });
 
   // Auth events
@@ -567,7 +850,7 @@
         org_name: $("reg-org-name").value,
         username: $("reg-username").value,
       });
-      toast("Organisation & Owner Passkey created!");
+      toast("Organisation created! Your automatic 40-day free Starter trial is active.");
       await refreshAll();
     } catch (e) { toast(e.message, true); }
   });
@@ -599,7 +882,7 @@
     if (!appId || !file) return toast("Select an app and a .solid file", true);
     try {
       const buf = await file.arrayBuffer();
-      const res = await api(`/api/apps/${appId}/deploy`, {
+      const res = await api(`/api/apps/${encodeURIComponent(appId)}/deploy`, {
         method: "POST",
         headers: { "content-type": "application/octet-stream" },
         body: new Uint8Array(buf),
@@ -614,7 +897,7 @@
     const appId = $("s3-app-select").value;
     if (!appId) return toast("Select a target app first", true);
     try {
-      const r = await api(`/api/apps/${appId}/storage`, {
+      const r = await api(`/api/apps/${encodeURIComponent(appId)}/storage`, {
         method: "POST",
         body: JSON.stringify({
           mount_path: $("s3-mount-path").value,
@@ -634,7 +917,7 @@
     } catch (e) { toast(e.message, true); }
   });
 
-  // Env Vars (Public + Write-Only Secret)
+  // Env Vars
   $("btn-set-org-env")?.addEventListener("click", async () => {
     try {
       await api("/api/org/env", {
@@ -656,7 +939,7 @@
     const appId = $("env-app-select").value;
     if (!appId) return toast("Select an app first", true);
     try {
-      await api(`/api/apps/${appId}/env`, {
+      await api(`/api/apps/${encodeURIComponent(appId)}/env`, {
         method: "PUT",
         body: JSON.stringify({
           key: $("app-env-key").value,
@@ -689,7 +972,7 @@
     } catch (e) { toast(e.message, true); }
   });
 
-  // MCP Token Minting
+  // Manual MCP Token Minting
   $("btn-mint-mcp")?.addEventListener("click", async () => {
     try {
       const r = await api("/api/auth/mcp-tokens", {
@@ -703,12 +986,12 @@
         null,
         2
       );
-      toast("Minted personal MCP token (copy it now — shown once)");
+      toast("Minted personal MCP token (copy it now — shown once; auto-removes after 90 days idle)");
       await refreshAll();
     } catch (e) { toast(e.message, true); }
   });
 
-  // Stripe Billing Checkout
+  // Mixed-Tier Billing Checkout
   let billInterval = "year";
   let billCreditUsd = 25;
 
@@ -716,36 +999,32 @@
     return `$${Number(n).toLocaleString("en-US")}`;
   }
 
-  function renderBillingBase() {
-    const minApps = billInterval === "month" ? 5 : 1;
-    const inp = $("bill-app-count");
-    const slider = $("bill-app-slider");
-    const scale = $("bill-app-scale");
-    let count = parseInt(inp?.value || String(minApps), 10);
-    if (!Number.isFinite(count) || count < minApps) count = minApps;
-    if (count > 500) count = 500;
-    if (inp) {
-      inp.min = String(minApps);
-      inp.value = String(count);
-    }
-    if (slider) {
-      slider.min = String(minApps);
-      slider.value = String(Math.min(count, 50));
-    }
-    if (scale) {
-      const ticks = billInterval === "month"
-        ? ["5 apps", "20 apps", "35 apps", "50 apps"]
-        : ["1 app", "10 apps", "25 apps", "50 apps"];
-      scale.innerHTML = ticks.map((t) => `<span>${t}</span>`).join("");
-    }
-    const perApp = billInterval === "year" ? 10 : 1;
-    const total = count * perApp;
-    const plural = count === 1 ? "app" : "apps";
-    const totalStr = fmtUsdInt(total);
-    if ($("bill-base-total")) $("bill-base-total").textContent = totalStr;
-    if ($("bill-base-unit")) $("bill-base-unit").textContent = `/ ${billInterval} · ${count} ${plural}`;
-    if ($("btn-checkout-base")) {
-      $("btn-checkout-base").textContent = `Checkout ${totalStr} / ${billInterval} via Stripe`;
+  function clampSlot(id) {
+    const el = $(id);
+    if (!el) return 0;
+    const v = Math.max(0, Math.min(100, parseInt(el.value || "0", 10) || 0));
+    el.value = String(v);
+    return v;
+  }
+
+  function renderBillingPackages() {
+    const p = TIER_PRICES[billInterval] || TIER_PRICES.year;
+    const suffix = billInterval === "month" ? "/mo" : "/yr";
+    if ($("bill-starter-rate")) $("bill-starter-rate").textContent = `$${p.starter}${suffix} · 10M fuel · 10 MB DB · 256 MiB · 1 domain`;
+    if ($("bill-pro-rate")) $("bill-pro-rate").textContent = `$${p.pro}${suffix} · 50M fuel · 50 MB DB · 1 GiB · 1 domain`;
+    if ($("bill-scale-rate")) $("bill-scale-rate").textContent = `$${p.scale}${suffix} · 200M fuel · 250 MB DB · 5 GiB · 3 domains`;
+
+    const s = clampSlot("bill-qty-starter");
+    const pr = clampSlot("bill-qty-pro");
+    const sc = clampSlot("bill-qty-scale");
+    const totalSlots = s + pr + sc;
+    const totalUsd = s * p.starter + pr * p.pro + sc * p.scale;
+    const period = billInterval === "month" ? "month" : "year";
+
+    if ($("bill-pkg-total")) $("bill-pkg-total").textContent = fmtUsdInt(totalUsd);
+    if ($("bill-pkg-unit")) $("bill-pkg-unit").textContent = `/ ${period} · ${totalSlots} ${totalSlots === 1 ? "slot" : "slots"}`;
+    if ($("btn-checkout-packages")) {
+      $("btn-checkout-packages").textContent = `Checkout ${fmtUsdInt(totalUsd)} / ${period}`;
     }
     document.querySelectorAll("[data-bill-interval]").forEach((b) => {
       b.classList.toggle("active", b.getAttribute("data-bill-interval") === billInterval);
@@ -766,7 +1045,7 @@
     if ($("bill-credit-total")) $("bill-credit-total").textContent = formatted;
     if ($("bill-credit-pack-name")) $("bill-credit-pack-name").textContent = packName;
     if ($("btn-checkout-credits")) {
-      $("btn-checkout-credits").textContent = `Buy ${formatted} Credits via Stripe`;
+      $("btn-checkout-credits").textContent = `Buy ${formatted} Credits`;
     }
   }
 
@@ -780,35 +1059,18 @@
   document.querySelectorAll("[data-bill-interval]").forEach((btn) => {
     btn.addEventListener("click", () => {
       billInterval = btn.getAttribute("data-bill-interval") || "year";
-      renderBillingBase();
+      if (billInterval === "month") {
+        const cur = clampSlot("bill-qty-starter") + clampSlot("bill-qty-pro") + clampSlot("bill-qty-scale");
+        if (cur < 5 && $("bill-qty-starter")) {
+          $("bill-qty-starter").value = String(clampSlot("bill-qty-starter") + (5 - cur));
+        }
+      }
+      renderBillingPackages();
     });
   });
 
-  $("bill-app-slider")?.addEventListener("input", () => {
-    if ($("bill-app-count")) $("bill-app-count").value = $("bill-app-slider").value;
-    renderBillingBase();
-  });
-
-  $("bill-app-count")?.addEventListener("change", renderBillingBase);
-  $("bill-app-count")?.addEventListener("input", () => {
-    const raw = parseInt($("bill-app-count").value || "0", 10);
-    if (Number.isFinite(raw) && raw >= (billInterval === "month" ? 5 : 1)) {
-      renderBillingBase();
-    }
-  });
-
-  $("bill-app-dec")?.addEventListener("click", () => {
-    const minApps = billInterval === "month" ? 5 : 1;
-    const cur = parseInt($("bill-app-count")?.value || String(minApps), 10) || minApps;
-    if ($("bill-app-count")) $("bill-app-count").value = String(Math.max(minApps, cur - 1));
-    renderBillingBase();
-  });
-
-  $("bill-app-inc")?.addEventListener("click", () => {
-    const minApps = billInterval === "month" ? 5 : 1;
-    const cur = parseInt($("bill-app-count")?.value || String(minApps), 10) || minApps;
-    if ($("bill-app-count")) $("bill-app-count").value = String(Math.min(500, cur + 1));
-    renderBillingBase();
+  ["bill-qty-starter", "bill-qty-pro", "bill-qty-scale"].forEach((id) => {
+    $(id)?.addEventListener("input", renderBillingPackages);
   });
 
   document.querySelectorAll("#bill-credit-grid .credit-pack-btn").forEach((btn) => {
@@ -817,25 +1079,28 @@
     });
   });
 
-  $("btn-checkout-base")?.addEventListener("click", () => {
-    const app_count = parseInt($("bill-app-count").value || "1", 10);
-    if (billInterval === "month" && app_count < 5) {
-      return toast("Monthly Base Package requires a minimum of 5 apps ($5/mo).", true);
+  $("btn-checkout-packages")?.addEventListener("click", () => {
+    const items = [];
+    const s = clampSlot("bill-qty-starter");
+    const pr = clampSlot("bill-qty-pro");
+    const sc = clampSlot("bill-qty-scale");
+    if (s > 0) items.push({ tier: "starter", quantity: s });
+    if (pr > 0) items.push({ tier: "pro", quantity: pr });
+    if (sc > 0) items.push({ tier: "scale", quantity: sc });
+    const total = s + pr + sc;
+    if (total === 0) return toast("Select at least 1 package slot.", true);
+    if (billInterval === "month" && total < 5) {
+      return toast("Monthly subscriptions require at least 5 combined slots across tiers (e.g. 3 Starter + 2 Pro).", true);
     }
-    startCheckout({ kind: "base_apps", app_count, interval: billInterval });
+    startCheckout({ kind: "packages", interval: billInterval, items });
   });
 
   $("btn-checkout-credits")?.addEventListener("click", () =>
-    startCheckout({
-      kind: "credits",
-      amount_usd: billCreditUsd,
-    })
+    startCheckout({ kind: "credits", amount_usd: billCreditUsd })
   );
 
-  // Handle ?invite=inv_... & ?checkout=... URL params
+  // Handle URL params (?invite=, ?checkout=packages|credits|base_apps, #mcp, #billing)
   (async function init() {
-    renderBillingBase();
-    selectBillingCreditPack(25);
     const params = new URLSearchParams(window.location.search);
     const inviteTok = params.get("invite");
     if (inviteTok) {
@@ -855,26 +1120,33 @@
             await refreshAll();
           } catch (e) { toast(e.message, true); }
         });
-      } catch (e) {
-        toast(e.message, true);
+      } catch (e) { toast(e.message, true); }
+    }
+
+    if (params.get("checkout") === "success") {
+      toast("Payment complete! Your package slots or credits are now active.");
+    }
+    if (params.get("checkout") === "packages" || params.get("checkout") === "base_apps") {
+      billInterval = params.get("interval") === "month" ? "month" : "year";
+      if (params.get("checkout") === "packages") {
+        if ($("bill-qty-starter")) $("bill-qty-starter").value = params.get("starter") || "0";
+        if ($("bill-qty-pro")) $("bill-qty-pro").value = params.get("pro") || "0";
+        if ($("bill-qty-scale")) $("bill-qty-scale").value = params.get("scale") || "0";
+      } else {
+        // Legacy ?checkout=base_apps links redirect cleanly to new Starter/Pro/Scale selection
+        if ($("bill-qty-starter")) $("bill-qty-starter").value = params.get("app_count") || "1";
+        if ($("bill-qty-pro")) $("bill-qty-pro").value = "0";
+        if ($("bill-qty-scale")) $("bill-qty-scale").value = "0";
       }
     }
-    if (params.get("checkout") === "success") {
-      toast("Stripe payment complete! Your slots/credits are active.");
-    }
-    if (params.get("checkout") === "base_apps") {
-      billInterval = params.get("interval") === "month" ? "month" : "year";
-      if ($("bill-app-count")) $("bill-app-count").value = params.get("app_count") || "1";
-      renderBillingBase();
-    }
-    if (params.get("checkout") === "credits" && params.get("amount_usd")) {
-      selectBillingCreditPack(parseInt(params.get("amount_usd"), 10));
-    }
+    renderBillingPackages();
+    selectBillingCreditPack(parseInt(params.get("amount_usd") || "25", 10));
+
     await refreshAll();
-    if (params.get("checkout") === "base_apps" || params.get("checkout") === "credits") {
-      document.querySelector('[data-tab="billing"]')?.click();
+    if (["packages", "base_apps", "credits"].includes(params.get("checkout") || "") || window.location.hash === "#billing") {
+      switchTab("billing");
     } else if (window.location.hash === "#mcp") {
-      document.querySelector('[data-tab="mcp"]')?.click();
+      switchTab("mcp");
     }
   })();
 })();

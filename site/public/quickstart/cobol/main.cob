@@ -1,0 +1,8 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. SOLID-QUICKSTART-COBOL.
+       PROCEDURE DIVISION.
+       MAIN-ENTRY.
+           PERFORM HANDLE-REQUEST.
+           STOP RUN.
+       HANDLE-REQUEST.
+           DISPLAY "Hello from Solid!".

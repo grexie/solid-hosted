@@ -1,0 +1,1433 @@
+{
+  "version": 1,
+  "language_count": 22,
+  "plugin_count": 23,
+  "default_slug": "typescript",
+  "hosted_domain": "grexie.dev",
+  "docker_images": {
+    "builder": "ghcr.io/grexie/solid-builder:0.9",
+    "runtime": "ghcr.io/grexie/solid-runtime:0.9"
+  },
+  "entries": [
+    {
+      "slug": "typescript",
+      "name": "TypeScript",
+      "kind": "language",
+      "code": "SOL-TS",
+      "flag": "--typescript",
+      "aliases": [
+        "--ts"
+      ],
+      "packaging": "package.json, tsconfig.json",
+      "solid_config": "package.json \"solid\" key, or sibling solid.toml",
+      "build_cmd": "solid build --typescript . -o app.solid",
+      "precompile_cmd": "solid build --typescript . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via handleRequest() returning a string response.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Strict zero-any TypeScript compiler with number -> f64, deep type traversal, and package.json solid manifests.",
+      "zip_url": "/quickstart/typescript.zip",
+      "files": [
+        {
+          "path": "package.json",
+          "url": "/quickstart/typescript/package.json",
+          "content": "{\n  \"name\": \"solid-quickstart-ts\",\n  \"version\": \"1.0.0\",\n  \"main\": \"src/index.ts\",\n  \"solid\": {\n    \"name\": \"solid-quickstart-ts\",\n    \"entry\": \"app.solid\",\n    \"mode\": \"auto\",\n    \"http_bind\": \"0.0.0.0:8080\",\n    \"metering\": {\n      \"fuel_default\": 10000000,\n      \"epoch_interval_ms\": 10,\n      \"max_memory_bytes\": 33554432\n    }\n  }\n}\n"
+        },
+        {
+          "path": "src/index.ts",
+          "url": "/quickstart/typescript/src/index.ts",
+          "content": "export function handleRequest(method: string, path: string): string {\n  const custom: string = process.env.GREETING ?? \"\";\n  if (custom.length > 0) {\n    return custom + \"\\n\";\n  }\n  return \"Hello from Solid!\\n\";\n}\n"
+        },
+        {
+          "path": "tsconfig.json",
+          "url": "/quickstart/typescript/tsconfig.json",
+          "content": "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"strict\": true,\n    \"noImplicitAny\": true\n  },\n  \"include\": [\"src/**/*.ts\"]\n}\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/typescript/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/typescript/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/typescript/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/typescript/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --typescript . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/typescript/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-typescript:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "rust",
+      "name": "Rust",
+      "kind": "language",
+      "code": "SOL-RS",
+      "flag": "--rust",
+      "aliases": [],
+      "packaging": "Cargo.toml, src/main.rs",
+      "solid_config": "[package.metadata.solid], or sibling solid.toml",
+      "build_cmd": "solid build --rust . -o app.solid",
+      "precompile_cmd": "solid build --rust . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via handle_request() with zero LLVM dependency.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Solid-focused Rust syntax lowering directly to canonical Solid IR with zero LLVM dependency.",
+      "zip_url": "/quickstart/rust.zip",
+      "files": [
+        {
+          "path": "Cargo.toml",
+          "url": "/quickstart/rust/Cargo.toml",
+          "content": "[package]\nname = \"solid-quickstart-rust\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[package.metadata.solid]\nhttp_bind = \"0.0.0.0:8080\"\nfuel_default = 10000000\nmax_memory_bytes = 33554432\n"
+        },
+        {
+          "path": "src/main.rs",
+          "url": "/quickstart/rust/src/main.rs",
+          "content": "pub fn handle_request() -> String {\n    let custom = getenv(\"GREETING\");\n    if custom.len() > 0 {\n        return custom + \"\\n\";\n    }\n    \"Hello from Solid!\\n\"\n}\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/rust/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/rust/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/rust/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/rust/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --rust . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/rust/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-rust:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "go",
+      "name": "Go",
+      "kind": "language",
+      "code": "SOL-GO",
+      "flag": "--go",
+      "aliases": [],
+      "packaging": "go.mod, main.go",
+      "solid_config": "Sibling solid.toml",
+      "build_cmd": "solid build --go . -o app.solid",
+      "precompile_cmd": "solid build --go . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via handleRequest() without needing net/http or a Go GC runtime.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Go module packages, structs, methods, slices, and defer compiled directly into compact WASI P2 components.",
+      "zip_url": "/quickstart/go.zip",
+      "files": [
+        {
+          "path": "go.mod",
+          "url": "/quickstart/go/go.mod",
+          "content": "module solid-quickstart-go\n\ngo 1.22\n"
+        },
+        {
+          "path": "main.go",
+          "url": "/quickstart/go/main.go",
+          "content": "package main\n\nfunc handleRequest() string {\n\tcustom := getenv(\"GREETING\")\n\tif len(custom) > 0 {\n\t\treturn custom + \"\\n\"\n\t}\n\treturn \"Hello from Solid!\\n\"\n}\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/go/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-go\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/go/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/go/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/go/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/go/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --go . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/go/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-go:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "c",
+      "name": "C",
+      "kind": "language",
+      "code": "SOL-C",
+      "flag": "--c",
+      "aliases": [],
+      "packaging": "CMakeLists.txt, main.c",
+      "solid_config": "Sibling solid.toml",
+      "build_cmd": "solid build --c . -o app.solid",
+      "precompile_cmd": "solid build --c . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via handle_request() without libc bloat or LLVM.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Deterministic C11-style procedural code with structs, arrays, and printf without libc bloat or LLVM.",
+      "zip_url": "/quickstart/c.zip",
+      "files": [
+        {
+          "path": "CMakeLists.txt",
+          "url": "/quickstart/c/CMakeLists.txt",
+          "content": "cmake_minimum_required(VERSION 3.24)\nproject(solid_quickstart_c C)\nadd_executable(solid_quickstart_c main.c)\n"
+        },
+        {
+          "path": "main.c",
+          "url": "/quickstart/c/main.c",
+          "content": "const char* handle_request() {\n    return \"Hello from Solid!\\n\";\n}\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/c/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-c\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/c/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/c/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/c/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/c/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --c . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/c/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-c:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "cpp",
+      "name": "C++",
+      "kind": "language",
+      "code": "SOL-CPP",
+      "flag": "--cpp",
+      "aliases": [],
+      "packaging": "CMakeLists.txt, main.cpp",
+      "solid_config": "Sibling solid.toml",
+      "build_cmd": "solid build --cpp . -o app.solid",
+      "precompile_cmd": "solid build --cpp . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via handle_request() returning std::string.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Modern C++ classes, namespaces, auto, std::cout, and std::vector compiled to compact Solid IR.",
+      "zip_url": "/quickstart/cpp.zip",
+      "files": [
+        {
+          "path": "CMakeLists.txt",
+          "url": "/quickstart/cpp/CMakeLists.txt",
+          "content": "cmake_minimum_required(VERSION 3.24)\nproject(solid_quickstart_cpp CXX)\nset(CMAKE_CXX_STANDARD 20)\nadd_executable(solid_quickstart_cpp main.cpp)\n"
+        },
+        {
+          "path": "main.cpp",
+          "url": "/quickstart/cpp/main.cpp",
+          "content": "#include <string>\n\nstd::string handle_request() {\n    return \"Hello from Solid!\\n\";\n}\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/cpp/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-cpp\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/cpp/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/cpp/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/cpp/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/cpp/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --cpp . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/cpp/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-cpp:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "java",
+      "name": "Java",
+      "kind": "language",
+      "code": "SOL-JV",
+      "flag": "--java",
+      "aliases": [],
+      "packaging": "settings.gradle.kts, build.gradle.kts, src/main/java/Main.java",
+      "solid_config": "Sibling solid.toml",
+      "build_cmd": "solid build --java . -o app.solid",
+      "precompile_cmd": "solid build --java . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via static handleRequest() with zero JVM startup overhead.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Modern Gradle multi-project Java classes, methods, records, and collections with zero JVM startup overhead.",
+      "zip_url": "/quickstart/java.zip",
+      "files": [
+        {
+          "path": "build.gradle.kts",
+          "url": "/quickstart/java/build.gradle.kts",
+          "content": "plugins {\n    application\n}\n\napplication {\n    mainClass.set(\"Main\")\n}\n"
+        },
+        {
+          "path": "settings.gradle.kts",
+          "url": "/quickstart/java/settings.gradle.kts",
+          "content": "rootProject.name = \"solid-quickstart-java\"\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/java/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-java\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        },
+        {
+          "path": "src/main/java/Main.java",
+          "url": "/quickstart/java/src/main/java/Main.java",
+          "content": "public class Main {\n    public static String handleRequest() {\n        return \"Hello from Solid!\\n\";\n    }\n}\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/java/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/java/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/java/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/java/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --java . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/java/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-java:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "python",
+      "name": "Python",
+      "kind": "language",
+      "code": "SOL-PY",
+      "flag": "--python",
+      "aliases": [],
+      "packaging": "pyproject.toml, main.py",
+      "solid_config": "[tool.solid], or sibling solid.toml",
+      "build_cmd": "solid build --python . -o app.solid",
+      "precompile_cmd": "solid build --python . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via typed def handle_request() -> str without CPython.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Typed Python with strict zero-Any enforcement, f-strings, dataclasses, and list comprehensions.",
+      "zip_url": "/quickstart/python.zip",
+      "files": [
+        {
+          "path": "main.py",
+          "url": "/quickstart/python/main.py",
+          "content": "def handle_request() -> str:\n    return \"Hello from Solid!\\n\"\n"
+        },
+        {
+          "path": "pyproject.toml",
+          "url": "/quickstart/python/pyproject.toml",
+          "content": "[project]\nname = \"solid-quickstart-python\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\n\n[tool.solid]\nhttp_bind = \"0.0.0.0:8080\"\nfuel_default = 10000000\nmax_memory_bytes = 33554432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/python/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/python/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/python/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/python/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --python . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/python/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-python:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "fortran",
+      "name": "Fortran",
+      "kind": "language",
+      "code": "SOL-F90",
+      "flag": "--fortran",
+      "aliases": [
+        "--f90"
+      ],
+      "packaging": "fpm.toml, src/main.f90",
+      "solid_config": "Sibling solid.toml",
+      "build_cmd": "solid build --fortran . -o app.solid",
+      "precompile_cmd": "solid build --fortran . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via character function handle_request() compiled to compact WASI P2.",
+      "expected_body": "Hello from Solid!",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Modern Fortran 90+ modules, derived types, arrays, recursion, and math intrinsics compiled to compact WASI P2.",
+      "zip_url": "/quickstart/fortran.zip",
+      "files": [
+        {
+          "path": "fpm.toml",
+          "url": "/quickstart/fortran/fpm.toml",
+          "content": "name = \"solid-quickstart-fortran\"\nversion = \"0.1.0\"\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/fortran/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-fortran\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        },
+        {
+          "path": "src/main.f90",
+          "url": "/quickstart/fortran/src/main.f90",
+          "content": "module app\n  implicit none\ncontains\n  function handle_request() result(resp)\n    character(len=64) :: resp\n    resp = \"Hello from Solid!\"\n  end function handle_request\nend module app\n\nprogram main\n  use app\n  print *, handle_request()\nend program main\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/fortran/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/fortran/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/fortran/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/fortran/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --fortran . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/fortran/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-fortran:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "haskell",
+      "name": "Haskell",
+      "kind": "language",
+      "code": "SOL-HS",
+      "flag": "--haskell",
+      "aliases": [
+        "--hs"
+      ],
+      "packaging": "solid-quickstart.cabal, src/Main.hs",
+      "solid_config": "Sibling solid.toml",
+      "build_cmd": "solid build --haskell . -o app.solid",
+      "precompile_cmd": "solid build --haskell . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via handleRequest :: String without GHC.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Functional Haskell with pattern matching, guards, data records, and do-blocks compiled ahead of time without GHC.",
+      "zip_url": "/quickstart/haskell.zip",
+      "files": [
+        {
+          "path": "solid-quickstart.cabal",
+          "url": "/quickstart/haskell/solid-quickstart.cabal",
+          "content": "cabal-version: 3.0\nname: solid-quickstart-haskell\nversion: 0.1.0.0\n\nexecutable solid-quickstart-haskell\n  main-is: Main.hs\n  hs-source-dirs: src\n  default-language: Haskell2010\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/haskell/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-haskell\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        },
+        {
+          "path": "src/Main.hs",
+          "url": "/quickstart/haskell/src/Main.hs",
+          "content": "module Main where\n\nhandleRequest :: String -> String\nhandleRequest _ = \"Hello from Solid!\\n\"\n\nmain :: IO ()\nmain = putStrLn (handleRequest \"/\")\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/haskell/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/haskell/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/haskell/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/haskell/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --haskell . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/haskell/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-haskell:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "ruby",
+      "name": "Ruby",
+      "kind": "language",
+      "code": "SOL-RB",
+      "flag": "--ruby",
+      "aliases": [],
+      "packaging": "Gemfile, main.rb",
+      "solid_config": "Sibling solid.toml",
+      "build_cmd": "solid build --ruby . -o app.solid",
+      "precompile_cmd": "solid build --ruby . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via def handle_request without CRuby.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Idiomatic Ruby classes, def/end methods, string interpolation, and arrays compiled to compact Wasm.",
+      "zip_url": "/quickstart/ruby.zip",
+      "files": [
+        {
+          "path": "Gemfile",
+          "url": "/quickstart/ruby/Gemfile",
+          "content": "source \"https://rubygems.org\"\n"
+        },
+        {
+          "path": "main.rb",
+          "url": "/quickstart/ruby/main.rb",
+          "content": "def handle_request\n  \"Hello from Solid!\\n\"\nend\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/ruby/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-ruby\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/ruby/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/ruby/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/ruby/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/ruby/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --ruby . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/ruby/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-ruby:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "swift",
+      "name": "Swift",
+      "kind": "language",
+      "code": "SOL-SW",
+      "flag": "--swift",
+      "aliases": [],
+      "packaging": "Package.swift, Sources/main.swift",
+      "solid_config": "Sibling solid.toml",
+      "build_cmd": "solid build --swift . -o app.solid",
+      "precompile_cmd": "solid build --swift . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via func handleRequest() -> String.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Expressive Swift functions, structs, classes, optionals, and string interpolation targeting WASI Preview 2.",
+      "zip_url": "/quickstart/swift.zip",
+      "files": [
+        {
+          "path": "Package.swift",
+          "url": "/quickstart/swift/Package.swift",
+          "content": "// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(\n    name: \"solid-quickstart-swift\",\n    targets: [\n        .executableTarget(name: \"solid-quickstart-swift\", path: \"Sources\")\n    ]\n)\n"
+        },
+        {
+          "path": "Sources/main.swift",
+          "url": "/quickstart/swift/Sources/main.swift",
+          "content": "func handleRequest() -> String {\n    return \"Hello from Solid!\\n\"\n}\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/swift/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-swift\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/swift/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/swift/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/swift/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/swift/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --swift . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/swift/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-swift:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "cs",
+      "name": "C#",
+      "kind": "language",
+      "code": "SOL-CS",
+      "flag": "--cs",
+      "aliases": [
+        "--csharp"
+      ],
+      "packaging": "SolidQuickstart.csproj, Program.cs",
+      "solid_config": "Sibling solid.toml",
+      "build_cmd": "solid build --cs . -o app.solid",
+      "precompile_cmd": "solid build --cs . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via static string HandleRequest() without a CLR runtime.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Modern C# classes, records, properties, string interpolation, and Console.WriteLine without a CLR runtime.",
+      "zip_url": "/quickstart/cs.zip",
+      "files": [
+        {
+          "path": "Program.cs",
+          "url": "/quickstart/cs/Program.cs",
+          "content": "public class Program {\n    public static string HandleRequest() {\n        return \"Hello from Solid!\\n\";\n    }\n}\n"
+        },
+        {
+          "path": "SolidQuickstart.csproj",
+          "url": "/quickstart/cs/SolidQuickstart.csproj",
+          "content": "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net8.0</TargetFramework>\n  </PropertyGroup>\n</Project>\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/cs/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-cs\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/cs/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/cs/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/cs/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/cs/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --cs . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/cs/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-cs:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "vb",
+      "name": "Visual Basic",
+      "kind": "language",
+      "code": "SOL-VB",
+      "flag": "--vb",
+      "aliases": [
+        "--visual-basic"
+      ],
+      "packaging": "SolidQuickstart.vbproj, Program.vb",
+      "solid_config": "Sibling solid.toml",
+      "build_cmd": "solid build --vb . -o app.solid",
+      "precompile_cmd": "solid build --vb . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via Function HandleRequest() As String.",
+      "expected_body": "Hello from Solid!",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Visual Basic Module/Sub/Function/Class programs compiled straight into deterministic WASI P2 modules.",
+      "zip_url": "/quickstart/vb.zip",
+      "files": [
+        {
+          "path": "Program.vb",
+          "url": "/quickstart/vb/Program.vb",
+          "content": "Module Program\n    Function HandleRequest() As String\n        Return \"Hello from Solid!\"\n    End Function\nEnd Module\n"
+        },
+        {
+          "path": "SolidQuickstart.vbproj",
+          "url": "/quickstart/vb/SolidQuickstart.vbproj",
+          "content": "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net8.0</TargetFramework>\n  </PropertyGroup>\n</Project>\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/vb/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-vb\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/vb/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/vb/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/vb/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/vb/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --vb . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/vb/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-vb:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "apl",
+      "name": "APL",
+      "kind": "language",
+      "code": "SOL-APL",
+      "flag": "--apl",
+      "aliases": [],
+      "packaging": "calc.apl, server.ts",
+      "solid_config": "Optional sibling solid.toml",
+      "build_cmd": "solid build --typescript server.ts --link apl:calc.apl -o app.solid",
+      "precompile_cmd": "solid build --typescript server.ts --link apl:calc.apl --precompile -o app.solid",
+      "http_mode": "wrapper",
+      "selector_label": "APL — HTTP via wrapper",
+      "exemption_reason": "APL is a mathematical array-notation language whose Solid compiler models numeric dfns (LangType::F64 in crates/solid-compiler/src/frontends/apl.rs:703-717) rather than HTTP request strings. The quickstart uses Solid's cross-language IR linker (--link apl:calc.apl) with a minimal TypeScript HTTP wrapper that calls the APL dfn directly at runtime.",
+      "http_summary": "Exempt from standalone HTTP (array math language); served via a TypeScript HTTP wrapper linked directly to APL IR (--link apl:calc.apl).",
+      "expected_body": "Hello from Solid! (APL +/⍳10 = 55)\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Classic APL (A Programming Language) with right-to-left evaluation, Unicode glyphs, iota, reductions, and recursive dfns.",
+      "zip_url": "/quickstart/apl.zip",
+      "files": [
+        {
+          "path": "calc.apl",
+          "url": "/quickstart/apl/calc.apl",
+          "content": "⍝ APL array calculation: sum of integers 1..n (+/ ⍳ n)\nsum_iota ← { +/ ⍳ ⍵ }\n"
+        },
+        {
+          "path": "server.ts",
+          "url": "/quickstart/apl/server.ts",
+          "content": "// Cross-language HTTP wrapper linked to calc.apl via `solid build --typescript server.ts --link apl:calc.apl`\ndeclare function sum_iota(n: number): number;\n\nexport function handleRequest(): string {\n  const total: number = sum_iota(10);\n  return \"Hello from Solid! (APL +/⍳10 = \" + total + \")\\n\";\n}\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/apl/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-apl\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/apl/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/apl/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/apl/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/apl/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --typescript server.ts --link apl:calc.apl --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/apl/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-apl:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "cobol",
+      "name": "COBOL",
+      "kind": "language",
+      "code": "SOL-COB",
+      "flag": "--cobol",
+      "aliases": [
+        "--cob"
+      ],
+      "packaging": "main.cob",
+      "solid_config": "Optional sibling solid.toml",
+      "build_cmd": "solid build --cobol . -o app.solid",
+      "precompile_cmd": "solid build --cobol . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via a HANDLE-REQUEST paragraph capturing DISPLAY output as the HTTP response body.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Classic COBOL DIVISIONS, WORKING-STORAGE PIC variables, PERFORM VARYING loops, COMPUTE, and DISPLAY without GnuCOBOL.",
+      "zip_url": "/quickstart/cobol.zip",
+      "files": [
+        {
+          "path": "main.cob",
+          "url": "/quickstart/cobol/main.cob",
+          "content": "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. SOLID-QUICKSTART-COBOL.\n       PROCEDURE DIVISION.\n       MAIN-ENTRY.\n           PERFORM HANDLE-REQUEST.\n           STOP RUN.\n       HANDLE-REQUEST.\n           DISPLAY \"Hello from Solid!\".\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/cobol/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-cobol\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/cobol/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/cobol/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/cobol/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/cobol/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --cobol . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/cobol/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-cobol:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "kotlin",
+      "name": "Kotlin",
+      "kind": "language",
+      "code": "SOL-KT",
+      "flag": "--kotlin",
+      "aliases": [
+        "--kt"
+      ],
+      "packaging": "build.gradle.kts, Main.kt",
+      "solid_config": "Optional sibling solid.toml",
+      "build_cmd": "solid build --kotlin . -o app.solid",
+      "precompile_cmd": "solid build --kotlin . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via fun handleRequest(): String without a JVM.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Modern Kotlin functions, data classes, when expressions, ranges, and string templates compiled ahead of time without JVM.",
+      "zip_url": "/quickstart/kotlin.zip",
+      "files": [
+        {
+          "path": "Main.kt",
+          "url": "/quickstart/kotlin/Main.kt",
+          "content": "fun handleRequest(): String {\n    return \"Hello from Solid!\\n\"\n}\n"
+        },
+        {
+          "path": "build.gradle.kts",
+          "url": "/quickstart/kotlin/build.gradle.kts",
+          "content": "plugins {\n    kotlin(\"jvm\") version \"2.0.0\"\n}\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/kotlin/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-kotlin\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/kotlin/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/kotlin/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/kotlin/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/kotlin/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --kotlin . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/kotlin/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-kotlin:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "zig",
+      "name": "Zig",
+      "kind": "language",
+      "code": "SOL-ZIG",
+      "flag": "--zig",
+      "aliases": [],
+      "packaging": "build.zig, main.zig",
+      "solid_config": "Optional sibling solid.toml",
+      "build_cmd": "solid build --zig . -o app.solid",
+      "precompile_cmd": "solid build --zig . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via pub fn handle_request() []const u8 with zero LLVM.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Solid-focused Zig structs, methods, loops, slices, and std.debug.print compiled cleanly with zero LLVM.",
+      "zip_url": "/quickstart/zig.zip",
+      "files": [
+        {
+          "path": "build.zig",
+          "url": "/quickstart/zig/build.zig",
+          "content": "const std = @import(\"std\");\n\npub fn build(b: *std.Build) void {\n    const exe = b.addExecutable(.{\n        .name = \"solid-quickstart-zig\",\n        .root_source_file = b.path(\"main.zig\"),\n    });\n    b.installArtifact(exe);\n}\n"
+        },
+        {
+          "path": "main.zig",
+          "url": "/quickstart/zig/main.zig",
+          "content": "pub fn handle_request() []const u8 {\n    return \"Hello from Solid!\\n\";\n}\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/zig/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-zig\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/zig/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/zig/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/zig/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/zig/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --zig . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/zig/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-zig:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "erlang",
+      "name": "Erlang",
+      "kind": "language",
+      "code": "SOL-ERL",
+      "flag": "--erlang",
+      "aliases": [
+        "--erl"
+      ],
+      "packaging": "rebar.config, main.erl",
+      "solid_config": "Optional sibling solid.toml",
+      "build_cmd": "solid build --erlang . -o app.solid",
+      "precompile_cmd": "solid build --erlang . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via handle_request/0 without BEAM.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Functional Erlang modules with multi-clause pattern matching, when guards, lists, and io:format without BEAM.",
+      "zip_url": "/quickstart/erlang.zip",
+      "files": [
+        {
+          "path": "main.erl",
+          "url": "/quickstart/erlang/main.erl",
+          "content": "-module(main).\n-export([handle_request/0]).\n\nhandle_request() ->\n    \"Hello from Solid!\\n\".\n"
+        },
+        {
+          "path": "rebar.config",
+          "url": "/quickstart/erlang/rebar.config",
+          "content": "{erl_opts, [debug_info]}.\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/erlang/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-erlang\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/erlang/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/erlang/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/erlang/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/erlang/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --erlang . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/erlang/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-erlang:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "lua",
+      "name": "Lua",
+      "kind": "language",
+      "code": "SOL-LUA",
+      "flag": "--lua",
+      "aliases": [],
+      "packaging": "main.lua",
+      "solid_config": "Optional sibling solid.toml",
+      "build_cmd": "solid build --lua . -o app.solid",
+      "precompile_cmd": "solid build --lua . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via function handle_request() compiled ahead of time.",
+      "expected_body": "Hello from Solid!\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Idiomatic Lua 5.4 scripts with 1-based tables, numeric/ipairs loops, string concat, and math stdlib.",
+      "zip_url": "/quickstart/lua.zip",
+      "files": [
+        {
+          "path": "main.lua",
+          "url": "/quickstart/lua/main.lua",
+          "content": "function handle_request()\n  return \"Hello from Solid!\\n\"\nend\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/lua/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-lua\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/lua/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/lua/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/lua/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/lua/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --lua . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/lua/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-lua:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "pascal",
+      "name": "Pascal",
+      "kind": "language",
+      "code": "SOL-PAS",
+      "flag": "--pascal",
+      "aliases": [
+        "--pas"
+      ],
+      "packaging": "main.pas",
+      "solid_config": "Optional sibling solid.toml",
+      "build_cmd": "solid build --pascal . -o app.solid",
+      "precompile_cmd": "solid build --pascal . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via function handle_request: string.",
+      "expected_body": "Hello from Solid!",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Classic ISO/Free Pascal programs, records, functions, procedures, and WriteLn compiled directly to WASI P2.",
+      "zip_url": "/quickstart/pascal.zip",
+      "files": [
+        {
+          "path": "main.pas",
+          "url": "/quickstart/pascal/main.pas",
+          "content": "program SolidQuickstart;\n\nfunction handle_request: string;\nbegin\n  handle_request := 'Hello from Solid!';\nend;\n\nbegin\n  WriteLn(handle_request());\nend.\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/pascal/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-pascal\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/pascal/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/pascal/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/pascal/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/pascal/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --pascal . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/pascal/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-pascal:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "ada",
+      "name": "Ada",
+      "kind": "language",
+      "code": "SOL-ADA",
+      "flag": "--ada",
+      "aliases": [],
+      "packaging": "main.adb",
+      "solid_config": "Optional sibling solid.toml",
+      "build_cmd": "solid build --ada . -o app.solid",
+      "precompile_cmd": "solid build --ada . --precompile -o app.solid",
+      "http_mode": "direct",
+      "http_summary": "Exports wasi:http/incoming-handler directly via function Handle_Request return String without GNAT.",
+      "expected_body": "Hello from Solid!",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Strongly typed Ada procedures, nested functions, records, loops, attributes ('Image/'Length), and Ada.Text_IO without GNAT.",
+      "zip_url": "/quickstart/ada.zip",
+      "files": [
+        {
+          "path": "main.adb",
+          "url": "/quickstart/ada/main.adb",
+          "content": "with Ada.Text_IO; use Ada.Text_IO;\n\nprocedure Main is\n   function Handle_Request return String is\n   begin\n      return \"Hello from Solid!\";\n   end Handle_Request;\nbegin\n   Put_Line(Handle_Request());\nend Main;\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/ada/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-ada\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/ada/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/ada/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/ada/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/ada/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --ada . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/ada/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-ada:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "prolog",
+      "name": "Prolog",
+      "kind": "language",
+      "code": "SOL-PL",
+      "flag": "--prolog",
+      "aliases": [
+        "--pro"
+      ],
+      "packaging": "rules.pl, server.ts",
+      "solid_config": "Optional sibling solid.toml",
+      "build_cmd": "solid build --typescript server.ts --link prolog:rules.pl -o app.solid",
+      "precompile_cmd": "solid build --typescript server.ts --link prolog:rules.pl --precompile -o app.solid",
+      "http_mode": "wrapper",
+      "selector_label": "Prolog — HTTP via wrapper",
+      "exemption_reason": "Prolog is a declarative logic-programming language designed around facts, rules, and relational unification rather than HTTP server handlers (crates/solid-compiler/src/frontends/prolog.rs:1185-1235). The quickstart uses Solid's cross-language IR linker (--link prolog:rules.pl) with a minimal TypeScript HTTP wrapper that calls the Prolog predicate directly at runtime.",
+      "http_summary": "Exempt from standalone HTTP (logic programming language); served via a TypeScript HTTP wrapper linked directly to Prolog IR (--link prolog:rules.pl).",
+      "expected_body": "Hello from Solid! (Prolog fib(10) = 55)\n",
+      "expected_content_type": "text/plain; charset=utf-8",
+      "description": "Logic programming in Prolog with facts, unification rules, arithmetic is, recursion, and write/writeln.",
+      "zip_url": "/quickstart/prolog.zip",
+      "files": [
+        {
+          "path": "rules.pl",
+          "url": "/quickstart/prolog/rules.pl",
+          "content": "% Prolog logic predicate computing Fibonacci numbers\nfib(0, 0).\nfib(1, 1).\nfib(N, R) :-\n    N > 1,\n    N1 is N - 1,\n    N2 is N - 2,\n    fib(N1, R1),\n    fib(N2, R2),\n    R is R1 + R2.\n"
+        },
+        {
+          "path": "server.ts",
+          "url": "/quickstart/prolog/server.ts",
+          "content": "// Cross-language HTTP wrapper linked to rules.pl via `solid build --typescript server.ts --link prolog:rules.pl`\ndeclare function fib(n: number): number;\n\nexport function handleRequest(): string {\n  const result: number = fib(10);\n  return \"Hello from Solid! (Prolog fib(10) = \" + result + \")\\n\";\n}\n"
+        },
+        {
+          "path": "solid.toml",
+          "url": "/quickstart/prolog/solid.toml",
+          "content": "[app]\nname = \"solid-quickstart-prolog\"\nentry = \"app.solid\"\nmode = \"auto\"\nhttp_bind = \"0.0.0.0:8080\"\n\n[metering]\nfuel_default = 10_000_000\nepoch_interval_ms = 10\ntimeout_ms = 2_000\nmax_memory_bytes = 33_554_432\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/prolog/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/prolog/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/prolog/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/prolog/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --typescript server.ts --link prolog:rules.pl --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/prolog/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-prolog:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/data\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    },
+    {
+      "slug": "pages",
+      "name": "Grexie Pages",
+      "kind": "pages",
+      "code": "SOL-PG",
+      "flag": "--pages",
+      "aliases": [],
+      "packaging": "index.md, index.css",
+      "solid_config": "Not required (generated automatically by solid build --pages)",
+      "build_cmd": "solid build --pages . -o app.solid",
+      "precompile_cmd": "solid build --pages . --precompile -o app.solid",
+      "http_mode": "pages",
+      "http_summary": "Compiles Markdown and CSS into a portable .solid HTTP server exporting wasi:http/incoming-handler with embedded /public VFS.",
+      "expected_body": "Hello from Solid!",
+      "expected_content_type": "text/html",
+      "description": "Compile a directory of GitHub Markdown, header/sidebar/footer layouts, cascading CSS, social embeds, and [login] into a portable .solid site.",
+      "zip_url": "/quickstart/pages.zip",
+      "files": [
+        {
+          "path": "index.css",
+          "url": "/quickstart/pages/index.css",
+          "content": ":root {\n  color-scheme: light dark;\n  font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif;\n}\n\nbody {\n  max-width: 720px;\n  margin: 4rem auto;\n  padding: 0 1.5rem;\n  line-height: 1.65;\n}\n"
+        },
+        {
+          "path": "index.md",
+          "url": "/quickstart/pages/index.md",
+          "content": "---\ntitle: Hello from Solid\n---\n\n# Hello from Solid!\n\nThis site was compiled from Markdown into a portable `.solid` WASI Preview 2 HTTP server with Grexie Pages.\n"
+        }
+      ],
+      "docker_files": [
+        {
+          "path": ".dockerignore",
+          "url": "/quickstart/pages/.dockerignore",
+          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+        },
+        {
+          "path": ".env.example",
+          "url": "/quickstart/pages/.env.example",
+          "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": "Caddyfile",
+          "url": "/quickstart/pages/Caddyfile",
+          "content": "{$SITE_DOMAIN:localhost} {\n    reverse_proxy app:8080\n}\n"
+        },
+        {
+          "path": "Dockerfile",
+          "url": "/quickstart/pages/Dockerfile",
+          "content": "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/grexie/solid-builder:0.9 AS builder\nWORKDIR /app\nCOPY . .\n\n# Compile ahead of time (.cwasm embedded) and package a signed self-booting executable.\n# Signing key is passed via a BuildKit secret mount so private keys never enter image layers.\nRUN --mount=type=secret,id=solid_signing_key,required=false \\\n    mkdir -p /out && \\\n    solid build --pages . --precompile -o app.solid && \\\n    if [ -s /run/secrets/solid_signing_key ]; then \\\n      solid pkg app.solid -o /out/solid-app --sign-key \"$(tr -d '\\r\\n' < /run/secrets/solid_signing_key)\"; \\\n    else \\\n      solid pkg app.solid -o /out/solid-app; \\\n    fi\n\nFROM ghcr.io/grexie/solid-runtime:0.9\nCOPY --from=builder --chown=65532:65532 /out/solid-app /app/solid-app\nEXPOSE 8080\nENTRYPOINT [\"/app/solid-app\"]\n"
+        },
+        {
+          "path": "docker-compose.yml",
+          "url": "/quickstart/pages/docker-compose.yml",
+          "content": "services:\n  app:\n    build:\n      context: .\n      dockerfile: Dockerfile\n    image: solid-quickstart-pages:local\n    ports:\n      - \"127.0.0.1:8080:8080\"\n    env_file:\n      - path: .env\n        required: false\n    environment:\n      PORT: \"8080\"\n      GREETING: \"${GREETING:-Hello from Solid!}\"\n      SOLID_MOUNT: \"/data:/content\"\n      SOLID_FUEL_DEFAULT: \"${SOLID_FUEL_DEFAULT:-10000000}\"\n      SOLID_TIMEOUT_MS: \"${SOLID_TIMEOUT_MS:-2000}\"\n      SOLID_MAX_MEMORY_BYTES: \"${SOLID_MAX_MEMORY_BYTES:-33554432}\"\n      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):\n      # SOLID_TRUSTED_KEY: \"${SOLID_TRUSTED_KEY:-}\"\n    # Optional Docker Compose secrets (never commit secret files to Git):\n    # secrets:\n    #   - app_secret\n    volumes:\n      - app_data:/data\n    read_only: true\n    tmpfs:\n      - /tmp\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    mem_limit: 128m\n    cpus: 0.5\n    restart: unless-stopped\n\n  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).\n  # Start with: docker compose --profile https up --build -d\n  caddy:\n    image: caddy:2-alpine\n    profiles: [\"https\"]\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      SITE_DOMAIN: \"${SITE_DOMAIN:-localhost}\"\n    volumes:\n      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - caddy_data:/data\n      - caddy_config:/config\n    depends_on:\n      - app\n    restart: unless-stopped\n\nvolumes:\n  app_data:\n  caddy_data:\n  caddy_config:\n\n# secrets:\n#   app_secret:\n#     file: ./secrets/app_secret.txt\n"
+        }
+      ]
+    }
+  ]
+}

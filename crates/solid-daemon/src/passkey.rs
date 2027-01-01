@@ -9,8 +9,9 @@ use p256::ecdsa::signature::Verifier as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solid_hosted_common::{
-    AccountRecord, AccountStore, BillingMode, McpTokenRecord, OrgRole, OrgUser, PasskeyCredential,
-    PasskeyInvite, SessionRecord, DEFAULT_MCP_TOKEN_TTL_SECS, DEFAULT_SESSION_TTL_SECS,
+    AccountRecord, AccountStore, AppsWithoutPackagePolicy, BillingMode, McpTokenRecord, OrgRole,
+    OrgUser, PasskeyCredential, PasskeyInvite, SessionRecord, DEFAULT_MCP_TOKEN_TTL_SECS,
+    DEFAULT_SESSION_TTL_SECS, TRIAL_SCOPED_OAUTH_SCOPES,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -63,6 +64,8 @@ pub struct StoredPasskeyChallenge {
     pub user_id: Option<String>,
     pub username: Option<String>,
     pub invite_token: Option<String>,
+    #[serde(default)]
+    pub oauth_context: Option<serde_json::Value>,
     pub expires_at_epoch_s: u64,
 }
 
@@ -84,6 +87,7 @@ struct PendingChallenge {
     user_id: Option<String>,
     username: Option<String>,
     invite_token: Option<String>,
+    oauth_context: Option<serde_json::Value>,
 }
 
 #[derive(Clone)]
@@ -308,6 +312,17 @@ impl PasskeyAuth {
 
     /// Atomically removes and returns a newly generated challenge for cluster persistence in DynamoDB
     /// so no stale copy remains in local RAM on Replica A (SOLID-012).
+    /// Attaches OAuth / signup-ticket context to a newly minted registration challenge.
+    pub fn attach_oauth_context(&self, challenge: &str, ctx: serde_json::Value) -> bool {
+        let mut map = self.challenges.lock().unwrap();
+        if let Some(p) = map.get_mut(challenge) {
+            p.oauth_context = Some(ctx);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn take_stored_challenge(
         &self,
         challenge: &str,
@@ -323,6 +338,7 @@ impl PasskeyAuth {
             user_id: p.user_id,
             username: p.username,
             invite_token: p.invite_token,
+            oauth_context: p.oauth_context,
             expires_at_epoch_s: now_epoch_s() + CHALLENGE_TTL_SECS,
         })
     }
@@ -338,6 +354,7 @@ impl PasskeyAuth {
             user_id: p.user_id.clone(),
             username: p.username.clone(),
             invite_token: p.invite_token.clone(),
+            oauth_context: p.oauth_context.clone(),
             expires_at_epoch_s: now_epoch_s() + CHALLENGE_TTL_SECS,
         })
     }
@@ -354,6 +371,7 @@ impl PasskeyAuth {
                 user_id: stored.user_id,
                 username: stored.username,
                 invite_token: stored.invite_token,
+                oauth_context: stored.oauth_context,
             },
         );
     }
@@ -537,6 +555,7 @@ impl PasskeyAuth {
                 user_id: Some(user_id.clone()),
                 username: Some(username.clone()),
                 invite_token: invite_tok,
+                oauth_context: None,
             },
         );
 
@@ -563,20 +582,20 @@ impl PasskeyAuth {
         }))
     }
 
-    /// Step 2a of Passkey registration: verifies WebAuthn attestation, COSE key, UV/UP, and builds
-    /// the records to persist WITHOUT mutating `store` yet (SOLID-012: prevents premature local
-    /// session minting if DynamoDB `save_credential_unique` fails with 409 Conflict!).
-    pub fn verify_register_without_commit(
+    /// Step 2a of Passkey registration (returning any attached OAuth signup context):
+    /// verifies WebAuthn attestation, COSE key, UV/UP without mutating `store` yet.
+    pub fn verify_register_without_commit_with_context(
         &self,
         req: RegisterVerifyReq,
         store: &AccountStore,
-    ) -> Result<AuthSuccess> {
+    ) -> Result<(AuthSuccess, Option<serde_json::Value>)> {
         let pending = {
             let mut map = self.challenges.lock().unwrap();
             Self::prune_challenges(&mut map);
             map.remove(&req.challenge)
                 .ok_or_else(|| anyhow!("invalid or expired WebAuthn challenge"))?
         };
+        let oauth_ctx = pending.oauth_context.clone();
 
         let client_data_bytes = B64U
             .decode(&req.client_data_json)
@@ -594,7 +613,6 @@ impl PasskeyAuth {
         if !req.id.is_empty() && req.id != cred_id_b64u {
             bail!("credential ID mismatch between response and authData");
         }
-        // SOLID-012: Refuse overwriting an already-registered global credential ID!
         if store.get_credential(&cred_id_b64u).is_some() {
             bail!("conflict: passkey credential_id is already registered");
         }
@@ -638,6 +656,11 @@ impl PasskeyAuth {
                 env_vars: BTreeMap::new(),
                 stripe_customer_id: None,
                 created_at_epoch_s: now_s,
+                package_slots: Vec::new(),
+                apps_without_package: AppsWithoutPackagePolicy::HardStop,
+                trial_granted: false,
+                signup_at_epoch_s: now_s,
+                audit_log: Vec::new(),
             };
             let user = OrgUser {
                 user_id,
@@ -674,14 +697,26 @@ impl PasskeyAuth {
             expires_at_epoch_s: now_s + DEFAULT_SESSION_TTL_SECS,
         };
 
-        Ok(AuthSuccess {
-            account,
-            user,
-            session_token,
-            session_record,
-            credential: cred,
-            consumed_invite,
-        })
+        Ok((
+            AuthSuccess {
+                account,
+                user,
+                session_token,
+                session_record,
+                credential: cred,
+                consumed_invite,
+            },
+            oauth_ctx,
+        ))
+    }
+
+    pub fn verify_register_without_commit(
+        &self,
+        req: RegisterVerifyReq,
+        store: &AccountStore,
+    ) -> Result<AuthSuccess> {
+        self.verify_register_without_commit_with_context(req, store)
+            .map(|(ok, _)| ok)
     }
 
     /// Step 2b of Passkey registration: commits the verified credential, account, user, invite,
@@ -724,6 +759,7 @@ impl PasskeyAuth {
                 user_id: None,
                 username: None,
                 invite_token: None,
+                oauth_context: None,
             },
         );
         serde_json::json!({
@@ -901,6 +937,77 @@ impl PasskeyAuth {
             revoked: false,
             auth_epoch: user.auth_epoch,
             expires_at_epoch_s: now_s + DEFAULT_MCP_TOKEN_TTL_SECS,
+            last_used_at: Some(now_s as i64),
+            trial_scoped: false,
+            client_name: None,
+            bound_client_id: None,
+            bound_app_id: None,
+        };
+        (raw_token, rec)
+    }
+
+    /// Builds a restricted `trial_scoped` MCP bearer token for one-click Passkey onboarding:
+    /// - Strictly limited to `TRIAL_SCOPED_OAUTH_SCOPES` (NO `users:manage`, `billing:checkout`,
+    ///   `env:org`, `domains:write`, `storage:write`)
+    /// - Bound to `bound_client_id` and auto-binds to the first created trial app (`bound_app_id`)
+    /// - Expires no later than the trial expiry (`trial_expires_at_epoch_s`).
+    pub fn build_trial_scoped_mcp_token(
+        &self,
+        org_id: &str,
+        user: &OrgUser,
+        client_name: String,
+        bound_client_id: String,
+        requested_scopes: Option<&[String]>,
+        trial_expires_at_epoch_s: u64,
+    ) -> (String, McpTokenRecord) {
+        let raw_token = format!("sh_live_{}", Self::random_hex(24));
+        let allowed: Vec<String> = TRIAL_SCOPED_OAUTH_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let scopes = match requested_scopes {
+            Some(req) if !req.is_empty() => {
+                let intersected: Vec<String> = allowed
+                    .iter()
+                    .filter(|s| req.iter().any(|r| r == *s))
+                    .cloned()
+                    .collect();
+                if intersected.is_empty() {
+                    allowed
+                } else {
+                    intersected
+                }
+            }
+            _ => allowed,
+        };
+        let now_s = now_epoch_s();
+        let default_exp = now_s.saturating_add(DEFAULT_MCP_TOKEN_TTL_SECS);
+        let exp = if trial_expires_at_epoch_s > now_s {
+            trial_expires_at_epoch_s.min(default_exp)
+        } else {
+            default_exp
+        };
+        let clean_client = if client_name.trim().is_empty() {
+            "AI Agent".to_string()
+        } else {
+            client_name.trim().chars().take(64).collect()
+        };
+        let rec = McpTokenRecord {
+            token_id: format!("tok_{}", Self::random_hex(6)),
+            token_sha256: Self::sha256_hex(&raw_token),
+            account_id: org_id.to_string(),
+            user_id: user.user_id.clone(),
+            name: format!("{clean_client} (Trial OAuth)"),
+            scopes,
+            created_at_epoch_s: now_s,
+            revoked: false,
+            auth_epoch: user.auth_epoch,
+            expires_at_epoch_s: exp,
+            last_used_at: Some(now_s as i64),
+            trial_scoped: true,
+            client_name: Some(clean_client),
+            bound_client_id: Some(bound_client_id),
+            bound_app_id: None,
         };
         (raw_token, rec)
     }

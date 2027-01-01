@@ -1,0 +1,11 @@
+[app]
+name = "solid-quickstart-pascal"
+entry = "app.solid"
+mode = "auto"
+http_bind = "0.0.0.0:8080"
+
+[metering]
+fuel_default = 10_000_000
+epoch_interval_ms = 10
+timeout_ms = 2_000
+max_memory_bytes = 33_554_432

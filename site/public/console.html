@@ -1,23 +1,25 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-GB">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Passkey Console — Solid Hosted</title>
+  <link rel="alternate" type="application/rss+xml" title="Solid Blog" href="https://solid.grexie.com/blog/rss.xml" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d" />
   <meta property="og:type" content="website" />
+  <meta property="og:locale" content="en_GB" />
   <meta property="og:site_name" content="Solid Hosted" />
   <meta property="og:url" content="https://solid.grexie.com/console/" />
   <meta property="og:title" content="Passkey Console — Solid Hosted" />
-  <meta property="og:description" content="Passkey-only organisation console for deploying portable .solid apps, managing BYO S3 storage, env secrets, RBAC, MCP tokens, and Stripe billing." />
+  <meta property="og:description" content="Passkey-only organisation console for deploying portable .solid apps, managing your automatic 40-day Starter trial, prepaid Starter/Pro/Scale packages, BYO S3 storage, env secrets, RBAC, and MCP connections." />
   <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
   <link rel="stylesheet" href="/styles.css?v=20261224" />
-  <link rel="stylesheet" href="/hosted.css?v=20270101a" />
+  <link rel="stylesheet" href="/hosted.css?v=20270101b" />
   <script src="/console-guard.js"></script>
 </head>
 <body>
@@ -27,11 +29,12 @@
         <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24" />
         <span>Solid Hosted</span>
       </a>
-      <nav class="nav-links">
+      <nav class="nav-links" aria-label="Primary">
+        <a href="/quickstart">Quickstart</a>
         <a href="/">Home</a>
         <a href="/#pricing">Pricing</a>
-        <a href="/skill/hosted/SKILL.md">MCP Skill</a>
         <a href="/runtime/">Solid Runtime</a>
+        <a href="/blog/">Blog</a>
         <a href="https://hello.grexie.com" target="_blank" rel="noopener noreferrer">Support</a>
         <button id="btn-logout" class="btn btn-ghost btn-sm hidden" type="button">Sign out</button>
       </nav>
@@ -42,10 +45,10 @@
     <!-- Unauthenticated Passkey-Only Auth Gate (Zero Email, Zero Password) -->
     <section id="auth-view">
       <div style="text-align:center;max-width:680px;margin:0 auto 28px">
-        <div class="pill-eyebrow">WebAuthn Passkeys Only · Zero Email · Zero Password</div>
+        <div class="pill-eyebrow">WebAuthn Passkeys Only · Automatic 40-Day Free Starter Trial · No Card</div>
         <h1 style="font-size:40px;letter-spacing:-0.035em;margin:14px 0 10px">Solid Hosted Console</h1>
         <p style="color:var(--ink-secondary);margin:0">
-          Sign in with Touch ID, Face ID, or a hardware security key. Usernames are scoped to your organisation and never need to be globally unique.
+          Sign in with Touch ID, Face ID, or a hardware security key. Every new account automatically includes one free <strong>Starter</strong> slot for 40 days from sign-up (no payment card required, default <code>*.grexie.dev</code> subdomain).
         </p>
       </div>
 
@@ -58,7 +61,7 @@
         </p>
       </div>
 
-      <!-- Invite / Reset Link Banner (auto-shown when ?invite=inv_... is present) -->
+      <!-- Invite / Reset Link Banner -->
       <div id="invite-panel" class="panel hidden ph-no-capture" data-pii="true" style="max-width:520px;margin:0 auto 28px;border:1.5px solid var(--accent)">
         <span class="bento-tag">Secure One-Time Passkey Invite</span>
         <h2 id="invite-title" style="margin-top:6px">Join Organisation</h2>
@@ -77,7 +80,7 @@
           <span class="bento-tag">Existing User</span>
           <h2>Sign in with Passkey</h2>
           <p style="color:var(--ink-secondary);font-size:14px;margin:0 0 20px">
-            Discoverable resident key — no username, email, or password required.
+            Discoverable resident key — no username, email, or password required. Signing in again preserves your existing packages and trial expiry.
           </p>
           <button id="btn-passkey-login" class="btn btn-dark" style="width:100%" type="button">
             Sign in with Passkey
@@ -85,10 +88,10 @@
         </div>
 
         <div class="panel">
-          <span class="bento-tag">New Organisation</span>
+          <span class="bento-tag" style="color:#1f8a3c">New Organisation · 40-Day Free Trial Included</span>
           <h2>Create Organisation + Passkey</h2>
           <p style="color:var(--ink-secondary);font-size:14px;margin:0 0 16px">
-            You become the Organisation <strong>Owner</strong> and can invite teammates with their own usernames &amp; Passkeys.
+            Automatically includes <strong>1 free Starter (trial) slot for 40 days</strong> (10M fuel/mo, 10 MB <code>solid:db</code>, 256 MiB egress/mo, <code>*.grexie.dev</code> subdomain — no card, no automatic charge).
           </p>
           <div class="field ph-no-capture" data-pii="true">
             <label for="reg-org-name">Organisation Name</label>
@@ -112,22 +115,31 @@
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <h1 id="org-title" class="ph-no-capture" data-pii="true" style="margin:0;font-size:32px;letter-spacing:-0.03em">Organisation</h1>
             <span id="user-role-badge" class="badge badge-owner">owner</span>
+            <span id="trial-status-pill" class="badge badge-public hidden">Starter (trial)</span>
           </div>
           <p id="user-subtitle" class="ph-no-capture" data-pii="true" style="margin:4px 0 0;color:var(--ink-secondary);font-size:14px"></p>
         </div>
         <div style="display:flex;gap:12px;flex-wrap:wrap">
           <div class="metric-chip" style="padding:12px 16px">
             <strong id="stat-slots">0 / 0</strong>
-            <span>Paid Base App Slots</span>
+            <span>Assigned / Total Slots</span>
           </div>
           <div class="metric-chip" style="padding:12px 16px">
             <strong id="stat-credits">$0.00</strong>
-            <span>Prepaid Credits</span>
+            <span>Org Prepaid &amp; Overage Credits</span>
           </div>
         </div>
       </div>
 
-      <!-- Passkey-Gated App Deletion Confirmation Panel (Dashboard + MCP ?approve_delete=del_...) -->
+      <!-- Trial / Legacy Base Status Notice Banner -->
+      <div id="org-notice-banner" class="panel hidden" style="margin:18px 0 0;border:1.5px solid #9ad4aa;background:#f4fbf6">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+          <div id="org-notice-text" style="font-size:14px;color:#145326"></div>
+          <button id="btn-go-billing" class="btn btn-primary btn-xs" type="button">Manage Packages &rarr;</button>
+        </div>
+      </div>
+
+      <!-- Passkey-Gated App Deletion Confirmation Panel -->
       <div id="delete-approval-panel" class="panel hidden" style="margin:20px 0 0;border:1.5px solid #c91d1d">
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
           <div>
@@ -161,7 +173,7 @@
           <div class="panel">
             <h3>Provision New App</h3>
             <p style="font-size:13.5px;color:var(--ink-secondary);margin:0 0 14px">
-              Requires a paid Base App slot or prepaid PAYG balance (zero free tier).
+              Automatically uses your free 40-day Starter (trial) slot, an available paid Starter/Pro/Scale slot, or Pay-As-You-Go if enabled.
             </p>
             <div class="field">
               <label for="new-app-name">Subdomain Slug (&lt;slug&gt;.grexie.dev · blank for 3-word auto alias)</label>
@@ -174,7 +186,7 @@
           </div>
 
           <div class="panel">
-            <h3>Deploy <code>.solid</code> Artifact or Bundle</h3>
+            <h3>Deploy <code>.solid</code> Artefact or Bundle</h3>
             <p style="font-size:13.5px;color:var(--ink-secondary);margin:0 0 14px">
               Uploads to S3 and precompiles ARM64 <code>.csolid</code> immediately for sub-ms cold starts.
             </p>
@@ -200,7 +212,7 @@
           <div class="table-wrap">
             <table class="table-list apps-table">
               <thead>
-                <tr><th>App</th><th>Domains</th><th>Release</th><th>Storage</th><th class="col-actions">Actions</th></tr>
+                <tr><th>App &amp; Status</th><th>Package</th><th>Domains</th><th>Release</th><th>Storage</th><th class="col-actions">Actions</th></tr>
               </thead>
               <tbody id="apps-tbody"></tbody>
             </table>
@@ -231,7 +243,7 @@
         </div>
       </div>
 
-      <!-- TAB: Org & App Env Vars (Public + Write-Only Secrets) -->
+      <!-- TAB: Org & App Env Vars -->
       <div class="tab-pane hidden ph-no-capture" data-pii="true" id="tab-env">
         <div class="auth-grid" style="max-width:none;margin:0">
           <div class="panel">
@@ -269,12 +281,12 @@
         </div>
       </div>
 
-      <!-- TAB: Multi-User Team & RBAC -->
+      <!-- TAB: Team & RBAC -->
       <div class="tab-pane hidden ph-no-capture" data-pii="true" id="tab-team">
         <div class="panel" style="margin-bottom:20px">
           <h3>Invite User with Unique Passkey Link</h3>
           <p style="font-size:13.5px;color:var(--ink-secondary);margin:0 0 14px">
-            Owners &amp; Managers can invite users by username (scoped to this org) and generate a one-time Passkey signup URL.
+            Owners &amp; Managers can invite users by username (scoped to this org) and generate a one-time Passkey sign-up URL.
           </p>
           <div class="invite-grid">
             <div class="field" style="margin:0"><label for="inv-username">Username</label><input id="inv-username" placeholder="alice" /></div>
@@ -290,7 +302,7 @@
             <button id="btn-invite-user" class="btn btn-primary btn-sm" type="button">Create Invite Link</button>
           </div>
           <div id="invite-link-out" class="hidden" style="margin-top:14px">
-            <label style="font-size:12px;font-weight:600;color:var(--ink-secondary)">One-Time Passkey Signup Link (share securely):</label>
+            <label style="font-size:12px;font-weight:600;color:var(--ink-secondary)">One-Time Passkey Sign-Up Link (share securely):</label>
             <pre class="code-box light-code" id="invite-link-text" style="margin-top:6px"></pre>
           </div>
         </div>
@@ -311,81 +323,125 @@
         </div>
       </div>
 
-      <!-- TAB: Personal Passkey -> MCP Server Connection -->
+      <!-- TAB: MCP Server & Connected AI Agents -->
       <div class="tab-pane hidden ph-no-capture" data-pii="true" id="tab-mcp">
-        <div class="panel" style="max-width:760px">
-          <span class="bento-tag">Per-User Passkey MCP Access</span>
+        <div class="panel" style="max-width:860px;margin-bottom:20px">
+          <span class="bento-tag">One-Click OAuth 2.1 + PKCE · Recommended</span>
           <h3>Connect Your AI Agent to <code>https://solid.grexie.com/mcp</code></h3>
-          <p style="font-size:14px;color:var(--ink-secondary);margin:0 0 16px">
-            Each user mints their own personal bearer token scoped to their exact <strong>OrgRole</strong>. If an Owner or Manager disables or resets your account, your MCP tokens stop working immediately.
+          <p style="font-size:14px;color:var(--ink-secondary);margin:0 0 14px">
+            Add Solid Hosted directly to your AI coding client — no manual token copying needed. One Passkey approval links your client securely.
+            <strong>Connections inactive for 3 months (90 days) are automatically terminated and removed.</strong>
+          </p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px">
+            <a class="btn btn-primary btn-sm" href="cursor://anysphere.cursor-deeplink/mcp/install?name=solid-hosted&amp;config=eyJ1cmwiOiJodHRwczovL3NvbGlkLmdyZXhpZS5jb20vbWNwIn0=">Add to Cursor</a>
+            <a class="btn btn-ghost btn-sm" href="vscode:mcp/install?%7B%22name%22%3A%22solid-hosted%22%2C%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fsolid.grexie.com%2Fmcp%22%7D">Add to VS Code</a>
+            <button class="btn btn-ghost btn-sm" type="button" id="btn-copy-claude-cmd">Copy Claude Code cmd</button>
+            <button class="btn btn-ghost btn-sm" type="button" id="btn-copy-agy-cfg">Copy Antigravity config</button>
+          </div>
+          <p style="font-size:12.5px;color:var(--ink-secondary);margin:0">
+            Claude Code: <code>claude mcp add --transport http solid-hosted https://solid.grexie.com/mcp</code> · Antigravity: Plugins &rarr; MCP Servers &rarr; + Custom &rarr; <code>https://solid.grexie.com/mcp</code>.
+          </p>
+        </div>
+
+        <div class="panel" style="max-width:860px">
+          <span class="bento-tag">Connected Agents &amp; Manual Personal Tokens</span>
+          <h3>Active MCP &amp; API Connections</h3>
+          <p style="font-size:13.5px;color:var(--ink-secondary);margin:0 0 14px">
+            Revoke any connected OAuth agent or personal token immediately. Disabling or resetting a user revokes all of their connections, and unused connections are removed automatically after 90 days of inactivity.
           </p>
           <div style="display:flex;gap:10px;margin-bottom:16px">
-            <input id="mcp-token-name" type="text" placeholder="Token name (e.g. Antigravity MacBook)" style="flex:1;padding:10px 13px;border-radius:11px;border:1px solid rgba(0,0,0,0.14)" />
-            <button id="btn-mint-mcp" class="btn btn-primary btn-sm" type="button">Mint MCP Token</button>
+            <input id="mcp-token-name" type="text" placeholder="Manual token fallback name (e.g. CI deploy)" style="flex:1;padding:10px 13px;border-radius:11px;border:1px solid rgba(0,0,0,0.14)" />
+            <button id="btn-mint-mcp" class="btn btn-dark btn-sm" type="button">Mint Manual Token</button>
           </div>
           <div id="mcp-new-token-box" class="hidden" style="margin-bottom:18px">
             <pre class="code-box" id="mcp-new-token-config"></pre>
           </div>
           <div class="table-wrap">
             <table class="table-list">
-              <thead><tr><th>Name</th><th>Scopes</th><th class="col-actions">Action</th></tr></thead>
+              <thead><tr><th>Connection</th><th>Scopes</th><th>Last Used &amp; Auto-Expiry</th><th class="col-actions">Action</th></tr></thead>
               <tbody id="mcp-tokens-tbody"></tbody>
             </table>
           </div>
         </div>
       </div>
 
-      <!-- TAB: Stripe Billing -->
+      <!-- TAB: Billing & Packages -->
       <div class="tab-pane hidden" id="tab-billing">
+        <!-- Package Inventory & Org Fallback Policy -->
+        <div class="panel" style="margin-bottom:22px">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:16px;margin-bottom:16px">
+            <div>
+              <span class="bento-tag">Per-App Slot Inventory</span>
+              <h3 style="margin:6px 0 4px">Your Packages &amp; Trial</h3>
+              <p style="font-size:13.5px;color:var(--ink-secondary);margin:0">Assign, swap, or reassign package slots between apps at any time for free from the Apps tab.</p>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:var(--bg-subtle);padding:10px 14px;border-radius:10px;border:1px solid var(--hairline)">
+              <label for="org-fallback-select" style="font-size:13px;font-weight:600">Apps without a package:</label>
+              <select id="org-fallback-select" style="height:34px;padding:0 10px;border-radius:8px;border:1px solid rgba(0,0,0,0.18);background:#fff;font-size:13px">
+                <option value="hard_stop">Hard stop (default — 503 public / 402 owner)</option>
+                <option value="payg_credits">Use Pay-As-You-Go credits</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="inventory-summary" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px"></div>
+
+          <div class="table-wrap">
+            <table class="table-list">
+              <thead><tr><th>Slot</th><th>Tier</th><th>Status &amp; Assignment</th><th>Interval &amp; Expiry</th><th>Period Usage</th></tr></thead>
+              <tbody id="slots-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Mixed-Tier Package Purchase + Prepaid Credits -->
         <div class="pricing-grid">
           <article class="price-card featured">
             <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
               <div>
-                <span class="bento-tag">Base Package · Scales With Apps</span>
-                <h3 style="margin:6px 0 0;font-size:24px;letter-spacing:-0.025em">Add Base App Slots</h3>
+                <span class="bento-tag">Prepaid App Packages · Mix Tiers Freely</span>
+                <h3 style="margin:6px 0 0;font-size:24px;letter-spacing:-0.025em">Add Package Slots</h3>
               </div>
               <div class="seg-toggle" role="tablist" aria-label="Billing interval">
-                <button type="button" class="active" data-bill-interval="year">Annual ($10/app)</button>
-                <button type="button" data-bill-interval="month">Monthly ($1/app · 5+ min)</button>
+                <button type="button" class="active" data-bill-interval="year">Annual (1+ min)</button>
+                <button type="button" data-bill-interval="month">Monthly (5+ combined)</button>
               </div>
             </div>
 
             <div class="price-figure">
-              <span id="bill-base-total">$10</span>
-              <small id="bill-base-unit">/ year · 1 app</small>
+              <span id="bill-pkg-total">$10</span>
+              <small id="bill-pkg-unit">/ year · 1 slot</small>
             </div>
 
-            <div class="slider-box">
-              <div class="slider-row">
-                <span>Number of app slots</span>
-                <div class="stepper" aria-label="Number of app slots">
-                  <button type="button" id="bill-app-dec" aria-label="Decrease app slots">−</button>
-                  <input id="bill-app-count" type="number" min="1" max="500" value="1" />
-                  <button type="button" id="bill-app-inc" aria-label="Increase app slots">+</button>
-                </div>
+            <div class="slider-box" style="display:flex;flex-direction:column;gap:10px">
+              <div class="slider-row" style="margin:0">
+                <span><strong>Starter</strong> <small id="bill-starter-rate" style="color:var(--ink-secondary)">$10/yr · 10M fuel · 10 MB DB · 256 MiB · 1 domain</small></span>
+                <input id="bill-qty-starter" type="number" min="0" max="100" value="1" class="tier-qty-input" />
               </div>
-              <input type="range" id="bill-app-slider" min="1" max="50" value="1" />
-              <div class="slider-scale" id="bill-app-scale">
-                <span>1 app</span><span>10 apps</span><span>25 apps</span><span>50 apps</span>
+              <div class="slider-row" style="margin:0">
+                <span><strong>Pro</strong> <small id="bill-pro-rate" style="color:var(--ink-secondary)">$30/yr · 50M fuel · 50 MB DB · 1 GiB · 1 domain</small></span>
+                <input id="bill-qty-pro" type="number" min="0" max="100" value="0" class="tier-qty-input" />
+              </div>
+              <div class="slider-row" style="margin:0">
+                <span><strong>Scale</strong> <small id="bill-scale-rate" style="color:var(--ink-secondary)">$100/yr · 200M fuel · 250 MB DB · 5 GiB · 3 domains</small></span>
+                <input id="bill-qty-scale" type="number" min="0" max="100" value="0" class="tier-qty-input" />
               </div>
             </div>
 
-            <ul class="check-list compact">
-              <li><span><strong>50M fuel/mo</strong>, <strong>10 MB</strong> <code>solid:db</code>, &amp; <strong>1 GiB egress/mo</strong> per app</span></li>
-              <li><span><strong>1 Cloudflare custom domain</strong> + <code>*.grexie.dev</code> three-word auto aliases</span></li>
-              <li><span><strong>BYO S3 <code>solid-storage</code></strong> writable VFS &amp; Lambda WebSockets</span></li>
-            </ul>
+            <p id="bill-pkg-hint" style="font-size:13px;color:var(--ink-secondary);margin:0">
+              All paid packages include instant <code>*.grexie.dev</code> HTTPS, custom domain(s), BYO S3 <code>solid-storage</code>, WebSockets, and MCP. Legacy Base Package is discontinued for new purchases.
+            </p>
 
             <div style="margin-top:auto">
-              <button id="btn-checkout-base" class="btn btn-primary" style="width:100%" type="button">
-                Checkout $10 / year via Stripe
+              <button id="btn-checkout-packages" class="btn btn-primary" style="width:100%" type="button">
+                Checkout $10 / year
               </button>
             </div>
           </article>
 
           <article class="price-card">
             <div>
-              <span class="bento-tag" style="color:#1f8a3c">Overage &amp; Pay-As-You-Go</span>
+              <span class="bento-tag" style="color:#1f8a3c">Organisation-Wide Overage &amp; Pay-As-You-Go</span>
               <h3 style="margin:6px 0 0;font-size:24px;letter-spacing:-0.025em">Purchase Prepaid Credits</h3>
             </div>
 
@@ -412,14 +468,14 @@
             </div>
 
             <ul class="check-list compact">
-              <li><span>Covers <strong>Base Package overages</strong> &amp; unlimited <strong>Pay-As-You-Go</strong> apps</span></li>
+              <li><span>Covers <strong>Starter, Pro &amp; Scale overages</strong> across your entire org</span></li>
               <li><span><strong>$0.0002</strong>/1M fuel · <strong>$0.015</strong>/MiB egress · <strong>$0.05</strong>/1k RCU</span></li>
-              <li><span><strong>Hard stop at $0</strong> (<code>402</code>) — zero surprise cloud bills</span></li>
+              <li><span><strong>Hard stop at $0</strong> (neutral <code>503</code> to visitors, <code>402</code> to owners)</span></li>
             </ul>
 
             <div style="margin-top:auto">
               <button id="btn-checkout-credits" class="btn btn-dark" style="width:100%" type="button">
-                Buy $25 Credits via Stripe
+                Buy $25 Credits
               </button>
             </div>
           </article>
@@ -429,6 +485,6 @@
   </main>
 
   <div id="toast" class="toast hidden ph-no-capture" data-pii="true"></div>
-  <script src="/console.js?v=20261231a"></script>
+  <script src="/console.js?v=20270101"></script>
 </body>
 </html>

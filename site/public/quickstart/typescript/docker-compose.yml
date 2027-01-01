@@ -1,0 +1,62 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: solid-quickstart-typescript:local
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: "8080"
+      GREETING: "${GREETING:-Hello from Solid!}"
+      SOLID_MOUNT: "/data:/data"
+      SOLID_FUEL_DEFAULT: "${SOLID_FUEL_DEFAULT:-10000000}"
+      SOLID_TIMEOUT_MS: "${SOLID_TIMEOUT_MS:-2000}"
+      SOLID_MAX_MEMORY_BYTES: "${SOLID_MAX_MEMORY_BYTES:-33554432}"
+      # Optional: enforce Ed25519 startup signature verification (from `solid keygen`):
+      # SOLID_TRUSTED_KEY: "${SOLID_TRUSTED_KEY:-}"
+    # Optional Docker Compose secrets (never commit secret files to Git):
+    # secrets:
+    #   - app_secret
+    volumes:
+      - app_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: 0.5
+    restart: unless-stopped
+
+  # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).
+  # Start with: docker compose --profile https up --build -d
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["https"]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_DOMAIN: "${SITE_DOMAIN:-localhost}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+    restart: unless-stopped
+
+volumes:
+  app_data:
+  caddy_data:
+  caddy_config:
+
+# secrets:
+#   app_secret:
+#     file: ./secrets/app_secret.txt

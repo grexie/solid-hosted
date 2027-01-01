@@ -37,7 +37,7 @@ async fn hosted_csolid_hot_path_zero_free_tier_and_spot_drain() {
     )
     .unwrap();
 
-    // 1. Unpaid tenant must be rejected with 402 Payment Required (no free tier!).
+    // 1. Unpaid tenant must return public HTTP 503 Service Unavailable (zero Wasm invocation, zero billing leakage!).
     registry.upsert_tenant(TenantRecord {
         tenant_id: "unpaid-1".into(),
         tier: SubscriptionTier::Starter,
@@ -54,10 +54,10 @@ async fn hosted_csolid_hot_path_zero_free_tier_and_spot_drain() {
         ..TenantRecord::default()
     });
     assert!(!registry.is_registered_paid_domain("unpaid.solid.grexie.com"));
-    let resp_402 = daemon
+    let resp_503 = daemon
         .execute_tenant_http("unpaid.solid.grexie.com", "GET", "/")
         .await;
-    assert_eq!(resp_402.status().as_u16(), 402);
+    assert_eq!(resp_503.status().as_u16(), 503);
 
     // 2. Paid tenant deploys `.solid` -> precompiled `.csolid` once, then zero JIT on requests!
     registry.upsert_tenant(TenantRecord {
@@ -272,6 +272,7 @@ async fn hosted_mcp_org_rbac_public_secret_env_and_storage_mount() {
         env_vars: BTreeMap::new(),
         stripe_customer_id: None,
         created_at_epoch_s: 1,
+        ..AccountRecord::default()
     };
     let owner = OrgUser {
         user_id: "usr_owner".into(),
@@ -295,8 +296,8 @@ async fn hosted_mcp_org_rbac_public_secret_env_and_storage_mount() {
     daemon.accounts.upsert_user(owner.clone());
     daemon.accounts.upsert_user(viewer.clone());
 
-    let owner_ctx = AuthContext { org: org.clone(), user: owner, scopes: None };
-    let viewer_ctx = AuthContext { org, user: viewer, scopes: None };
+    let owner_ctx = AuthContext::from_session(org.clone(), owner);
+    let viewer_ctx = AuthContext::from_session(org, viewer);
 
     // 1. Owner sets a public org env var + a write-only secret org env var via MCP
     let set_pub = serde_json::json!({
@@ -1092,6 +1093,7 @@ async fn hosted_stack_atomic_deploy_rollback_grexie_dev_s3_volumes_and_vnet() {
         env_vars: BTreeMap::new(),
         stripe_customer_id: None,
         created_at_epoch_s: 1,
+        ..AccountRecord::default()
     };
     let dev = OrgUser {
         user_id: "usr_tim".into(),
@@ -1104,7 +1106,7 @@ async fn hosted_stack_atomic_deploy_rollback_grexie_dev_s3_volumes_and_vnet() {
     };
     daemon.accounts.upsert_account(org.clone());
     daemon.accounts.upsert_user(dev.clone());
-    let ctx = AuthContext { org, user: dev, scopes: None };
+    let ctx = AuthContext::from_session(org, dev);
 
     let solid_web = build_test_solid(r#"(module (func (export "run") (nop)))"#, "web");
     let solid_api_a = build_test_solid(r#"(module (func (export "run") (nop) (nop)))"#, "api_a");

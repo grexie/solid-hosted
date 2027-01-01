@@ -1,0 +1,101 @@
+name: Solid Blog & Platform CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-blog:
+    name: Validate Solid Blog Drafts & Scripts (Zero Prod Secrets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate blog scripts and draft outlines
+        run: |
+          bash -n scripts/blog-publish.sh
+          node scripts/blog-validate.mjs --check-drafts blog-drafts
+          ./scripts/blog-publish.sh --dry-run --sync-readme
+      - name: Ensure unpublished drafts are rejected without --check-drafts
+        run: |
+          if node scripts/blog-validate.mjs blog-drafts/introducing-the-solid-quickstart.md; then
+            echo "ERROR: draft post should have been rejected"
+            exit 1
+          fi
+
+  backend-tests:
+    name: Solid Hosted Rust Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run full workspace tests (trial, packages, OAuth, inactivity TTL, 503 error page)
+        run: cargo test --workspace
+
+  rss-live-check:
+    name: Live RSS 2.0 & Blog Smoke Validation (main)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate https://solid.grexie.com/blog/rss.xml and autodiscovery
+        run: |
+          python3 - <<'PY'
+          import urllib.request, xml.etree.ElementTree as ET
+          from email.utils import parsedate_to_datetime
+          NS = {
+              "atom": "http://www.w3.org/2005/Atom",
+              "dc": "http://purl.org/dc/elements/1.1/",
+              "content": "http://purl.org/rss/1.0/modules/content/",
+              "media": "http://search.yahoo.com/mrss/",
+          }
+          def fetch(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "SolidBlogCI/1.0"})
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  return r.status, r.headers.get("Content-Type", ""), r.read().decode("utf-8")
+          st, ct, xml = fetch("https://solid.grexie.com/blog/rss.xml")
+          assert st == 200, st
+          assert "application/rss+xml" in ct, ct
+          root = ET.fromstring(xml)
+          assert root.tag == "rss" and root.attrib.get("version") == "2.0"
+          ch = root.find("channel")
+          assert ch is not None and ch.findtext("language") == "en-gb"
+          self_link = ch.find("atom:link", NS)
+          assert self_link is not None and self_link.attrib.get("href") == "https://solid.grexie.com/blog/rss.xml"
+          seen_guids, prev_dt = set(), None
+          for item in ch.findall("item"):
+              title = item.findtext("title")
+              link = item.findtext("link")
+              guid = item.findtext("guid")
+              pub = item.findtext("pubDate")
+              desc = item.findtext("description")
+              author = item.findtext("dc:creator", namespaces=NS)
+              cats = [c.text for c in item.findall("category") if c.text]
+              enc = item.find("enclosure")
+              media = item.find("media:content", NS)
+              body = item.findtext("content:encoded", namespaces=NS)
+              assert title and link and link.startswith("https://solid.grexie.com/blog/"), (title, link)
+              assert guid == link and guid not in seen_guids, guid
+              seen_guids.add(guid)
+              dt = parsedate_to_datetime(pub)
+              if prev_dt is not None:
+                  assert dt <= prev_dt, "RSS items must be ordered newest first"
+              prev_dt = dt
+              assert desc and author and cats and body, (title, author, cats)
+              assert enc is not None and enc.attrib.get("url", "").startswith("https://solid.grexie.com/"), enc
+              assert int(enc.attrib.get("length", "0")) > 0 and enc.attrib.get("type", "").startswith("image/")
+              assert media is not None and media.attrib.get("url") == enc.attrib.get("url")
+          for page in ["https://solid.grexie.com/", "https://solid.grexie.com/blog/"]:
+              ps, _, html = fetch(page)
+              assert ps == 200, (page, ps)
+              assert 'type="application/rss+xml"' in html and "https://solid.grexie.com/blog/rss.xml" in html, page
+          print(f"Solid Blog RSS 2.0 ({len(seen_guids)} items) & autodiscovery OK.")
+          PY

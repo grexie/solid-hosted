@@ -63,6 +63,8 @@ async fn main() -> Result<()> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(64),
         csolid_lru_capacity: 64,
+        billing_exempt_tenants: solid_daemon::billing_exempt_tenants_from_env(),
+        trial_config: solid_hosted_common::TrialConfig::from_env(),
     };
 
     let registry = TenantRegistry::new();
