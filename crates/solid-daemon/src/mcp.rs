@@ -320,7 +320,9 @@ fn required_scope_for_tool(tool: &str, args: &serde_json::Value) -> Option<&'sta
         "solid_hosted_set_app_env" => Some("env:app"),
         "solid_hosted_set_org_env" => Some("env:org"),
         "solid_hosted_mount_storage" => Some("storage:write"),
-        "solid_hosted_add_custom_domain" | "solid_hosted_set_default_domain_routing" => {
+        "solid_hosted_add_custom_domain"
+        | "solid_hosted_verify_custom_domain"
+        | "solid_hosted_set_default_domain_routing" => {
             Some("domains:write")
         }
         "solid_hosted_manage_users" => {
@@ -865,7 +867,76 @@ async fn execute_tool(
                 .register_pending_custom_domain(rec, &ctx.org.account_id, hostname, method)
                 .await
                 .map_err(|(_, msg)| msg)?;
-            Ok(serde_json::to_value(ch).unwrap())
+            let mut val = serde_json::to_value(&ch).unwrap();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "promoted".to_string(),
+                    serde_json::Value::Bool(ch.is_active_and_verified()),
+                );
+                obj.insert(
+                    "automatic_promotion".to_string(),
+                    serde_json::Value::Bool(daemon.cloudflare_api.is_some()),
+                );
+            }
+            Ok(val)
+        }
+
+        "solid_hosted_verify_custom_domain" => {
+            if ctx.trial_scoped {
+                return Err(
+                    "Trial-scoped agent credentials cannot verify or modify custom domains."
+                        .into(),
+                );
+            }
+            if !ctx.user.role.can_deploy_and_edit_apps() {
+                return Err("forbidden: Developer, Manager, or Owner role required".into());
+            }
+            let app_id = args["app_id"].as_str().ok_or("missing 'app_id'")?;
+            let rec = ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
+            let filter_host = args
+                .get("hostname")
+                .and_then(|v| v.as_str())
+                .map(solid_hosted_common::normalize_domain_key)
+                .filter(|s| !s.is_empty());
+            let targets: Vec<String> = if let Some(h) = filter_host {
+                let belongs = rec
+                    .pending_domains
+                    .iter()
+                    .chain(rec.domains.iter())
+                    .any(|d| solid_hosted_common::normalize_domain_key(d) == h);
+                if !belongs {
+                    return Err(format!("domain '{h}' is not attached to app '{app_id}'"));
+                }
+                vec![h]
+            } else {
+                rec.pending_domains
+                    .iter()
+                    .map(|d| solid_hosted_common::normalize_domain_key(d))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            };
+            let mut promoted = Vec::new();
+            let mut errors = Vec::new();
+            for host in targets {
+                match daemon.sync_custom_hostname_from_cloudflare(&host).await {
+                    Ok(Some((_, true))) => promoted.push(host),
+                    Ok(_) => {}
+                    Err(e) => errors.push(serde_json::json!({
+                        "hostname": host,
+                        "error": e.to_string()
+                    })),
+                }
+            }
+            let latest = daemon.registry.get_tenant(&rec.tenant_id).unwrap_or(rec);
+            Ok(serde_json::json!({
+                "app_id": latest.tenant_id,
+                "cloudflare_sync_configured": daemon.cloudflare_api.is_some(),
+                "domains": latest.domains,
+                "pending_domains": latest.pending_domains,
+                "promoted": promoted,
+                "custom_hostnames": daemon.cloudflare_saas.list_for_tenant(&latest.tenant_id),
+                "errors": errors
+            }))
         }
 
         "solid_hosted_set_default_domain_routing" => {
@@ -2136,7 +2207,7 @@ fn tool_definitions() -> serde_json::Value {
         },
         {
             "name": "solid_hosted_add_custom_domain",
-            "description": "Attach a custom domain via Cloudflare for SaaS Custom Hostnames (paid Starter: 1, Pro: 1, Scale: 3; trial apps use only *.grexie.dev).",
+            "description": "Attach a custom domain via Cloudflare for SaaS Custom Hostnames (paid Starter: 1, Pro: 1, Scale: 3; trial apps use only *.grexie.dev). Returns live DNS verification records and automatically promotes to active routing once Cloudflare DCV and TLS are both active.",
             "inputSchema": {
                 "type": "object",
                 "required": ["app_id", "hostname"],
@@ -2144,6 +2215,18 @@ fn tool_definitions() -> serde_json::Value {
                     "app_id": { "type": "string" },
                     "hostname": { "type": "string" },
                     "validation_method": { "type": "string", "enum": ["delegated_dcv", "http", "txt"] }
+                }
+            }
+        },
+        {
+            "name": "solid_hosted_verify_custom_domain",
+            "description": "Trigger an immediate Cloudflare for SaaS DCV/SSL status check and automatic promotion for an app's pending custom domain(s) (optional hostname filter; otherwise checks all pending domains on the app).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["app_id"],
+                "properties": {
+                    "app_id": { "type": "string" },
+                    "hostname": { "type": "string", "description": "Optional specific custom hostname attached to this app." }
                 }
             }
         },

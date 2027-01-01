@@ -1114,18 +1114,56 @@ pub async fn commit_stack_tx(
                             }
                             pending_domains.retain(|d| !d.eq_ignore_ascii_case(&clean));
                         } else {
+                            let mut active_now = false;
                             if daemon.cloudflare_saas.get_record(&clean).is_none() {
-                                let ch = daemon.cloudflare_saas.prepare_registration(
+                                let mut ch = daemon.cloudflare_saas.prepare_registration(
                                     &plan.tenant_id,
                                     &clean,
                                     DcvValidationMethod::DelegatedDcv,
                                 )?;
                                 newly_registered_cf_hosts.push(clean.clone());
+                                if let Some(cf_api) = &daemon.cloudflare_api {
+                                    match cf_api
+                                        .create_custom_hostname(
+                                            &ch.hostname,
+                                            DcvValidationMethod::DelegatedDcv,
+                                        )
+                                        .await
+                                    {
+                                        Ok(snap) => {
+                                            if let Some((updated, _)) = daemon
+                                                .cloudflare_saas
+                                                .apply_cloudflare_update(
+                                                    &ch.hostname,
+                                                    &snap.to_update(),
+                                                )
+                                            {
+                                                ch = updated;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                tenant = %plan.tenant_id,
+                                                hostname = %ch.hostname,
+                                                "stack Cloudflare create_custom_hostname deferred to poller: {e:#}"
+                                            );
+                                        }
+                                    }
+                                }
+                                active_now = ch.is_active_and_verified();
                                 if let Some(store) = &daemon.control_store {
                                     let _ = store.save_custom_hostname(&ch).await;
                                 }
                             }
-                            if !pending_domains.iter().any(|d| d.eq_ignore_ascii_case(&clean)) {
+                            if active_now {
+                                if !domains.iter().any(|d| d.eq_ignore_ascii_case(&clean)) {
+                                    domains.push(clean.clone());
+                                }
+                                pending_domains.retain(|d| !d.eq_ignore_ascii_case(&clean));
+                            } else if !pending_domains
+                                .iter()
+                                .any(|d| d.eq_ignore_ascii_case(&clean))
+                            {
                                 pending_domains.push(clean);
                             }
                         }

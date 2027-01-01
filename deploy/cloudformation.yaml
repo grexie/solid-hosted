@@ -63,6 +63,20 @@ Parameters:
     Type: String
     Default: solid.example.com
     Description: Control-plane hostname and Cloudflare for SaaS fallback origin.
+  CloudflareZoneId:
+    Type: String
+    Default: ''
+    Description: Cloudflare Zone ID for automatic Cloudflare for SaaS Custom Hostname provisioning & DCV/SSL promotion polling.
+  CloudflareDcvDelegationTarget:
+    Type: String
+    Default: ''
+    Description: Cloudflare Delegated DCV CNAME target suffix (e.g. <uuid>.dcv.cloudflare.com).
+  CloudflareApiToken:
+    Type: String
+    NoEcho: true
+    Default: UNSET
+    MinLength: 1
+    Description: Scoped Cloudflare API token (Zone SSL and Certificates Edit on the SaaS zone; use UNSET sentinel to keep Cloudflare API polling disabled).
   StripeSecretKey:
     Type: String
     NoEcho: true
@@ -222,6 +236,12 @@ Resources:
       Name: !Sub 'solid-hosted/${AWS::StackName}/cwasm-hmac-secret'
       SecretString: !Ref CwasmHmacSecret
 
+  SolidCloudflareApiTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'solid-hosted/${AWS::StackName}/cloudflare-api-token'
+      SecretString: !Ref CloudflareApiToken
+
   # ---------------------------------------------------------------------------
   # 2. Cost-Controlled Amazon DynamoDB Subscription-Tier Buckets
   #    Hard OnDemandThroughput ceilings prevent surprise AWS bills; paired with
@@ -362,6 +382,7 @@ Resources:
                   - !Ref SolidStripeWebhookSecret
                   - !Ref SolidSecretsEncryptionKeySecret
                   - !Ref SolidCwasmHmacSecret
+                  - !Ref SolidCloudflareApiTokenSecret
 
   SolidDaemonTaskRole:
     Type: AWS::IAM::Role
@@ -887,6 +908,10 @@ Resources:
               Value: !Ref SolidStackVolumesBucket
             - Name: CLOUDFLARE_FALLBACK_ORIGIN
               Value: !Ref CloudflareFallbackOrigin
+            - Name: CLOUDFLARE_ZONE_ID
+              Value: !Ref CloudflareZoneId
+            - Name: CLOUDFLARE_DCV_DELEGATION_TARGET
+              Value: !Ref CloudflareDcvDelegationTarget
             - Name: SOLID_PUBLIC_URL
               Value: !Sub 'https://${CloudflareFallbackOrigin}'
             - Name: WEBAUTHN_RP_ID
@@ -936,6 +961,8 @@ Resources:
               ValueFrom: !Ref SolidStripeWebhookSecret
             - Name: SOLID_SECRETS_ENCRYPTION_KEY
               ValueFrom: !Ref SolidSecretsEncryptionKeySecret
+            - Name: CLOUDFLARE_API_TOKEN
+              ValueFrom: !Ref SolidCloudflareApiTokenSecret
           LogConfiguration:
             LogDriver: awslogs
             Options:

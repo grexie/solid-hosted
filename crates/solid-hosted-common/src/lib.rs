@@ -31,8 +31,9 @@ pub use billing::{
     STARTER_ANNUAL_USD_CENTS, STARTER_MONTHLY_USD_CENTS, TRIAL_SCOPED_OAUTH_SCOPES,
 };
 pub use cloudflare::{
-    is_reserved_platform_hostname, CloudflareSaasConfig, CloudflareSaasError, CloudflareSaasState,
-    CustomHostnameRecord, CustomHostnameStatus, DcvValidationMethod,
+    is_reserved_platform_hostname, status_from_cloudflare, CloudflareHostnameUpdate,
+    CloudflareSaasConfig, CloudflareSaasError, CloudflareSaasState, CustomHostnameRecord,
+    CustomHostnameStatus, DcvValidationMethod,
 };
 pub use names::{
     generate_three_word_slug, generate_unique_public_hostname, public_app_base_domain,

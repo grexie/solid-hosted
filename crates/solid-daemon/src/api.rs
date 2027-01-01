@@ -2881,6 +2881,9 @@ async fn maybe_handle_platform_route_with_ip_inner(
                     let _ = store.release_domain_lock(&clean, &rec.tenant_id).await;
                     let _ = store.delete_custom_hostname(&clean).await;
                 }
+                daemon
+                    .cleanup_cloudflare_custom_hostname_best_effort(&clean)
+                    .await;
                 daemon.cloudflare_saas.remove_record(&clean);
                 daemon.registry.upsert_tenant(rec.clone());
                 return Some(json_resp(
@@ -2892,6 +2895,83 @@ async fn maybe_handle_platform_route_with_ip_inner(
                         "pending_domains": rec.pending_domains,
                         "default_domain_routing_enabled": rec.active_default_domain_redirect_target().is_none(),
                         "redirect_default_domain_to": rec.active_default_domain_redirect_target()
+                    })
+                    .to_string(),
+                ));
+            }
+            ("domains/verify", &hyper::Method::POST) => {
+                if ctx.trial_scoped {
+                    return Some(json_resp(
+                        403,
+                        r#"{"error":"Trial-scoped agent credentials cannot modify custom domains."}"#,
+                    ));
+                }
+                if !ctx.user.role.can_deploy_and_edit_apps() {
+                    return Some(json_resp(403, r#"{"error":"Developer+ role required"}"#));
+                }
+                #[derive(serde::Deserialize, Default)]
+                struct VerifyDomReq {
+                    #[serde(default)]
+                    hostname: Option<String>,
+                }
+                let req: VerifyDomReq = if body.is_empty() {
+                    VerifyDomReq::default()
+                } else {
+                    match serde_json::from_slice(&body) {
+                        Ok(v) => v,
+                        Err(_) => return Some(json_resp(400, r#"{"error":"invalid JSON"}"#)),
+                    }
+                };
+                let targets: Vec<String> = if let Some(h) = req
+                    .hostname
+                    .as_deref()
+                    .map(solid_hosted_common::normalize_domain_key)
+                    .filter(|s| !s.is_empty())
+                {
+                    let belongs = rec
+                        .pending_domains
+                        .iter()
+                        .chain(rec.domains.iter())
+                        .any(|d| solid_hosted_common::normalize_domain_key(d) == h);
+                    if !belongs {
+                        return Some(json_resp(
+                            404,
+                            r#"{"error":"domain is not attached to this app"}"#,
+                        ));
+                    }
+                    vec![h]
+                } else {
+                    rec.pending_domains
+                        .iter()
+                        .map(|d| solid_hosted_common::normalize_domain_key(d))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                };
+
+                let mut promoted = Vec::new();
+                let mut errors = Vec::new();
+                for host in targets {
+                    match daemon.sync_custom_hostname_from_cloudflare(&host).await {
+                        Ok(Some((_, true))) => promoted.push(host),
+                        Ok(_) => {}
+                        Err(e) => errors.push(serde_json::json!({
+                            "hostname": host,
+                            "error": e.to_string()
+                        })),
+                    }
+                }
+                let latest = daemon.registry.get_tenant(&rec.tenant_id).unwrap_or(rec);
+                let custom_hostnames = daemon.cloudflare_saas.list_for_tenant(&latest.tenant_id);
+                return Some(json_resp(
+                    200,
+                    &serde_json::json!({
+                        "app_id": latest.tenant_id,
+                        "cloudflare_sync_configured": daemon.cloudflare_api.is_some(),
+                        "domains": latest.domains,
+                        "pending_domains": latest.pending_domains,
+                        "promoted": promoted,
+                        "custom_hostnames": custom_hostnames,
+                        "errors": errors
                     })
                     .to_string(),
                 ));
@@ -4359,10 +4439,12 @@ pub(crate) fn safe_app_json_with_status(
             serde_json::to_value(diagnostic).unwrap_or(serde_json::Value::Null),
         ),
     };
+    let custom_hostnames = daemon.cloudflare_saas.list_for_tenant(&t.tenant_id);
     serde_json::json!({
         "app_id": t.tenant_id,
         "domains": t.domains,
         "pending_domains": t.pending_domains,
+        "custom_hostnames": custom_hostnames,
         "default_domain_routing_enabled": t.active_default_domain_redirect_target().is_none(),
         "redirect_default_domain_to": t.active_default_domain_redirect_target(),
         "expose_solid_hosted_header": t.expose_solid_hosted_header,

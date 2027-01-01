@@ -2308,3 +2308,384 @@ async fn assigned_package_tier_enforces_pro_and_scale_runtime_quotas_without_mov
         10_000_000
     );
 }
+
+#[derive(Default)]
+struct MockCloudflareApi {
+    records: std::sync::Mutex<HashMap<String, solid_daemon::cloudflare_api::CloudflareHostnameSnapshot>>,
+    create_calls: std::sync::Mutex<Vec<String>>,
+    get_calls: std::sync::Mutex<Vec<String>>,
+    delete_calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl MockCloudflareApi {
+    fn set_snapshot(&self, snap: solid_daemon::cloudflare_api::CloudflareHostnameSnapshot) {
+        self.records
+            .lock()
+            .unwrap()
+            .insert(snap.hostname.to_ascii_lowercase(), snap);
+    }
+}
+
+#[async_trait::async_trait]
+impl solid_daemon::cloudflare_api::CloudflareSaasApi for MockCloudflareApi {
+    fn zone_id(&self) -> &str {
+        "zone_test_grexie"
+    }
+
+    async fn create_custom_hostname(
+        &self,
+        hostname: &str,
+        _method: solid_hosted_common::DcvValidationMethod,
+    ) -> anyhow::Result<solid_daemon::cloudflare_api::CloudflareHostnameSnapshot> {
+        let host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.create_calls.lock().unwrap().push(host.clone());
+        let mut map = self.records.lock().unwrap();
+        if let Some(existing) = map.get(&host).cloned() {
+            return Ok(existing);
+        }
+        let snap = solid_daemon::cloudflare_api::CloudflareHostnameSnapshot {
+            cf_id: format!("cf-uuid-{}", host.replace('.', "-")),
+            hostname: host.clone(),
+            status: "pending".into(),
+            ssl_status: "pending_validation".into(),
+            ownership_txt_name: Some(format!("_cf-custom-hostname.{host}")),
+            ownership_txt_value: Some(format!("tok-{host}")),
+            ssl_txt_name: Some(format!("_acme-challenge.{host}")),
+            ssl_txt_value: Some("dcv-tok-1".into()),
+            verification_errors: Vec::new(),
+        };
+        map.insert(host, snap.clone());
+        Ok(snap)
+    }
+
+    async fn get_custom_hostname_by_name(
+        &self,
+        hostname: &str,
+    ) -> anyhow::Result<Option<solid_daemon::cloudflare_api::CloudflareHostnameSnapshot>> {
+        let host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.get_calls.lock().unwrap().push(host.clone());
+        Ok(self.records.lock().unwrap().get(&host).cloned())
+    }
+
+    async fn delete_custom_hostname(&self, cf_id: &str) -> anyhow::Result<()> {
+        self.delete_calls.lock().unwrap().push(cf_id.to_string());
+        self.records
+            .lock()
+            .unwrap()
+            .retain(|_, v| v.cf_id != cf_id);
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_domains_auto_provision_poll_and_promote_when_cloudflare_active() {
+    use solid_daemon::cloudflare_api::CloudflareHostnameSnapshot;
+    use solid_hosted_common::{CustomHostnameStatus, DcvValidationMethod};
+
+    let mock_cf = Arc::new(MockCloudflareApi::default());
+    let now_s = now_epoch_s();
+
+    let registry = TenantRegistry::new();
+    let daemon = SolidDaemon::new(
+        DaemonConfig::default(),
+        registry.clone(),
+        Arc::new(InMemoryArtifactRepo::new()),
+        SolidDaemon::default_sqlite_buckets().unwrap(),
+        None,
+        Arc::new(InMemoryLedgerSink::default()),
+    )
+    .unwrap()
+    .with_cloudflare_api(mock_cf.clone());
+
+    let org = AccountRecord {
+        account_id: "org_cf_auto".into(),
+        handle: "cfauto".into(),
+        billing_mode: BillingMode::BaseApps,
+        prepaid_microcents: 500_000_000,
+        owned_tenants: vec!["app_cf_main".into(), "app_cf_legacy".into()],
+        package_slots: vec![
+            PackageSlotRecord {
+                slot_id: "slot_cf_scale".into(),
+                org_id: "org_cf_auto".into(),
+                tier: PackageTier::Scale,
+                interval: SlotInterval::Year,
+                status: solid_hosted_common::SlotStatus::Active,
+                assigned_tenant_id: Some("app_cf_main".into()),
+                started_at_epoch_s: now_s,
+                period_start_epoch_s: now_s,
+                paid_through_epoch_s: now_s + 365 * SECONDS_PER_DAY,
+                grace_until_epoch_s: 0,
+                stripe_subscription_id: None,
+                stripe_item_id: None,
+                scheduled_downgrade_tier: None,
+                cancel_at_period_end: false,
+                period_fuel_consumed: 0,
+                period_egress_bytes: 0,
+            },
+            PackageSlotRecord {
+                slot_id: "slot_cf_pro".into(),
+                org_id: "org_cf_auto".into(),
+                tier: PackageTier::Pro,
+                interval: SlotInterval::Year,
+                status: solid_hosted_common::SlotStatus::Active,
+                assigned_tenant_id: Some("app_cf_legacy".into()),
+                started_at_epoch_s: now_s,
+                period_start_epoch_s: now_s,
+                paid_through_epoch_s: now_s + 365 * SECONDS_PER_DAY,
+                grace_until_epoch_s: 0,
+                stripe_subscription_id: None,
+                stripe_item_id: None,
+                scheduled_downgrade_tier: None,
+                cancel_at_period_end: false,
+                period_fuel_consumed: 0,
+                period_egress_bytes: 0,
+            },
+        ],
+        ..AccountRecord::default()
+    };
+    daemon.accounts.upsert_account(org.clone());
+
+    let user = OrgUser {
+        user_id: "usr_cf_auto".into(),
+        org_id: org.account_id.clone(),
+        username: "tim".into(),
+        role: OrgRole::Owner,
+        enabled: true,
+        auth_epoch: 0,
+        created_at_epoch_s: now_s,
+    };
+    daemon.accounts.upsert_user(user.clone());
+    let ctx = AuthContext {
+        org: org.clone(),
+        user: user.clone(),
+        scopes: Some(vec![
+            "apps:read".into(),
+            "apps:write".into(),
+            "domains:write".into(),
+        ]),
+        trial_scoped: false,
+        bound_app_id: None,
+        bound_client_id: None,
+        token_id: None,
+        token_sha256: None,
+    };
+
+    let solid_bytes =
+        Bytes::from(SolidArtifact::build_from_bytes(b"(module (func (export \"run\") (nop)))", "ok", None, None).unwrap().to_bytes().unwrap());
+
+    registry.upsert_tenant(TenantRecord {
+        tenant_id: "app_cf_main".into(),
+        tier: SubscriptionTier::Starter,
+        subscription_active: true,
+        domains: vec!["cf-main.grexie.dev".into()],
+        owner_account_id: Some(org.account_id.clone()),
+        assigned_slot_id: Some("slot_cf_scale".into()),
+        assigned_package_tier: Some(PackageTier::Scale),
+        ..TenantRecord::default()
+    });
+    daemon.deploy_release("app_cf_main", solid_bytes.clone()).await.unwrap();
+
+    // Pre-existing legacy pending domain (simulates `bounty.fortitude.grexie.com` already active in Cloudflare!)
+    registry.upsert_tenant(TenantRecord {
+        tenant_id: "app_cf_legacy".into(),
+        tier: SubscriptionTier::Starter,
+        subscription_active: true,
+        domains: vec!["cf-legacy.grexie.dev".into()],
+        pending_domains: vec!["bounty.fortitude.example.com".into()],
+        owner_account_id: Some(org.account_id.clone()),
+        assigned_slot_id: Some("slot_cf_pro".into()),
+        assigned_package_tier: Some(PackageTier::Pro),
+        ..TenantRecord::default()
+    });
+    daemon.deploy_release("app_cf_legacy", solid_bytes).await.unwrap();
+    mock_cf.set_snapshot(CloudflareHostnameSnapshot {
+        cf_id: "88b7402e-e395-4356-a9d4-3c0c8d2f8c2b".into(),
+        hostname: "bounty.fortitude.example.com".into(),
+        status: "active".into(),
+        ssl_status: "active".into(),
+        ownership_txt_name: Some("_cf-custom-hostname.bounty.fortitude.example.com".into()),
+        ownership_txt_value: Some("88b7402e-e395-4356-a9d4-3c0c8d2f8c2b".into()),
+        ssl_txt_name: None,
+        ssl_txt_value: None,
+        verification_errors: Vec::new(),
+    });
+
+    // 1. Register a brand-new custom domain -> automatically calls Cloudflare API and returns TXT value,
+    //    but stays in `pending_domains` while Cloudflare is pending/pending_validation (HTTP 404).
+    let rec_main = daemon.registry.get_tenant("app_cf_main").unwrap();
+    let ch = daemon
+        .register_pending_custom_domain(
+            rec_main,
+            &org.account_id,
+            "app.auto-promote.example.com",
+            DcvValidationMethod::DelegatedDcv,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ch.status, CustomHostnameStatus::PendingValidation);
+    assert_eq!(
+        ch.cloudflare_id.as_deref(),
+        Some("cf-uuid-app-auto-promote-example-com")
+    );
+    assert_eq!(
+        ch.txt_value.as_deref(),
+        Some("tok-app.auto-promote.example.com")
+    );
+    assert_eq!(
+        daemon
+            .execute_tenant_http("app.auto-promote.example.com", "GET", "/")
+            .await
+            .status()
+            .as_u16(),
+        404
+    );
+
+    // 2. First automatic poll sweep:
+    //    - `bounty.fortitude.example.com` (pre-existing pending domain already active in CF) auto-promotes!
+    //    - `app.auto-promote.example.com` is still pending/pending_validation -> stays pending (404).
+    let polled_1 = daemon.poll_pending_custom_hostnames_once(now_s + 30).await;
+    assert_eq!(polled_1, 2);
+    let legacy_after = daemon.registry.get_tenant("app_cf_legacy").unwrap();
+    assert!(legacy_after
+        .domains
+        .iter()
+        .any(|d| d == "bounty.fortitude.example.com"));
+    assert!(legacy_after.pending_domains.is_empty());
+    assert_eq!(
+        daemon
+            .execute_tenant_http("bounty.fortitude.example.com", "GET", "/")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        daemon
+            .execute_tenant_http("app.auto-promote.example.com", "GET", "/")
+            .await
+            .status()
+            .as_u16(),
+        404
+    );
+
+    // 3. Partial Cloudflare activation (status=active, ssl=pending_deployment) MUST NOT promote yet!
+    mock_cf.set_snapshot(CloudflareHostnameSnapshot {
+        cf_id: "cf-uuid-app-auto-promote-example-com".into(),
+        hostname: "app.auto-promote.example.com".into(),
+        status: "active".into(),
+        ssl_status: "pending_deployment".into(),
+        ownership_txt_name: Some("_cf-custom-hostname.app.auto-promote.example.com".into()),
+        ownership_txt_value: Some("tok-app.auto-promote.example.com".into()),
+        ssl_txt_name: None,
+        ssl_txt_value: None,
+        verification_errors: Vec::new(),
+    });
+    let polled_2 = daemon.poll_pending_custom_hostnames_once(now_s + 60).await;
+    assert_eq!(polled_2, 1);
+    assert_eq!(
+        daemon
+            .cloudflare_saas
+            .get_record("app.auto-promote.example.com")
+            .unwrap()
+            .status,
+        CustomHostnameStatus::PendingIssuance
+    );
+    assert_eq!(
+        daemon
+            .execute_tenant_http("app.auto-promote.example.com", "GET", "/")
+            .await
+            .status()
+            .as_u16(),
+        404
+    );
+
+    // 4. Full Cloudflare activation (status=active AND ssl_status=active) -> auto-promotes on next poll!
+    mock_cf.set_snapshot(CloudflareHostnameSnapshot {
+        cf_id: "cf-uuid-app-auto-promote-example-com".into(),
+        hostname: "app.auto-promote.example.com".into(),
+        status: "active".into(),
+        ssl_status: "active".into(),
+        ownership_txt_name: Some("_cf-custom-hostname.app.auto-promote.example.com".into()),
+        ownership_txt_value: Some("tok-app.auto-promote.example.com".into()),
+        ssl_txt_name: None,
+        ssl_txt_value: None,
+        verification_errors: Vec::new(),
+    });
+    let polled_3 = daemon.poll_pending_custom_hostnames_once(now_s + 90).await;
+    assert_eq!(polled_3, 1);
+    let main_after = daemon.registry.get_tenant("app_cf_main").unwrap();
+    assert!(main_after
+        .domains
+        .iter()
+        .any(|d| d == "app.auto-promote.example.com"));
+    assert!(main_after.pending_domains.is_empty());
+    assert_eq!(
+        daemon
+            .execute_tenant_http("app.auto-promote.example.com", "GET", "/")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // 5. Once all pending domains are promoted, subsequent poll ticks make ZERO Cloudflare API calls!
+    let gets_before = mock_cf.get_calls.lock().unwrap().len();
+    let polled_4 = daemon.poll_pending_custom_hostnames_once(now_s + 120).await;
+    assert_eq!(polled_4, 0);
+    assert_eq!(mock_cf.get_calls.lock().unwrap().len(), gets_before);
+
+    // 6. MCP `solid_hosted_verify_custom_domain` promotes a newly-active domain on demand without waiting for poll!
+    let rec_main2 = daemon.registry.get_tenant("app_cf_main").unwrap();
+    daemon
+        .register_pending_custom_domain(
+            rec_main2,
+            &org.account_id,
+            "instant.auto-promote.example.com",
+            DcvValidationMethod::Txt,
+        )
+        .await
+        .unwrap();
+    mock_cf.set_snapshot(CloudflareHostnameSnapshot {
+        cf_id: "cf-uuid-instant-auto-promote-example-com".into(),
+        hostname: "instant.auto-promote.example.com".into(),
+        status: "active".into(),
+        ssl_status: "active".into(),
+        ownership_txt_name: None,
+        ownership_txt_value: None,
+        ssl_txt_name: None,
+        ssl_txt_value: None,
+        verification_errors: Vec::new(),
+    });
+    let verify_call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": {
+            "name": "solid_hosted_verify_custom_domain",
+            "arguments": { "app_id": "app_cf_main" }
+        }
+    });
+    let (_, mcp_res) =
+        handle_mcp_jsonrpc(&daemon, &ctx, &serde_json::to_vec(&verify_call).unwrap()).await;
+    assert_ne!(mcp_res["result"]["isError"], true);
+    let content_text = mcp_res["result"]["content"][0]["text"].as_str().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(content_text).unwrap();
+    assert_eq!(parsed["promoted"], serde_json::json!(["instant.auto-promote.example.com"]));
+    assert_eq!(
+        daemon
+            .execute_tenant_http("instant.auto-promote.example.com", "GET", "/")
+            .await
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // 7. Removing a custom domain cleans up the Cloudflare Custom Hostname best-effort!
+    daemon
+        .cleanup_cloudflare_custom_hostname_best_effort("instant.auto-promote.example.com")
+        .await;
+    assert!(mock_cf
+        .delete_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|id| id == "cf-uuid-instant-auto-promote-example-com"));
+}

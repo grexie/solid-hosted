@@ -12,6 +12,7 @@
 //! - AWS Fargate Spot `SIGTERM` graceful drain + synchronous usage ledger flush
 
 pub mod api;
+pub mod cloudflare_api;
 pub mod error_page;
 pub mod health_sidecar;
 pub mod mcp;
@@ -236,6 +237,16 @@ pub fn billing_exempt_tenants_from_env() -> HashSet<String> {
             .collect(),
         Err(_) => HashSet::from(["solid-official".to_string()]),
     }
+}
+
+/// Polling interval for the background Cloudflare for SaaS custom hostname DCV/SSL promoter
+/// (`SOLID_CUSTOM_HOSTNAME_POLL_INTERVAL_SECS`, default 30s, clamped 10..=300s).
+pub fn custom_hostname_poll_interval_secs() -> u64 {
+    std::env::var("SOLID_CUSTOM_HOSTNAME_POLL_INTERVAL_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(10, 300))
+        .unwrap_or(30)
 }
 
 /// Configuration for `SolidDaemon`.
@@ -482,6 +493,7 @@ pub struct SolidDaemon {
     pub control_store: Option<ControlPlaneStore>,
     pub ledger_sink: Arc<dyn LedgerSink>,
     pub cloudflare_saas: CloudflareSaasState,
+    pub cloudflare_api: Option<Arc<dyn cloudflare_api::CloudflareSaasApi>>,
     pub accounts: AccountStore,
     pub stacks: StackRegistry,
     pub stack_volumes: solid_storage::InMemoryStackVolumeStore,
@@ -569,6 +581,8 @@ impl SolidDaemon {
                     .unwrap_or(false),
                 ..CloudflareSaasConfig::default()
             }),
+            cloudflare_api: cloudflare_api::LiveCloudflareApiClient::from_env()
+                .map(|c| Arc::new(c) as Arc<dyn cloudflare_api::CloudflareSaasApi>),
             accounts: AccountStore::new(),
             stacks: StackRegistry::new(),
             stack_volumes: solid_storage::InMemoryStackVolumeStore::new(),
@@ -2350,9 +2364,12 @@ impl SolidDaemon {
                     // Drop runtime (releases GuardedDb handle; never touches user BYO S3 buckets!).
                     self.tenant_runtimes.write().unwrap().remove(tid);
                     for dom in tenant.domains.iter().chain(tenant.pending_domains.iter()) {
+                        self.cleanup_cloudflare_custom_hostname_best_effort(dom)
+                            .await;
                         self.cloudflare_saas.remove_record(dom);
                         if let Some(store) = &self.control_store {
                             let _ = store.release_domain_lock(dom, tid).await;
+                            let _ = store.delete_custom_hostname(dom).await;
                         }
                     }
                     if let Some(sha) = tenant.active_release_sha256.as_deref() {
@@ -2440,10 +2457,23 @@ impl SolidDaemon {
         (ddb_removed_hashes.len(), ddb_removed_clients.len())
     }
 
+    /// Injects a custom `CloudflareSaasApi` implementation (used by tests to mock Cloudflare API v4).
+    pub fn with_cloudflare_api(
+        mut self,
+        api: Arc<dyn cloudflare_api::CloudflareSaasApi>,
+    ) -> Self {
+        self.cloudflare_api = Some(api);
+        self
+    }
+
     /// Registers a custom hostname for `rec` strictly in `PendingValidation` / `pending_domains`
     /// after verifying package custom-domain entitlement and acquiring a global domain lock.
-    /// Traffic is NEVER routed to `hostname` in `domain_index` until `sync_custom_hostname_dcv_status`
-    /// confirms BOTH Cloudflare status and SSL are `"active"`!
+    /// When `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ZONE_ID` are configured, immediately provisions
+    /// (or fetches) the Cloudflare for SaaS Custom Hostname so real TXT/DCV instructions are
+    /// returned — and automatically promotes to active routing if Cloudflare already reports BOTH
+    /// `status == "active"` AND `ssl.status == "active"`.
+    /// Traffic is NEVER routed to `hostname` in `domain_index` until BOTH Cloudflare status and
+    /// SSL status are `"active"`!
     pub async fn register_pending_custom_domain(
         &self,
         mut rec: TenantRecord,
@@ -2451,6 +2481,23 @@ impl SolidDaemon {
         hostname: &str,
         method: DcvValidationMethod,
     ) -> std::result::Result<CustomHostnameRecord, (u16, String)> {
+        let clean = solid_hosted_common::normalize_domain_key(hostname);
+        // If this app ALREADY owns `clean` in `pending_domains`, refresh its live status from
+        // Cloudflare idempotently instead of failing with a 409 conflict.
+        if !clean.is_empty()
+            && rec
+                .pending_domains
+                .iter()
+                .any(|d| solid_hosted_common::normalize_domain_key(d) == clean)
+        {
+            if let Ok(Some((refreshed, _))) = self.sync_custom_hostname_from_cloudflare(&clean).await {
+                return Ok(refreshed);
+            }
+            if let Some(existing) = self.cloudflare_saas.get_record(&clean) {
+                return Ok(existing);
+            }
+        }
+
         // Enforce package custom-domain allowance (TrialStarter = 0, Starter = 1, Pro = 1, Scale = 3)
         // BEFORE acquiring any domain lock or creating a Cloudflare certificate!
         self.check_custom_domain_entitlement(&rec, org_id, hostname, now_epoch_s())?;
@@ -2470,7 +2517,7 @@ impl SolidDaemon {
             return Err((code, msg));
         }
 
-        let ch = match self
+        let mut ch = match self
             .cloudflare_saas
             .prepare_registration(&rec.tenant_id, hostname, method)
         {
@@ -2488,6 +2535,63 @@ impl SolidDaemon {
                 return Err((code, e.to_string()));
             }
         };
+
+        // Provision (or fetch existing) Cloudflare for SaaS Custom Hostname immediately when
+        // Cloudflare API credentials are configured so callers receive real TXT/DCV records.
+        if let Some(cf_api) = &self.cloudflare_api {
+            match cf_api.create_custom_hostname(&ch.hostname, method).await {
+                Ok(snap) => {
+                    if let Some((updated, _)) = self
+                        .cloudflare_saas
+                        .apply_cloudflare_update(&ch.hostname, &snap.to_update())
+                    {
+                        ch = updated;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        tenant = %rec.tenant_id,
+                        hostname = %ch.hostname,
+                        "Cloudflare create_custom_hostname deferred to background poller: {e:#}"
+                    );
+                }
+            }
+        }
+
+        if ch.is_active_and_verified() {
+            if !rec
+                .domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&ch.hostname))
+            {
+                rec.domains.push(ch.hostname.clone());
+            }
+            rec.pending_domains
+                .retain(|d| !d.eq_ignore_ascii_case(&ch.hostname));
+            self.registry
+                .try_upsert_tenant(rec.clone())
+                .map_err(|e| (409, e.to_string()))?;
+            if let Some(store) = &self.control_store {
+                let _ = store.save_tenant(&rec).await;
+                let _ = store.save_custom_hostname(&ch).await;
+            }
+            tracing::info!(
+                tenant = %rec.tenant_id,
+                hostname = %ch.hostname,
+                "custom domain was already active in Cloudflare; promoted immediately"
+            );
+            health_sidecar::notify_app_lifecycle(
+                self,
+                &rec,
+                "app.domain.activated",
+                serde_json::json!({
+                    "hostname": ch.hostname,
+                    "cloudflare_id": ch.cloudflare_id,
+                }),
+            )
+            .await;
+            return Ok(ch);
+        }
 
         // Store ONLY in `pending_domains` (NEVER in live `domains` / `domain_index` while PendingValidation!)
         if !rec
@@ -2508,6 +2612,62 @@ impl SolidDaemon {
         Ok(ch)
     }
 
+    /// Promotes a verified (`status == Active && ssl_status == "active"`) `CustomHostnameRecord`
+    /// from its owning tenant's `pending_domains` into active routable `domains`, persisting
+    /// `TENANT#` and emitting an `app.domain.activated` lifecycle event.
+    /// Returns `Ok(true)` if the tenant record was updated/promoted, `Ok(false)` if already active
+    /// or not yet verified.
+    async fn promote_verified_custom_hostname_if_needed(
+        &self,
+        ch: &CustomHostnameRecord,
+    ) -> Result<bool> {
+        if !ch.is_active_and_verified() {
+            return Ok(false);
+        }
+        let Some(mut rec) = self.registry.get_tenant(&ch.tenant_id) else {
+            return Ok(false);
+        };
+        let already_in_domains = rec
+            .domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&ch.hostname));
+        let still_in_pending = rec
+            .pending_domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&ch.hostname));
+        if already_in_domains && !still_in_pending {
+            return Ok(false);
+        }
+        if !already_in_domains {
+            rec.domains.push(ch.hostname.clone());
+        }
+        rec.pending_domains
+            .retain(|d| !d.eq_ignore_ascii_case(&ch.hostname));
+        self.registry
+            .try_upsert_tenant(rec.clone())
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if let Some(store) = &self.control_store {
+            store.save_tenant(&rec).await?;
+        }
+        tracing::info!(
+            tenant = %rec.tenant_id,
+            hostname = %ch.hostname,
+            cloudflare_id = ?ch.cloudflare_id,
+            "automatically promoted verified custom domain to live routing"
+        );
+        health_sidecar::notify_app_lifecycle(
+            self,
+            &rec,
+            "app.domain.activated",
+            serde_json::json!({
+                "hostname": ch.hostname,
+                "cloudflare_id": ch.cloudflare_id,
+            }),
+        )
+        .await;
+        Ok(true)
+    }
+
     /// Updates Cloudflare DCV & SSL status for a pending custom hostname.
     /// Promotes the hostname from `pending_domains` into active routable `domains` ONLY when
     /// BOTH `cf_status == "active"` AND `ssl_status == "active"`, failing closed on collision!
@@ -2526,26 +2686,250 @@ impl SolidDaemon {
         if let Some(store) = &self.control_store {
             let _ = store.save_custom_hostname(&updated).await;
         }
-        if updated.is_active_and_verified() {
-            if let Some(mut rec) = self.registry.get_tenant(&updated.tenant_id) {
-                if !rec
-                    .domains
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(&updated.hostname))
-                {
-                    rec.domains.push(updated.hostname.clone());
+        let _ = self
+            .promote_verified_custom_hostname_if_needed(&updated)
+            .await?;
+        Ok(Some(updated))
+    }
+
+    /// Polls Cloudflare API v4 for a single custom hostname, provisioning it in Cloudflare if
+    /// missing, applying updated TXT/DCV/status fields, and automatically promoting it from
+    /// `pending_domains` into active `domains` as soon as BOTH `status == "active"` AND
+    /// `ssl.status == "active"`.
+    /// Returns `Ok(Some((record, promoted)))`, or `Ok(None)` if unknown locally.
+    pub async fn sync_custom_hostname_from_cloudflare(
+        &self,
+        hostname: &str,
+    ) -> Result<Option<(CustomHostnameRecord, bool)>> {
+        let clean = solid_hosted_common::normalize_domain_key(hostname);
+        if clean.is_empty() {
+            return Ok(None);
+        }
+
+        // Self-heal if a tenant lists `clean` in `pending_domains` without a cached `CustomHostnameRecord`.
+        let ch = match self.cloudflare_saas.get_record(&clean) {
+            Some(rec) => rec,
+            None => {
+                let owner = self.registry.list_tenants().into_iter().find(|t| {
+                    t.pending_domains
+                        .iter()
+                        .any(|d| solid_hosted_common::normalize_domain_key(d) == clean)
+                });
+                let Some(tenant) = owner else {
+                    return Ok(None);
+                };
+                match self.cloudflare_saas.prepare_registration(
+                    &tenant.tenant_id,
+                    &clean,
+                    DcvValidationMethod::DelegatedDcv,
+                ) {
+                    Ok(created) => created,
+                    Err(_) => match self.cloudflare_saas.get_record(&clean) {
+                        Some(r) => r,
+                        None => return Ok(None),
+                    },
                 }
-                rec.pending_domains
-                    .retain(|d| !d.eq_ignore_ascii_case(&updated.hostname));
-                self.registry
-                    .try_upsert_tenant(rec.clone())
-                    .map_err(|e| anyhow::anyhow!(e))?;
-                if let Some(store) = &self.control_store {
-                    store.save_tenant(&rec).await?;
+            }
+        };
+
+        // Self-heal if `CUSTOM_HOST#` was already marked Active/active while tenant still had it pending.
+        if ch.is_active_and_verified() {
+            let promoted = self.promote_verified_custom_hostname_if_needed(&ch).await?;
+            return Ok(Some((ch, promoted)));
+        }
+
+        let Some(cf_api) = &self.cloudflare_api else {
+            return Ok(Some((ch, false)));
+        };
+
+        let snapshot = match cf_api.get_custom_hostname_by_name(&clean).await? {
+            Some(snap) => snap,
+            None => {
+                // Pending custom domain has not been created in Cloudflare yet (e.g. registered
+                // before CLOUDFLARE_API_TOKEN was configured or during a transient outage).
+                cf_api
+                    .create_custom_hostname(&clean, ch.validation_method)
+                    .await?
+            }
+        };
+
+        let Some((updated, changed)) = self
+            .cloudflare_saas
+            .apply_cloudflare_update(&clean, &snapshot.to_update())
+        else {
+            return Ok(None);
+        };
+
+        if changed || updated.is_active_and_verified() {
+            if let Some(store) = &self.control_store {
+                let _ = store.save_custom_hostname(&updated).await;
+            }
+        }
+        let promoted = self
+            .promote_verified_custom_hostname_if_needed(&updated)
+            .await?;
+        Ok(Some((updated, promoted)))
+    }
+
+    async fn try_claim_cf_poll_slot(&self, now_s: u64, interval_secs: u64) -> bool {
+        let bucket = now_s / interval_secs.max(1);
+        if let Some(store) = &self.control_store {
+            match store
+                .claim_health_check_bucket(
+                    "cf_custom_hostnames_poll",
+                    bucket,
+                    now_s,
+                    interval_secs,
+                    &self.replica_id,
+                )
+                .await
+            {
+                Ok(claimed) => return claimed,
+                Err(e) => {
+                    tracing::warn!(
+                        "Cloudflare custom hostname poll lease claim failed: {e:#}"
+                    );
+                    return false;
                 }
             }
         }
-        Ok(Some(updated))
+
+        let min_gap = interval_secs.saturating_sub(3).max(1);
+        let min_prev_ts = now_s.saturating_sub(min_gap);
+        let mut map = self.local_health_leases.lock().unwrap();
+        if let Some(&(prev_bucket, prev_ts)) = map.get("cf_custom_hostnames_poll") {
+            if prev_bucket >= bucket || prev_ts > min_prev_ts {
+                return false;
+            }
+        }
+        map.insert("cf_custom_hostnames_poll".to_string(), (bucket, now_s));
+        true
+    }
+
+    /// Runs one automatic Cloudflare for SaaS DCV/SSL polling sweep across all pending custom
+    /// hostnames.
+    /// - Returns `0` immediately with ZERO DynamoDB or Cloudflare API calls when no pending
+    ///   hostnames exist or when `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ZONE_ID` are not set.
+    /// - Coordinates across ECS replicas via an atomic DynamoDB bucket lease so strictly ONE
+    ///   replica polls Cloudflare per interval.
+    /// - Automatically promotes every hostname whose Cloudflare `status == "active"` AND
+    ///   `ssl.status == "active"` into live `domains`.
+    pub async fn poll_pending_custom_hostnames_once(&self, now_s: u64) -> usize {
+        if self.is_draining() || self.cloudflare_api.is_none() {
+            return 0;
+        }
+        let interval_secs = custom_hostname_poll_interval_secs();
+
+        // Collect all pending hostnames from both `cloudflare_saas` records and tenant `pending_domains`.
+        let mut candidates: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for rec in self.cloudflare_saas.list_pending() {
+            let clean = solid_hosted_common::normalize_domain_key(&rec.hostname);
+            if !clean.is_empty() && seen.insert(clean.clone()) {
+                candidates.push(clean);
+            }
+        }
+        for tenant in self.registry.list_tenants() {
+            for dom in &tenant.pending_domains {
+                let clean = solid_hosted_common::normalize_domain_key(dom);
+                if clean.is_empty() || !seen.insert(clean.clone()) {
+                    continue;
+                }
+                // If a record previously reached Failed (e.g. validation_timed_out), re-poll at
+                // a slower 10-minute cadence so it still recovers automatically once DNS is fixed.
+                if let Some(cf_rec) = self.cloudflare_saas.get_record(&clean) {
+                    if matches!(
+                        cf_rec.status,
+                        solid_hosted_common::CustomHostnameStatus::Failed(_)
+                    ) && now_s.saturating_sub(cf_rec.last_polled_epoch_s) < 600
+                    {
+                        continue;
+                    }
+                    if matches!(
+                        cf_rec.status,
+                        solid_hosted_common::CustomHostnameStatus::Deleted
+                    ) {
+                        continue;
+                    }
+                }
+                candidates.push(clean);
+            }
+        }
+
+        if candidates.is_empty() {
+            return 0;
+        }
+
+        if !self.try_claim_cf_poll_slot(now_s, interval_secs).await {
+            return 0;
+        }
+
+        candidates.sort();
+        let mut polled = 0usize;
+        let mut promoted_count = 0usize;
+        for host in candidates.into_iter().take(25) {
+            if self.is_draining() {
+                break;
+            }
+            match self.sync_custom_hostname_from_cloudflare(&host).await {
+                Ok(Some((_, promoted))) => {
+                    polled += 1;
+                    if promoted {
+                        promoted_count += 1;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        hostname = %host,
+                        "automatic Cloudflare custom hostname poll failed: {e:#}"
+                    );
+                }
+            }
+        }
+        if promoted_count > 0 {
+            tracing::info!(
+                polled,
+                promoted = promoted_count,
+                "completed automatic Cloudflare custom hostname promotion sweep"
+            );
+        }
+        polled
+    }
+
+    /// Best-effort deletion of a Cloudflare Custom Hostname when a domain or app is removed.
+    /// Never fails the caller; skips non-custom (default `*.grexie.dev`) hostnames.
+    pub async fn cleanup_cloudflare_custom_hostname_best_effort(&self, hostname: &str) {
+        let Some(cf_api) = &self.cloudflare_api else {
+            return;
+        };
+        let clean = solid_hosted_common::normalize_domain_key(hostname);
+        if clean.is_empty() || !is_custom_domain_hostname(&clean) {
+            return;
+        }
+        let cf_id = match self
+            .cloudflare_saas
+            .get_record(&clean)
+            .and_then(|r| r.cloudflare_id)
+        {
+            Some(id) => Some(id),
+            None => cf_api
+                .get_custom_hostname_by_name(&clean)
+                .await
+                .ok()
+                .flatten()
+                .map(|s| s.cf_id),
+        };
+        if let Some(id) = cf_id {
+            if let Err(e) = cf_api.delete_custom_hostname(&id).await {
+                tracing::warn!(
+                    hostname = %clean,
+                    cloudflare_id = %id,
+                    "best-effort Cloudflare custom hostname delete failed: {e:#}"
+                );
+            }
+        }
     }
 
     /// Mints a short-lived, single-use, app-scoped HMAC-SHA256 upload ticket so CLI tools
@@ -4735,7 +5119,12 @@ impl SolidDaemon {
             }
         }
         for dom in tenant.domains.iter().chain(tenant.pending_domains.iter()) {
+            self.cleanup_cloudflare_custom_hostname_best_effort(dom)
+                .await;
             self.cloudflare_saas.remove_record(dom);
+            if let Some(store) = &self.control_store {
+                let _ = store.delete_custom_hostname(dom).await;
+            }
         }
 
         self.registry.remove_tenant(&approval.app_id);
@@ -5518,6 +5907,30 @@ impl SolidDaemon {
                         .await;
                 if checked > 0 {
                     tracing::debug!(checked, "completed periodic health sidecar sweep");
+                }
+            }
+        });
+
+        // Background automatic Cloudflare for SaaS custom hostname DCV/SSL poller & promoter
+        // (first check 5s after startup, then every 30s; cluster-deduplicated via DynamoDB lease;
+        // zero API/DB calls when no pending custom hostnames exist).
+        let daemon_cf = self.clone();
+        tokio::spawn(async move {
+            let period = Duration::from_secs(custom_hostname_poll_interval_secs());
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                period,
+            );
+            loop {
+                interval.tick().await;
+                if daemon_cf.is_draining() {
+                    break;
+                }
+                let polled = daemon_cf
+                    .poll_pending_custom_hostnames_once(now_epoch_s())
+                    .await;
+                if polled > 0 {
+                    tracing::debug!(polled, "completed automatic Cloudflare custom hostname poll");
                 }
             }
         });

@@ -3644,6 +3644,7 @@ async fn control_plane_sync_uses_version_gating_gsi_queries_eventual_reads_and_t
 
     let ch = CustomHostnameRecord {
         id: "ch_opt_1".into(),
+        cloudflare_id: None,
         tenant_id: "t_opt_1".into(),
         hostname: "app.opt.example.com".into(),
         validation_method: DcvValidationMethod::Txt,
@@ -3653,6 +3654,9 @@ async fn control_plane_sync_uses_version_gating_gsi_queries_eventual_reads_and_t
         dcv_delegation_cname: None,
         txt_name: None,
         txt_value: None,
+        ssl_txt_name: None,
+        ssl_txt_value: None,
+        verification_errors: Vec::new(),
         created_at_epoch_s: now_s,
         last_polled_epoch_s: now_s,
     };

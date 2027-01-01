@@ -118,6 +118,9 @@ pub enum CustomHostnameStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomHostnameRecord {
     pub id: String,
+    /// Real Cloudflare custom hostname UUID once provisioned/synced via Cloudflare API v4.
+    #[serde(default)]
+    pub cloudflare_id: Option<String>,
     pub tenant_id: String,
     pub hostname: String,
     pub validation_method: DcvValidationMethod,
@@ -128,10 +131,57 @@ pub struct CustomHostnameRecord {
     pub fallback_origin: String,
     /// Recommended one-time CNAME for Delegated DCV hands-off renewals.
     pub dcv_delegation_cname: Option<String>,
+    /// Ownership verification TXT record name (`_cf-custom-hostname.<hostname>`).
     pub txt_name: Option<String>,
+    /// Ownership verification TXT record value returned by Cloudflare.
     pub txt_value: Option<String>,
+    /// Optional DCV TXT record name (`ssl.validation_records[0].txt_name`).
+    #[serde(default)]
+    pub ssl_txt_name: Option<String>,
+    /// Optional DCV TXT record value (`ssl.validation_records[0].txt_value`).
+    #[serde(default)]
+    pub ssl_txt_value: Option<String>,
+    /// Latest Cloudflare verification or SSL validation errors (empty when clean).
+    #[serde(default)]
+    pub verification_errors: Vec<String>,
     pub created_at_epoch_s: u64,
     pub last_polled_epoch_s: u64,
+}
+
+/// Live Cloudflare Custom Hostname fields applied from Cloudflare API v4 responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudflareHostnameUpdate {
+    pub cf_id: Option<String>,
+    pub status: String,
+    pub ssl_status: String,
+    pub ownership_txt_name: Option<String>,
+    pub ownership_txt_value: Option<String>,
+    pub ssl_txt_name: Option<String>,
+    pub ssl_txt_value: Option<String>,
+    pub verification_errors: Vec<String>,
+}
+
+/// Maps Cloudflare's `(status, ssl.status)` pair to our internal `CustomHostnameStatus`.
+/// Only returns `CustomHostnameStatus::Active` when BOTH `cf_status == "active"` AND
+/// `ssl_status == "active"` (`SOLID-001`).
+pub fn status_from_cloudflare(cf_status: &str, ssl_status: &str) -> CustomHostnameStatus {
+    if cf_status.eq_ignore_ascii_case("active") && ssl_status.eq_ignore_ascii_case("active") {
+        CustomHostnameStatus::Active
+    } else if cf_status.eq_ignore_ascii_case("deleted") {
+        CustomHostnameStatus::Deleted
+    } else if cf_status.eq_ignore_ascii_case("blocked")
+        || ssl_status.eq_ignore_ascii_case("validation_timed_out")
+    {
+        CustomHostnameStatus::Failed(format!("cf={cf_status}, ssl={ssl_status}"))
+    } else if cf_status.eq_ignore_ascii_case("pending_issuance")
+        || ssl_status.eq_ignore_ascii_case("pending_issuance")
+        || ssl_status.eq_ignore_ascii_case("pending_deployment")
+        || ssl_status.eq_ignore_ascii_case("initializing")
+    {
+        CustomHostnameStatus::PendingIssuance
+    } else {
+        CustomHostnameStatus::PendingValidation
+    }
 }
 
 impl CustomHostnameRecord {
@@ -272,6 +322,7 @@ impl CloudflareSaasState {
 
         let rec = CustomHostnameRecord {
             id: format!("cf-ch-{tenant_id}-{now_s}"),
+            cloudflare_id: None,
             tenant_id: tenant_id.to_string(),
             hostname: host.clone(),
             validation_method,
@@ -285,6 +336,9 @@ impl CloudflareSaasState {
                 None
             },
             txt_value: None,
+            ssl_txt_name: None,
+            ssl_txt_value: None,
+            verification_errors: Vec::new(),
             created_at_epoch_s: now_s,
             last_polled_epoch_s: now_s,
         };
@@ -320,24 +374,77 @@ impl CloudflareSaasState {
         let rec = map.get_mut(&host)?;
         rec.last_polled_epoch_s = now_s;
         rec.ssl_status = Some(ssl_status.to_ascii_lowercase());
-        rec.status = if cf_status.eq_ignore_ascii_case("active")
-            && ssl_status.eq_ignore_ascii_case("active")
-        {
-            CustomHostnameStatus::Active
-        } else if cf_status.eq_ignore_ascii_case("pending_issuance")
-            || ssl_status.eq_ignore_ascii_case("pending_issuance")
-        {
-            CustomHostnameStatus::PendingIssuance
-        } else if cf_status.eq_ignore_ascii_case("deleted") {
-            CustomHostnameStatus::Deleted
-        } else if cf_status.eq_ignore_ascii_case("blocked")
-            || ssl_status.eq_ignore_ascii_case("validation_timed_out")
-        {
-            CustomHostnameStatus::Failed(format!("cf={cf_status}, ssl={ssl_status}"))
-        } else {
-            CustomHostnameStatus::PendingValidation
-        };
+        rec.status = status_from_cloudflare(cf_status, ssl_status);
         Some(rec.clone())
+    }
+
+    /// Applies a full Cloudflare API v4 hostname snapshot to an existing record.
+    /// Returns `(updated_record, meaningfully_changed)` where `meaningfully_changed` is `false`
+    /// if only `last_polled_epoch_s` moved (allowing callers to skip redundant DynamoDB writes).
+    pub fn apply_cloudflare_update(
+        &self,
+        hostname: &str,
+        upd: &CloudflareHostnameUpdate,
+    ) -> Option<(CustomHostnameRecord, bool)> {
+        let host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut map = self.records.write().unwrap();
+        let rec = map.get_mut(&host)?;
+        let mut changed = false;
+
+        if let Some(cf_id) = upd.cf_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if rec.cloudflare_id.as_deref() != Some(cf_id) {
+                rec.cloudflare_id = Some(cf_id.to_string());
+                changed = true;
+            }
+            if rec.id != cf_id {
+                rec.id = cf_id.to_string();
+                changed = true;
+            }
+        }
+        let next_ssl = Some(upd.ssl_status.to_ascii_lowercase());
+        if rec.ssl_status != next_ssl {
+            rec.ssl_status = next_ssl;
+            changed = true;
+        }
+        let next_status = status_from_cloudflare(&upd.status, &upd.ssl_status);
+        if rec.status != next_status {
+            rec.status = next_status;
+            changed = true;
+        }
+        if let Some(ref name) = upd.ownership_txt_name {
+            if rec.txt_name.as_deref() != Some(name.as_str()) {
+                rec.txt_name = Some(name.clone());
+                changed = true;
+            }
+        }
+        if let Some(ref val) = upd.ownership_txt_value {
+            if rec.txt_value.as_deref() != Some(val.as_str()) {
+                rec.txt_value = Some(val.clone());
+                changed = true;
+            }
+        }
+        if let Some(ref name) = upd.ssl_txt_name {
+            if rec.ssl_txt_name.as_deref() != Some(name.as_str()) {
+                rec.ssl_txt_name = Some(name.clone());
+                changed = true;
+            }
+        }
+        if let Some(ref val) = upd.ssl_txt_value {
+            if rec.ssl_txt_value.as_deref() != Some(val.as_str()) {
+                rec.ssl_txt_value = Some(val.clone());
+                changed = true;
+            }
+        }
+        if rec.verification_errors != upd.verification_errors {
+            rec.verification_errors = upd.verification_errors.clone();
+            changed = true;
+        }
+        rec.last_polled_epoch_s = now_s;
+        Some((rec.clone(), changed))
     }
 
     pub fn upsert_record(&self, rec: CustomHostnameRecord) {
