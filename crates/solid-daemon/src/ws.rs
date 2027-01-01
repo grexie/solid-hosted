@@ -1045,9 +1045,18 @@ pub async fn handle_websocket_upgrade(
         return crate::json_resp(404, r#"{"error":"no solid-hosted app registered for host"}"#);
     };
     let now_s = solid_hosted_common::now_epoch_s();
-    if let crate::AppAvailability::Unavailable { public_kind, .. } =
-        daemon.evaluate_app_availability(&rec, Some(&host), now_s)
+    if let crate::AppAvailability::Unavailable {
+        public_kind,
+        diagnostic,
+    } = daemon.evaluate_app_availability(&rec, Some(&host), now_s)
     {
+        crate::health_sidecar::spawn_notify_app_funds_exhausted(
+            &daemon,
+            &rec,
+            "app_unavailable_billing",
+            diagnostic.message,
+            now_s,
+        );
         let validated_host =
             crate::error_page::resolve_validated_tenant_host(&rec.domains, &host);
         let accept = req.headers().get("accept").and_then(|v| v.to_str().ok());
@@ -1201,17 +1210,22 @@ async fn run_ws_connection(
         "/_solid/ws/connect?connection_id={conn_id}&path={}",
         percent_encode_query_val(&orig_path, true)
     );
+    let mut connect_ws_headers = connect_headers;
+    connect_ws_headers.retain(|(k, _)| !k.to_ascii_lowercase().starts_with("x-solid-ws-"));
+    connect_ws_headers.push(("x-solid-ws-event".into(), "connect".into()));
+    connect_ws_headers.push(("x-solid-ws-connection-id".into(), conn_id.clone()));
+    connect_ws_headers.push(("x-solid-ws-path".into(), orig_path.clone()));
     let connect_resp = daemon
         .execute_tenant_http_internal_ws(
             &host,
             "POST",
             &connect_pq,
             client_ip,
-            &connect_headers,
+            &connect_ws_headers,
             &[],
         )
         .await;
-    drop(connect_headers);
+    drop(connect_ws_headers);
     let connect_status = connect_resp.status().as_u16();
     // SOLID-019: Close connection on ANY guest `$connect` HTTP error (`>= 400`), including 404/500!
     if connect_status >= 400 {
@@ -1239,6 +1253,29 @@ async fn run_ws_connection(
             .set_key(&tenant_id, &conn_id, ws_key_hdr.to_string());
     }
     {
+        let connect_target_key = connect_resp
+            .headers()
+            .get("x-solid-ws-target-key")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let connect_target_conn = connect_resp
+            .headers()
+            .get("x-solid-ws-target-conn")
+            .or_else(|| connect_resp.headers().get("x-solid-ws-target"))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let connect_broadcast = connect_resp
+            .headers()
+            .get("x-solid-ws-broadcast")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+            .unwrap_or(false);
+        let connect_is_binary = connect_resp
+            .headers()
+            .get("x-solid-ws-opcode")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.eq_ignore_ascii_case("binary"))
+            .unwrap_or(false);
         use http_body_util::BodyExt as _;
         let welcome = connect_resp
             .into_body()
@@ -1246,8 +1283,30 @@ async fn run_ws_connection(
             .await
             .map(|b| b.to_bytes().to_vec())
             .unwrap_or_default();
-        if !welcome.is_empty() {
-            let _ = tx.send(OutboundWsFrame::Text(welcome)).await;
+        if !welcome.is_empty() && welcome.len() <= MAX_WS_FRAME_BYTES {
+            let out_frame = if connect_is_binary {
+                OutboundWsFrame::Binary(welcome)
+            } else {
+                OutboundWsFrame::Text(welcome)
+            };
+            if let Some(tk) = connect_target_key {
+                daemon
+                    .ws_hub
+                    .send_to_key_cluster(&tenant_id, &tk, out_frame)
+                    .await;
+            } else if let Some(tc) = connect_target_conn {
+                daemon
+                    .ws_hub
+                    .send_to_cluster(&tenant_id, &tc, out_frame)
+                    .await;
+            } else if connect_broadcast {
+                daemon
+                    .ws_hub
+                    .broadcast_cluster(&tenant_id, out_frame)
+                    .await;
+            } else {
+                let _ = tx.send(out_frame).await;
+            }
         }
     }
 
@@ -1409,8 +1468,24 @@ async fn run_ws_connection(
             ),
             None => format!("/_solid/ws/message?connection_id={conn_id}&opcode={op_str}"),
         };
+        let mut msg_headers = vec![
+            ("x-solid-ws-event".into(), "message".into()),
+            ("x-solid-ws-connection-id".into(), conn_id.clone()),
+            ("x-solid-ws-path".into(), orig_path.clone()),
+            ("x-solid-ws-opcode".into(), op_str.into()),
+        ];
+        if let Some(k) = &current_key {
+            msg_headers.push(("x-solid-ws-key".into(), k.clone()));
+        }
         let resp = daemon
-            .execute_tenant_http_internal_ws(&host, "POST", &msg_pq, client_ip, &[], &msg_payload)
+            .execute_tenant_http_internal_ws(
+                &host,
+                "POST",
+                &msg_pq,
+                client_ip,
+                &msg_headers,
+                &msg_payload,
+            )
             .await;
         let st = resp.status().as_u16();
         if st == 402 || st == 503 {
@@ -1445,13 +1520,14 @@ async fn run_ws_connection(
         let target_conn = resp
             .headers()
             .get("x-solid-ws-target-conn")
+            .or_else(|| resp.headers().get("x-solid-ws-target"))
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
         let broadcast = resp
             .headers()
             .get("x-solid-ws-broadcast")
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.eq_ignore_ascii_case("true"))
+            .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
             .unwrap_or(false);
         use http_body_util::BodyExt as _;
         let body = resp
@@ -1500,8 +1576,16 @@ async fn run_ws_connection(
             ),
             None => format!("/_solid/ws/disconnect?connection_id={conn_id}"),
         };
+        let mut disc_headers = vec![
+            ("x-solid-ws-event".into(), "disconnect".into()),
+            ("x-solid-ws-connection-id".into(), conn_id.clone()),
+            ("x-solid-ws-path".into(), orig_path.clone()),
+        ];
+        if let Some(k) = &last_key {
+            disc_headers.push(("x-solid-ws-key".into(), k.clone()));
+        }
         let _ = daemon
-            .execute_tenant_http_internal_ws(&host, "POST", &disc_pq, client_ip, &[], &[])
+            .execute_tenant_http_internal_ws(&host, "POST", &disc_pq, client_ip, &disc_headers, &[])
             .await;
     }
 }

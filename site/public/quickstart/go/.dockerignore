@@ -1,5 +1,6 @@
 .git
 .env
+.solid-signing.key
 *.key
 *.solid
 solid-app

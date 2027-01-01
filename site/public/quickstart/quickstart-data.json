@@ -37,7 +37,7 @@
         {
           "path": "src/index.ts",
           "url": "/quickstart/typescript/src/index.ts",
-          "content": "export async function handleRequest(req: Request, res: Response): Promise<void> {\n  const custom: string = process.env.GREETING ?? \"\";\n  const name: string = req.query.get(\"name\");\n  res.headers.set(\"content-type\", \"text/plain; charset=utf-8\");\n  res.headers.set(\"x-solid-lang\", \"typescript\");\n  if (custom.length > 0) {\n    res.write(custom + \"\\n\");\n    return;\n  }\n  if (name.length > 0) {\n    res.write(\"Hello, \" + name + \"!\\n\");\n    return;\n  }\n  res.write(\"Hello from Solid!\\n\");\n}\n"
+          "content": "export async function handleRequest(req: Request, res: Response): Promise<void> {\n  const custom: string = process.env.GREETING ?? \"\";\n  const name: string = req.query.get(\"name\");\n  const testHeader: string = req.headers.get(\"x-test-header\");\n  const body: string = await req.text();\n\n  let greeting: string = \"Hello from Solid!\";\n  if (custom.length > 0) {\n    greeting = custom;\n  } else if (name.length > 0) {\n    greeting = \"Hello, \" + name + \"!\";\n  }\n\n  let out: string = greeting + \"\\n\";\n  if (testHeader.length > 0) {\n    out = out + \"X-Test-Header: \" + testHeader + \"\\n\";\n  }\n  if (body.length > 0) {\n    out = out + \"Body: \" + body + \"\\n\";\n  }\n\n  res.headers.set(\"content-type\", \"text/plain; charset=utf-8\");\n  res.headers.set(\"x-solid-lang\", \"typescript\");\n  res.write(out);\n}\n"
         },
         {
           "path": "tsconfig.json",
@@ -49,12 +49,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/typescript/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/typescript/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/typescript/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -99,19 +104,24 @@
         {
           "path": "src/main.rs",
           "url": "/quickstart/rust/src/main.rs",
-          "content": "pub async fn handle_request() -> String {\n    let custom = getenv(\"GREETING\");\n    if custom.len() > 0 {\n        return custom + \"\\n\";\n    }\n    \"Hello from Solid!\\n\"\n}\n"
+          "content": "pub async fn handle_request() -> String {\n    let custom = getenv(\"GREETING\");\n    let name = http_query(\"name\");\n    let test_header = http_header(\"x-test-header\");\n    let body = http_body();\n\n    let mut greeting = \"Hello from Solid!\";\n    if custom.len() > 0 {\n        greeting = custom;\n    } else if name.len() > 0 {\n        greeting = \"Hello, \" + name + \"!\";\n    }\n\n    let mut out = greeting + \"\\n\";\n    if test_header.len() > 0 {\n        out = out + \"X-Test-Header: \" + test_header + \"\\n\";\n    }\n    if body.len() > 0 {\n        out = out + \"Body: \" + body + \"\\n\";\n    }\n    out\n}\n"
         }
       ],
       "docker_files": [
         {
           "path": ".dockerignore",
           "url": "/quickstart/rust/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/rust/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/rust/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -156,7 +166,7 @@
         {
           "path": "main.go",
           "url": "/quickstart/go/main.go",
-          "content": "package main\n\nfunc handleRequest() string {\n\tcustom := getenv(\"GREETING\")\n\tif len(custom) > 0 {\n\t\treturn custom + \"\\n\"\n\t}\n\treturn \"Hello from Solid!\\n\"\n}\n"
+          "content": "package main\n\nfunc handleRequest() string {\n\tcustom := getenv(\"GREETING\")\n\tname := httpQuery(\"name\")\n\ttestHeader := httpHeader(\"x-test-header\")\n\tbody := httpBody()\n\n\tgreeting := \"Hello from Solid!\"\n\tif len(custom) > 0 {\n\t\tgreeting = custom\n\t} else if len(name) > 0 {\n\t\tgreeting = \"Hello, \" + name + \"!\"\n\t}\n\n\tout := greeting + \"\\n\"\n\tif len(testHeader) > 0 {\n\t\tout = out + \"X-Test-Header: \" + testHeader + \"\\n\"\n\t}\n\tif len(body) > 0 {\n\t\tout = out + \"Body: \" + body + \"\\n\"\n\t}\n\treturn out\n}\n"
         },
         {
           "path": "solid.toml",
@@ -168,12 +178,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/go/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/go/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/go/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -218,7 +233,7 @@
         {
           "path": "main.c",
           "url": "/quickstart/c/main.c",
-          "content": "const char* handle_request() {\n    const char* custom = getenv(\"GREETING\");\n    if (custom != \"\") {\n        return custom + \"\\n\";\n    }\n    return \"Hello from Solid!\\n\";\n}\n"
+          "content": "const char* handle_request() {\n    const char* custom = getenv(\"GREETING\");\n    const char* name = http_query(\"name\");\n    const char* test_header = http_header(\"x-test-header\");\n    const char* body = http_body();\n\n    const char* greeting = \"Hello from Solid!\";\n    if (custom != \"\") {\n        greeting = custom;\n    } else if (name != \"\") {\n        greeting = \"Hello, \" + name + \"!\";\n    }\n\n    const char* out = greeting + \"\\n\";\n    if (test_header != \"\") {\n        out = out + \"X-Test-Header: \" + test_header + \"\\n\";\n    }\n    if (body != \"\") {\n        out = out + \"Body: \" + body + \"\\n\";\n    }\n    return out;\n}\n"
         },
         {
           "path": "solid.toml",
@@ -230,12 +245,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/c/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/c/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/c/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -280,7 +300,7 @@
         {
           "path": "main.cpp",
           "url": "/quickstart/cpp/main.cpp",
-          "content": "#include <string>\n\nstd::string handle_request() {\n    std::string custom = getenv(\"GREETING\");\n    if (custom.length() > 0) {\n        return custom + \"\\n\";\n    }\n    return \"Hello from Solid!\\n\";\n}\n"
+          "content": "#include <string>\n\nstd::string handle_request() {\n    std::string custom = getenv(\"GREETING\");\n    std::string name = http_query(\"name\");\n    std::string test_header = http_header(\"x-test-header\");\n    std::string body = http_body();\n\n    std::string greeting = \"Hello from Solid!\";\n    if (custom.length() > 0) {\n        greeting = custom;\n    } else if (name.length() > 0) {\n        greeting = \"Hello, \" + name + \"!\";\n    }\n\n    std::string out = greeting + \"\\n\";\n    if (test_header.length() > 0) {\n        out = out + \"X-Test-Header: \" + test_header + \"\\n\";\n    }\n    if (body.length() > 0) {\n        out = out + \"Body: \" + body + \"\\n\";\n    }\n    return out;\n}\n"
         },
         {
           "path": "solid.toml",
@@ -292,12 +312,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/cpp/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/cpp/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/cpp/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -352,19 +377,24 @@
         {
           "path": "src/main/java/Main.java",
           "url": "/quickstart/java/src/main/java/Main.java",
-          "content": "public class Main {\n    public static String handleRequest() {\n        String custom = getenv(\"GREETING\");\n        if (custom.length() > 0) {\n            return custom + \"\\n\";\n        }\n        return \"Hello from Solid!\\n\";\n    }\n}\n"
+          "content": "public class Main {\n    public static String handleRequest() {\n        String custom = getenv(\"GREETING\");\n        String name = httpQuery(\"name\");\n        String testHeader = httpHeader(\"x-test-header\");\n        String body = httpBody();\n\n        String greeting = \"Hello from Solid!\";\n        if (custom.length() > 0) {\n            greeting = custom;\n        } else if (name.length() > 0) {\n            greeting = \"Hello, \" + name + \"!\";\n        }\n\n        String out = greeting + \"\\n\";\n        if (testHeader.length() > 0) {\n            out = out + \"X-Test-Header: \" + testHeader + \"\\n\";\n        }\n        if (body.length() > 0) {\n            out = out + \"Body: \" + body + \"\\n\";\n        }\n        return out;\n    }\n}\n"
         }
       ],
       "docker_files": [
         {
           "path": ".dockerignore",
           "url": "/quickstart/java/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/java/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/java/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -404,7 +434,7 @@
         {
           "path": "main.py",
           "url": "/quickstart/python/main.py",
-          "content": "async def handle_request() -> str:\n    custom = getenv(\"GREETING\")\n    if len(custom) > 0:\n        return custom + \"\\n\"\n    return \"Hello from Solid!\\n\"\n"
+          "content": "async def handle_request() -> str:\n    custom = getenv(\"GREETING\")\n    name = http_query(\"name\")\n    test_header = http_header(\"x-test-header\")\n    body = http_body()\n\n    greeting = \"Hello from Solid!\"\n    if len(custom) > 0:\n        greeting = custom\n    elif len(name) > 0:\n        greeting = \"Hello, \" + name + \"!\"\n\n    out = greeting + \"\\n\"\n    if len(test_header) > 0:\n        out = out + \"X-Test-Header: \" + test_header + \"\\n\"\n    if len(body) > 0:\n        out = out + \"Body: \" + body + \"\\n\"\n    return out\n"
         },
         {
           "path": "pyproject.toml",
@@ -416,12 +446,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/python/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/python/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/python/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -473,19 +508,24 @@
         {
           "path": "src/main.f90",
           "url": "/quickstart/fortran/src/main.f90",
-          "content": "module app\n  implicit none\ncontains\n  function handle_request() result(resp)\n    character(len=64) :: custom\n    character(len=64) :: resp\n    custom = getenv(\"GREETING\")\n    if (len(custom) > 0) then\n      resp = custom\n    else\n      resp = \"Hello from Solid!\"\n    end if\n  end function handle_request\nend module app\n\nprogram main\n  use app\n  print *, handle_request()\nend program main\n"
+          "content": "module app\n  implicit none\ncontains\n  function handle_request() result(resp)\n    character(len=256) :: custom, qname, hdr, body, greeting, resp\n    custom = getenv(\"GREETING\")\n    qname = http_query(\"name\")\n    hdr = http_header(\"x-test-header\")\n    body = http_body()\n\n    if (len(custom) > 0) then\n      greeting = custom\n    else if (len(qname) > 0) then\n      greeting = \"Hello, \" // qname // \"!\"\n    else\n      greeting = \"Hello from Solid!\"\n    end if\n\n    resp = greeting // new_line('a')\n    if (len(hdr) > 0) then\n      resp = resp // \"X-Test-Header: \" // hdr // new_line('a')\n    end if\n    if (len(body) > 0) then\n      resp = resp // \"Body: \" // body // new_line('a')\n    end if\n  end function handle_request\nend module app\n\nprogram main\n  use app\n  print *, handle_request()\nend program main\n"
         }
       ],
       "docker_files": [
         {
           "path": ".dockerignore",
           "url": "/quickstart/fortran/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/fortran/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/fortran/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -537,19 +577,24 @@
         {
           "path": "src/Main.hs",
           "url": "/quickstart/haskell/src/Main.hs",
-          "content": "module Main where\n\nhandleRequest :: String -> String\nhandleRequest _ =\n  let custom = getenv \"GREETING\"\n  in if custom /= \"\" then custom ++ \"\\n\" else \"Hello from Solid!\\n\"\n\nmain :: IO ()\nmain = putStrLn (handleRequest \"/\")\n"
+          "content": "module Main where\n\nhandleRequest :: String -> String\nhandleRequest _ =\n  let custom = getenv \"GREETING\" in\n  let name = httpQuery \"name\" in\n  let hdr = httpHeader \"x-test-header\" in\n  let body = httpBody \"\" in\n  let greeting = (if custom /= \"\" then custom else (if name /= \"\" then \"Hello, \" ++ name ++ \"!\" else \"Hello from Solid!\")) in\n  let withHdr = (if hdr /= \"\" then \"X-Test-Header: \" ++ hdr ++ \"\\n\" else \"\") in\n  let withBody = (if body /= \"\" then \"Body: \" ++ body ++ \"\\n\" else \"\") in\n  greeting ++ \"\\n\" ++ withHdr ++ withBody\n\nmain :: IO ()\nmain = putStrLn (handleRequest \"/\")\n"
         }
       ],
       "docker_files": [
         {
           "path": ".dockerignore",
           "url": "/quickstart/haskell/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/haskell/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/haskell/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -594,7 +639,7 @@
         {
           "path": "main.rb",
           "url": "/quickstart/ruby/main.rb",
-          "content": "def handle_request\n  custom = getenv(\"GREETING\")\n  if custom != \"\"\n    return custom + \"\\n\"\n  end\n  \"Hello from Solid!\\n\"\nend\n"
+          "content": "def handle_request\n  custom = getenv(\"GREETING\")\n  name = http_query(\"name\")\n  test_header = http_header(\"x-test-header\")\n  body = http_body()\n\n  greeting = \"Hello from Solid!\"\n  if custom != \"\"\n    greeting = custom\n  elsif name != \"\"\n    greeting = \"Hello, \" + name + \"!\"\n  end\n\n  out = greeting + \"\\n\"\n  if test_header != \"\"\n    out = out + \"X-Test-Header: \" + test_header + \"\\n\"\n  end\n  if body != \"\"\n    out = out + \"Body: \" + body + \"\\n\"\n  end\n  out\nend\n"
         },
         {
           "path": "solid.toml",
@@ -606,12 +651,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/ruby/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/ruby/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/ruby/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -656,7 +706,7 @@
         {
           "path": "Sources/main.swift",
           "url": "/quickstart/swift/Sources/main.swift",
-          "content": "func handleRequest() -> String {\n    let custom = getenv(\"GREETING\")\n    if custom.count > 0 {\n        return custom + \"\\n\"\n    }\n    return \"Hello from Solid!\\n\"\n}\n"
+          "content": "func handleRequest() async -> String {\n    let custom = getenv(\"GREETING\")\n    let name = httpQuery(\"name\")\n    let testHeader = httpHeader(\"x-test-header\")\n    let body = httpBody()\n\n    var greeting = \"Hello from Solid!\"\n    if custom.count > 0 {\n        greeting = custom\n    } else if name.count > 0 {\n        greeting = \"Hello, \" + name + \"!\"\n    }\n\n    var out = greeting + \"\\n\"\n    if testHeader.count > 0 {\n        out = out + \"X-Test-Header: \" + testHeader + \"\\n\"\n    }\n    if body.count > 0 {\n        out = out + \"Body: \" + body + \"\\n\"\n    }\n    return out\n}\n"
         },
         {
           "path": "solid.toml",
@@ -668,12 +718,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/swift/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/swift/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/swift/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -715,7 +770,7 @@
         {
           "path": "Program.cs",
           "url": "/quickstart/cs/Program.cs",
-          "content": "public class Program {\n    public static string HandleRequest() {\n        var custom = getenv(\"GREETING\");\n        if (custom.Length > 0) {\n            return custom + \"\\n\";\n        }\n        return \"Hello from Solid!\\n\";\n    }\n}\n"
+          "content": "public class Program {\n    public static async string HandleRequest() {\n        var custom = getenv(\"GREETING\");\n        var name = httpQuery(\"name\");\n        var testHeader = httpHeader(\"x-test-header\");\n        var body = httpBody();\n\n        var greeting = \"Hello from Solid!\";\n        if (custom.Length > 0) {\n            greeting = custom;\n        } else if (name.Length > 0) {\n            greeting = \"Hello, \" + name + \"!\";\n        }\n\n        var output = greeting + \"\\n\";\n        if (testHeader.Length > 0) {\n            output = output + \"X-Test-Header: \" + testHeader + \"\\n\";\n        }\n        if (body.Length > 0) {\n            output = output + \"Body: \" + body + \"\\n\";\n        }\n        return output;\n    }\n}\n"
         },
         {
           "path": "SolidQuickstart.csproj",
@@ -732,12 +787,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/cs/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/cs/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/cs/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -779,7 +839,7 @@
         {
           "path": "Program.vb",
           "url": "/quickstart/vb/Program.vb",
-          "content": "Module Program\n    Function HandleRequest() As String\n        Dim custom As String = getenv(\"GREETING\")\n        If custom <> \"\" Then\n            Return custom\n        End If\n        Return \"Hello from Solid!\"\n    End Function\nEnd Module\n"
+          "content": "Module Program\n    Function HandleRequest() As String\n        Dim custom As String = getenv(\"GREETING\")\n        Dim name As String = httpQuery(\"name\")\n        Dim testHeader As String = httpHeader(\"x-test-header\")\n        Dim body As String = httpBody()\n\n        Dim greeting As String = \"Hello from Solid!\"\n        If custom <> \"\" Then\n            greeting = custom\n        ElseIf name <> \"\" Then\n            greeting = \"Hello, \" & name & \"!\"\n        End If\n\n        Dim output As String = greeting & Chr(10)\n        If testHeader <> \"\" Then\n            output = output & \"X-Test-Header: \" & testHeader & Chr(10)\n        End If\n        If body <> \"\" Then\n            output = output & \"Body: \" & body & Chr(10)\n        End If\n        Return output\n    End Function\nEnd Module\n"
         },
         {
           "path": "SolidQuickstart.vbproj",
@@ -796,12 +856,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/vb/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/vb/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/vb/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -848,7 +913,7 @@
         {
           "path": "server.ts",
           "url": "/quickstart/apl/server.ts",
-          "content": "// Cross-language HTTP wrapper linked to calc.apl via `solid build --typescript server.ts --link apl:calc.apl`\ndeclare function sum_iota(n: number): number;\n\nexport function handleRequest(): string {\n  const total: number = sum_iota(10);\n  const custom: string = process.env.GREETING ?? \"\";\n  const greeting: string = custom.length > 0 ? custom : \"Hello from Solid!\";\n  return greeting + \" (APL +/⍳10 = \" + total + \")\\n\";\n}\n"
+          "content": "// Cross-language HTTP wrapper linked to calc.apl via `solid build --typescript server.ts --link apl:calc.apl`\ndeclare function sum_iota(n: number): number;\n\nexport async function handleRequest(req: Request, res: Response): Promise<void> {\n  const total: number = sum_iota(10);\n  const custom: string = process.env.GREETING ?? \"\";\n  const name: string = req.query.get(\"name\");\n  const testHeader: string = req.headers.get(\"x-test-header\");\n  const body: string = await req.text();\n\n  let greeting: string = \"Hello from Solid!\";\n  if (custom.length > 0) {\n    greeting = custom;\n  } else if (name.length > 0) {\n    greeting = \"Hello, \" + name + \"!\";\n  }\n\n  let out: string = greeting + \" (APL +/⍳10 = \" + total + \")\\n\";\n  if (testHeader.length > 0) {\n    out = out + \"X-Test-Header: \" + testHeader + \"\\n\";\n  }\n  if (body.length > 0) {\n    out = out + \"Body: \" + body + \"\\n\";\n  }\n\n  res.headers.set(\"content-type\", \"text/plain; charset=utf-8\");\n  res.write(out);\n}\n"
         },
         {
           "path": "solid.toml",
@@ -860,12 +925,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/apl/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/apl/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/apl/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -907,7 +977,7 @@
         {
           "path": "main.cob",
           "url": "/quickstart/cobol/main.cob",
-          "content": "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. SOLID-QUICKSTART-COBOL.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01 WS-GREETING PIC X(64) VALUE \"\".\n       PROCEDURE DIVISION.\n       MAIN-ENTRY.\n           PERFORM HANDLE-REQUEST.\n           STOP RUN.\n       HANDLE-REQUEST.\n           MOVE FUNCTION GETENV(\"GREETING\") TO WS-GREETING.\n           IF WS-GREETING NOT = \"\"\n               DISPLAY WS-GREETING\n           ELSE\n               DISPLAY \"Hello from Solid!\"\n           END-IF.\n"
+          "content": "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. SOLID-QUICKSTART-COBOL.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01 WS-GREETING PIC X(64) VALUE \"\".\n       01 WS-NAME PIC X(64) VALUE \"\".\n       01 WS-HDR PIC X(64) VALUE \"\".\n       01 WS-BODY PIC X(128) VALUE \"\".\n       PROCEDURE DIVISION.\n       MAIN-ENTRY.\n           PERFORM HANDLE-REQUEST.\n           STOP RUN.\n       HANDLE-REQUEST.\n           MOVE FUNCTION GETENV(\"GREETING\") TO WS-GREETING.\n           MOVE FUNCTION HTTP-QUERY(\"name\") TO WS-NAME.\n           MOVE FUNCTION HTTP-HEADER(\"x-test-header\") TO WS-HDR.\n           MOVE FUNCTION HTTP-BODY() TO WS-BODY.\n           IF WS-GREETING NOT = \"\"\n               DISPLAY WS-GREETING\n           ELSE\n               IF WS-NAME NOT = \"\"\n                   DISPLAY \"Hello, \" WS-NAME \"!\"\n               ELSE\n                   DISPLAY \"Hello from Solid!\"\n               END-IF\n           END-IF.\n           IF WS-HDR NOT = \"\"\n               DISPLAY \"X-Test-Header: \" WS-HDR\n           END-IF.\n           IF WS-BODY NOT = \"\"\n               DISPLAY \"Body: \" WS-BODY\n           END-IF.\n"
         },
         {
           "path": "solid.toml",
@@ -919,12 +989,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/cobol/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/cobol/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/cobol/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -966,7 +1041,7 @@
         {
           "path": "Main.kt",
           "url": "/quickstart/kotlin/Main.kt",
-          "content": "fun handleRequest(): String {\n    val custom = getenv(\"GREETING\")\n    if (custom.length > 0) {\n        return custom + \"\\n\"\n    }\n    return \"Hello from Solid!\\n\"\n}\n"
+          "content": "suspend fun handleRequest(): String {\n    val custom = getenv(\"GREETING\")\n    val name = httpQuery(\"name\")\n    val testHeader = httpHeader(\"x-test-header\")\n    val body = httpBody()\n\n    var greeting = \"Hello from Solid!\"\n    if (custom.length > 0) {\n        greeting = custom\n    } else if (name.length > 0) {\n        greeting = \"Hello, \" + name + \"!\"\n    }\n\n    var out = greeting + \"\\n\"\n    if (testHeader.length > 0) {\n        out = out + \"X-Test-Header: \" + testHeader + \"\\n\"\n    }\n    if (body.length > 0) {\n        out = out + \"Body: \" + body + \"\\n\"\n    }\n    return out\n}\n"
         },
         {
           "path": "build.gradle.kts",
@@ -983,12 +1058,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/kotlin/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/kotlin/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/kotlin/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -1033,7 +1113,7 @@
         {
           "path": "main.zig",
           "url": "/quickstart/zig/main.zig",
-          "content": "pub fn handle_request() []const u8 {\n    const custom = getenv(\"GREETING\");\n    if (custom != \"\") {\n        return custom + \"\\n\";\n    }\n    return \"Hello from Solid!\\n\";\n}\n"
+          "content": "pub fn handle_request() []const u8 {\n    const custom = getenv(\"GREETING\");\n    const name = http_query(\"name\");\n    const test_header = http_header(\"x-test-header\");\n    const body = http_body();\n\n    var greeting = \"Hello from Solid!\";\n    if (custom != \"\") {\n        greeting = custom;\n    } else if (name != \"\") {\n        greeting = \"Hello, \" + name + \"!\";\n    }\n\n    var out = greeting + \"\\n\";\n    if (test_header != \"\") {\n        out = out + \"X-Test-Header: \" + test_header + \"\\n\";\n    }\n    if (body != \"\") {\n        out = out + \"Body: \" + body + \"\\n\";\n    }\n    return out;\n}\n"
         },
         {
           "path": "solid.toml",
@@ -1045,12 +1125,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/zig/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/zig/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/zig/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -1092,7 +1177,7 @@
         {
           "path": "main.erl",
           "url": "/quickstart/erlang/main.erl",
-          "content": "-module(main).\n-export([handle_request/0]).\n\nhandle_request() ->\n    Custom = getenv(\"GREETING\"),\n    case Custom of\n        \"\" -> \"Hello from Solid!\\n\";\n        _ -> Custom ++ \"\\n\"\n    end.\n"
+          "content": "-module(main).\n-export([handle_request/0]).\n\nhandle_request() ->\n    Custom = getenv(\"GREETING\"),\n    Name = http_query(\"name\"),\n    Hdr = http_header(\"x-test-header\"),\n    Body = http_body(),\n    Greeting = case Custom of\n        \"\" ->\n            case Name of\n                \"\" -> \"Hello from Solid!\";\n                _ -> \"Hello, \" ++ Name ++ \"!\"\n            end;\n        _ -> Custom\n    end,\n    WithHdr = case Hdr of\n        \"\" -> \"\";\n        _ -> \"X-Test-Header: \" ++ Hdr ++ \"\\n\"\n    end,\n    WithBody = case Body of\n        \"\" -> \"\";\n        _ -> \"Body: \" ++ Body ++ \"\\n\"\n    end,\n    Greeting ++ \"\\n\" ++ WithHdr ++ WithBody.\n"
         },
         {
           "path": "rebar.config",
@@ -1109,12 +1194,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/erlang/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/erlang/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/erlang/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -1154,7 +1244,7 @@
         {
           "path": "main.lua",
           "url": "/quickstart/lua/main.lua",
-          "content": "function handle_request()\n  local custom = getenv(\"GREETING\")\n  if custom ~= \"\" then\n    return custom .. \"\\n\"\n  end\n  return \"Hello from Solid!\\n\"\nend\n"
+          "content": "function handle_request()\n  local custom = getenv(\"GREETING\")\n  local name = http_query(\"name\")\n  local test_header = http_header(\"x-test-header\")\n  local body = http_body()\n\n  local greeting = \"Hello from Solid!\"\n  if custom ~= \"\" then\n    greeting = custom\n  elseif name ~= \"\" then\n    greeting = \"Hello, \" .. name .. \"!\"\n  end\n\n  local out = greeting .. \"\\n\"\n  if test_header ~= \"\" then\n    out = out .. \"X-Test-Header: \" .. test_header .. \"\\n\"\n  end\n  if body ~= \"\" then\n    out = out .. \"Body: \" .. body .. \"\\n\"\n  end\n  return out\nend\n"
         },
         {
           "path": "solid.toml",
@@ -1166,12 +1256,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/lua/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/lua/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/lua/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -1213,7 +1308,7 @@
         {
           "path": "main.pas",
           "url": "/quickstart/pascal/main.pas",
-          "content": "program SolidQuickstart;\n\nfunction handle_request: string;\nvar\n  custom: string;\nbegin\n  custom := getenv('GREETING');\n  if custom <> '' then\n    handle_request := custom\n  else\n    handle_request := 'Hello from Solid!';\nend;\n\nbegin\n  WriteLn(handle_request());\nend.\n"
+          "content": "program SolidQuickstart;\n\nfunction handle_request: string;\nvar\n  custom, qname, hdr, body, greeting, res: string;\nbegin\n  custom := getenv('GREETING');\n  qname := http_query('name');\n  hdr := http_header('x-test-header');\n  body := http_body();\n\n  if custom <> '' then\n    greeting := custom\n  else if qname <> '' then\n    greeting := 'Hello, ' + qname + '!'\n  else\n    greeting := 'Hello from Solid!';\n\n  res := greeting + chr(10);\n  if hdr <> '' then\n    res := res + 'X-Test-Header: ' + hdr + chr(10);\n  if body <> '' then\n    res := res + 'Body: ' + body + chr(10);\n  handle_request := res;\nend;\n\nbegin\n  WriteLn(handle_request());\nend.\n"
         },
         {
           "path": "solid.toml",
@@ -1225,12 +1320,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/pascal/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/pascal/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/pascal/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -1270,7 +1370,7 @@
         {
           "path": "main.adb",
           "url": "/quickstart/ada/main.adb",
-          "content": "with Ada.Text_IO; use Ada.Text_IO;\n\nprocedure Main is\n   function Handle_Request return String is\n      Custom : String := Getenv(\"GREETING\");\n   begin\n      if Custom /= \"\" then\n         return Custom;\n      else\n         return \"Hello from Solid!\";\n      end if;\n   end Handle_Request;\nbegin\n   Put_Line(Handle_Request());\nend Main;\n"
+          "content": "with Ada.Text_IO; use Ada.Text_IO;\n\nprocedure Main is\n   function Handle_Request return String is\n      Custom   : String := Getenv(\"GREETING\");\n      Name     : String := Http_Query(\"name\");\n      Hdr      : String := Http_Header(\"x-test-header\");\n      Body_Txt : String := Http_Body();\n      Greeting : String := \"Hello from Solid!\";\n      Output   : String := \"\";\n   begin\n      if Custom /= \"\" then\n         Greeting := Custom;\n      elsif Name /= \"\" then\n         Greeting := \"Hello, \" & Name & \"!\";\n      end if;\n\n      Output := Greeting & Chr(10);\n      if Hdr /= \"\" then\n         Output := Output & \"X-Test-Header: \" & Hdr & Chr(10);\n      end if;\n      if Body_Txt /= \"\" then\n         Output := Output & \"Body: \" & Body_Txt & Chr(10);\n      end if;\n      return Output;\n   end Handle_Request;\nbegin\n   Put_Line(Handle_Request());\nend Main;\n"
         },
         {
           "path": "solid.toml",
@@ -1282,12 +1382,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/ada/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/ada/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/ada/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -1336,7 +1441,7 @@
         {
           "path": "server.ts",
           "url": "/quickstart/prolog/server.ts",
-          "content": "// Cross-language HTTP wrapper linked to rules.pl via `solid build --typescript server.ts --link prolog:rules.pl`\ndeclare function fib(n: number): number;\n\nexport function handleRequest(): string {\n  const result: number = fib(10);\n  const custom: string = process.env.GREETING ?? \"\";\n  const greeting: string = custom.length > 0 ? custom : \"Hello from Solid!\";\n  return greeting + \" (Prolog fib(10) = \" + result + \")\\n\";\n}\n"
+          "content": "// Cross-language HTTP wrapper linked to rules.pl via `solid build --typescript server.ts --link prolog:rules.pl`\ndeclare function fib(n: number): number;\n\nexport async function handleRequest(req: Request, res: Response): Promise<void> {\n  const result: number = fib(10);\n  const custom: string = process.env.GREETING ?? \"\";\n  const name: string = req.query.get(\"name\");\n  const testHeader: string = req.headers.get(\"x-test-header\");\n  const body: string = await req.text();\n\n  let greeting: string = \"Hello from Solid!\";\n  if (custom.length > 0) {\n    greeting = custom;\n  } else if (name.length > 0) {\n    greeting = \"Hello, \" + name + \"!\";\n  }\n\n  let out: string = greeting + \" (Prolog fib(10) = \" + result + \")\\n\";\n  if (testHeader.length > 0) {\n    out = out + \"X-Test-Header: \" + testHeader + \"\\n\";\n  }\n  if (body.length > 0) {\n    out = out + \"Body: \" + body + \"\\n\";\n  }\n\n  res.headers.set(\"content-type\", \"text/plain; charset=utf-8\");\n  res.write(out);\n}\n"
         },
         {
           "path": "solid.toml",
@@ -1348,12 +1453,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/prolog/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/prolog/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/prolog/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",
@@ -1405,12 +1515,17 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/pages/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
           "url": "/quickstart/pages/.env.example",
           "content": "# Optional configuration read by the quickstart app (copy to .env to override).\n# Never commit real secrets to Git — pass secrets via Docker Compose secrets instead.\nGREETING=Hello from Solid!\nPORT=8080\n\n# Solid runtime metering limits enforced per request inside the packaged binary\nSOLID_FUEL_DEFAULT=10000000\nSOLID_TIMEOUT_MS=2000\nSOLID_MAX_MEMORY_BYTES=33554432\n\n# Optional domain for `docker compose --profile https up -d` (defaults to localhost)\nSITE_DOMAIN=localhost\n"
+        },
+        {
+          "path": ".gitignore",
+          "url": "/quickstart/pages/.gitignore",
+          "content": ".env\n.solid-signing.key\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": "Caddyfile",

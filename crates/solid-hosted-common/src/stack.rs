@@ -102,13 +102,52 @@ pub struct StackRecord {
     pub version: u64,
     pub created_at_epoch_s: u64,
     pub updated_at_epoch_s: u64,
-    /// Optional HTTPS webhook receiving one aggregated event for the entire stack on new
-    /// stack activations and post-deployment live health transitions.
+    /// Legacy single HTTPS webhook for this stack (merged automatically with `health_webhooks`).
     #[serde(default)]
     pub health_webhook: Option<crate::HealthWebhookConfig>,
+    /// Multi-provider HTTPS webhooks receiving one aggregated event for the entire stack on new
+    /// stack activations and post-deployment live health transitions.
+    #[serde(default)]
+    pub health_webhooks: Vec<crate::HealthWebhookConfig>,
 }
 
 impl StackRecord {
+    /// Returns all configured stack webhooks (merging any legacy single `health_webhook`).
+    pub fn all_health_webhooks(&self) -> Vec<crate::HealthWebhookConfig> {
+        crate::merge_health_webhooks(&self.health_webhook, &self.health_webhooks)
+    }
+
+    /// Returns redacted public views of all configured stack webhooks.
+    pub fn health_webhook_views(&self) -> Vec<crate::HealthWebhookPublicView> {
+        self.all_health_webhooks()
+            .iter()
+            .map(crate::HealthWebhookConfig::public_view)
+            .collect()
+    }
+
+    /// Adds or updates a provider webhook on this stack.
+    pub fn upsert_health_webhook(
+        &mut self,
+        cfg: crate::HealthWebhookConfig,
+    ) -> Result<crate::HealthWebhookConfig, String> {
+        crate::upsert_health_webhook_in_list(
+            &mut self.health_webhook,
+            &mut self.health_webhooks,
+            cfg,
+        )
+    }
+
+    /// Removes one matching webhook (by `webhook_id`, `url`, or `name`) or clears all when `None`.
+    pub fn remove_health_webhook(
+        &mut self,
+        selector: Option<&str>,
+    ) -> Vec<crate::HealthWebhookConfig> {
+        crate::remove_health_webhook_from_list(
+            &mut self.health_webhook,
+            &mut self.health_webhooks,
+            selector,
+        )
+    }
     /// Resolves a virtual network hostname from `source_service` to the target service's
     /// `(service_name, tenant_id)` honoring network isolation & precedence (first = least precedence).
     pub fn resolve_vnet_tenant(

@@ -484,6 +484,12 @@ pub struct SolidDaemon {
     pub(crate) stack_commit_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) health_deploy_backoff_override: Arc<RwLock<Option<Vec<Duration>>>>,
     pub(crate) allow_loopback_health_webhooks: Arc<AtomicBool>,
+    /// Sorted, deduplicated list of active cluster `replica_id`s (always includes `self.replica_id`),
+    /// refreshed every 10s by `sync_ws_mesh_peers` for Rendezvous-hashed health check sharding.
+    pub(crate) cluster_replicas: Arc<RwLock<Vec<String>>>,
+    /// Atomic in-memory health lease map `(lease_key -> (bucket, checked_at_epoch_s))` used when
+    /// `control_store` is absent (local dev / multi-node unit tests).
+    pub(crate) local_health_leases: Arc<Mutex<HashMap<String, (u64, u64)>>>,
     draining: Arc<AtomicBool>,
     in_flight: Arc<AtomicU64>,
     pub(crate) jit_compilations: Arc<AtomicU64>,
@@ -543,7 +549,7 @@ impl SolidDaemon {
             oauth: oauth::OAuthStore::new(),
             stripe: stripe::StripeClient::from_env(),
             ws_hub,
-            replica_id,
+            replica_id: replica_id.clone(),
             ephemeral_cwasm_hmac_key,
             target_triple: current_target_triple(),
             csolid_cache_tag: host_csolid_cache_tag(),
@@ -562,11 +568,44 @@ impl SolidDaemon {
             stack_commit_lock: Arc::new(tokio::sync::Mutex::new(())),
             health_deploy_backoff_override: Arc::new(RwLock::new(None)),
             allow_loopback_health_webhooks: Arc::new(AtomicBool::new(false)),
+            cluster_replicas: Arc::new(RwLock::new(vec![replica_id.clone()])),
+            local_health_leases: Arc::new(Mutex::new(HashMap::new())),
             draining: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(AtomicU64::new(0)),
             jit_compilations: Arc::new(AtomicU64::new(0)),
             csolid_cache_hits: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Returns the sorted list of live cluster `replica_id`s (always containing `self.replica_id`).
+    pub fn cluster_replicas(&self) -> Vec<String> {
+        let mut list = self.cluster_replicas.read().unwrap().clone();
+        if !list.iter().any(|r| r == &self.replica_id) {
+            list.push(self.replica_id.clone());
+            list.sort();
+            list.dedup();
+        }
+        list
+    }
+
+    /// Updates the known live cluster `replica_id` ring (sorted & deduplicated, always keeping
+    /// `self.replica_id` unless draining).
+    pub fn set_cluster_replicas(&self, mut replicas: Vec<String>) {
+        if !self.is_draining() && !replicas.iter().any(|r| r == &self.replica_id) {
+            replicas.push(self.replica_id.clone());
+        }
+        replicas.sort();
+        replicas.dedup();
+        *self.cluster_replicas.write().unwrap() = replicas;
+    }
+
+    /// Shares an atomic in-memory health check lease store across multiple simulated `SolidDaemon`
+    /// replicas in cluster tests (mirrors DynamoDB `claim_health_check_bucket` in production).
+    pub fn set_shared_health_leases_for_tests(
+        &mut self,
+        leases: Arc<Mutex<HashMap<String, (u64, u64)>>>,
+    ) {
+        self.local_health_leases = leases;
     }
 
     pub fn stack_volumes_bucket(&self) -> Option<String> {
@@ -1694,6 +1733,18 @@ impl SolidDaemon {
         }
         self.accounts.upsert_account(updated_org.clone());
         self.registry.upsert_tenant(rec.clone());
+        health_sidecar::notify_app_lifecycle(
+            self,
+            &rec,
+            "app.package_changed",
+            serde_json::json!({
+                "action": "assigned",
+                "slot_id": assigned_slot.slot_id,
+                "tier": assigned_slot.tier,
+                "swapped_with": swapped_info_out.as_ref().map(|(o, _)| o),
+            }),
+        )
+        .await;
 
         if let (Some((other_tid, other_new_sid)), Some(mut other_t)) =
             (&swapped_info_out, swapped_app_rec)
@@ -1798,7 +1849,18 @@ impl SolidDaemon {
             }
         }
         self.accounts.upsert_account(updated_org.clone());
-        self.registry.upsert_tenant(rec);
+        self.registry.upsert_tenant(rec.clone());
+        health_sidecar::notify_app_lifecycle(
+            self,
+            &rec,
+            "app.package_changed",
+            serde_json::json!({
+                "action": "unassigned",
+                "released_slot_id": released_slot.as_ref().map(|s| s.slot_id.clone()),
+                "previous_tier": released_slot.as_ref().map(|s| s.tier),
+            }),
+        )
+        .await;
 
         Ok(serde_json::json!({
             "app_id": app_id,
@@ -2233,7 +2295,15 @@ impl SolidDaemon {
                         if let Some(store) = &self.control_store {
                             let _ = store.save_tenant(&t).await;
                         }
-                        self.registry.upsert_tenant(t);
+                        self.registry.upsert_tenant(t.clone());
+                        let _ = health_sidecar::notify_app_funds_exhausted(
+                            self,
+                            &t,
+                            "package_expired_or_grace",
+                            "Package slot entered grace or expired with no active PAYG credit fallback",
+                            now_s,
+                        )
+                        .await;
                     }
                 }
             }
@@ -2263,6 +2333,13 @@ impl SolidDaemon {
                     if let Some(store) = &self.control_store {
                         let _ = store.delete_tenant_atomic(tid, &org).await;
                     }
+                    health_sidecar::notify_app_lifecycle(
+                        self,
+                        &tenant,
+                        "app.deleted",
+                        serde_json::json!({ "reason": "trial_expired_purged" }),
+                    )
+                    .await;
                 }
             }
 
@@ -3378,7 +3455,15 @@ impl SolidDaemon {
                     .await
                 {
                     if status == 402 {
-                        let kind = self.classify_metering_402_kind(rec, &msg, now_epoch_s());
+                        let now_402 = now_epoch_s();
+                        health_sidecar::spawn_notify_app_funds_exhausted(
+                            self,
+                            rec,
+                            "metering_limit_or_funds_exhausted",
+                            msg.clone(),
+                            now_402,
+                        );
+                        let kind = self.classify_metering_402_kind(rec, &msg, now_402);
                         let validated_host =
                             error_page::resolve_validated_tenant_host(&rec.domains, host);
                         return error_page::build_unavailable_response(
@@ -3935,17 +4020,28 @@ impl SolidDaemon {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        if let Some(url) = self_mesh_url {
-            if let Err(e) = ctrl.upsert_ws_mesh_peer(&self.replica_id, url, now_ms).await {
-                tracing::warn!("ws mesh peer heartbeat failed: {e:#}");
-            }
+        let heartbeat_url = self_mesh_url
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("peer://{}", self.replica_id));
+        if let Err(e) = ctrl
+            .upsert_ws_mesh_peer(&self.replica_id, &heartbeat_url, now_ms)
+            .await
+        {
+            tracing::warn!("ws mesh peer heartbeat failed: {e:#}");
         }
         match ctrl.list_ws_mesh_peers(45_000, now_ms).await {
             Ok(all_peers) => {
+                let mut replica_ids: Vec<String> =
+                    all_peers.iter().map(|(rid, _)| rid.clone()).collect();
+                replica_ids.push(self.replica_id.clone());
+                self.set_cluster_replicas(replica_ids);
+
                 let peers: Vec<String> = all_peers
                     .into_iter()
                     .filter(|(rid, url)| {
-                        rid != &self.replica_id && self_mesh_url != Some(url.as_str())
+                        rid != &self.replica_id
+                            && self_mesh_url != Some(url.as_str())
+                            && (url.starts_with("http://") || url.starts_with("https://"))
                     })
                     .map(|(_, url)| url)
                     .collect();
@@ -4591,6 +4687,18 @@ impl SolidDaemon {
             .unwrap()
             .insert(approval.approval_id.clone(), approval.clone());
 
+        health_sidecar::notify_app_lifecycle(
+            self,
+            &tenant,
+            "app.deleted",
+            serde_json::json!({
+                "reason": "user_deleted",
+                "approved_by": approver.username,
+                "approval_id": approval.approval_id,
+            }),
+        )
+        .await;
+
         Ok(serde_json::json!({
             "deleted": true,
             "is_stack": false,
@@ -4890,9 +4998,18 @@ impl SolidDaemon {
         // (zero Wasm invocation, zero fuel consumed; returns neutral public HTTP 503!).
         let now_s = now_epoch_s();
         let accept_hdr = incoming_headers.get("accept").and_then(|v| v.to_str().ok());
-        if let AppAvailability::Unavailable { public_kind, .. } =
-            self.evaluate_app_availability(&rec, Some(host), now_s)
+        if let AppAvailability::Unavailable {
+            public_kind,
+            diagnostic,
+        } = self.evaluate_app_availability(&rec, Some(host), now_s)
         {
+            health_sidecar::spawn_notify_app_funds_exhausted(
+                self,
+                &rec,
+                "app_unavailable_billing",
+                diagnostic.message,
+                now_s,
+            );
             let validated_host = error_page::resolve_validated_tenant_host(&rec.domains, host);
             return error_page::build_unavailable_response_at(
                 public_kind,
@@ -5140,8 +5257,22 @@ impl SolidDaemon {
                 }
             };
             // SOLID-011: All client-supplied IP & `x-solid-*` headers were stripped above;
-            // now inject a single host-verified `x-solid-client-ip` derived from trusted peer/Cloudflare edge!
+            // now inject a single host-verified `x-solid-client-ip` derived from trusted peer/Cloudflare edge,
+            // plus host-originated `x-solid-ws-*` metadata headers on InternalWs lifecycle invocations.
             guest_headers.push(("x-solid-client-ip".to_string(), client_ip.to_string()));
+            if origin == InvocationOrigin::InternalWs {
+                for hdr in [
+                    "x-solid-ws-event",
+                    "x-solid-ws-connection-id",
+                    "x-solid-ws-path",
+                    "x-solid-ws-opcode",
+                    "x-solid-ws-key",
+                ] {
+                    if let Some(val) = incoming_headers.get(hdr).and_then(|v| v.to_str().ok()) {
+                        guest_headers.push((hdr.to_string(), val.to_string()));
+                    }
+                }
+            }
             self.invoke_filtered_tenant_http(
                 &sup,
                 spec,
@@ -5168,7 +5299,15 @@ impl SolidDaemon {
                         .await
                     {
                         if status == 402 {
-                            let kind = self.classify_metering_402_kind(&rec, &msg, now_epoch_s());
+                            let now_402 = now_epoch_s();
+                            health_sidecar::spawn_notify_app_funds_exhausted(
+                                self,
+                                &rec,
+                                "metering_limit_or_funds_exhausted",
+                                msg.clone(),
+                                now_402,
+                            );
+                            let kind = self.classify_metering_402_kind(&rec, &msg, now_402);
                             let validated_host =
                                 error_page::resolve_validated_tenant_host(&rec.domains, host);
                             return error_page::build_unavailable_response(
@@ -7017,6 +7156,7 @@ async fn invoke_http_component(
             "x-solid-ws-key"
                 | "x-solid-ws-target-key"
                 | "x-solid-ws-target-conn"
+                | "x-solid-ws-target"
                 | "x-solid-ws-broadcast"
         ) {
             ws_control_headers.push((key_lower, val));

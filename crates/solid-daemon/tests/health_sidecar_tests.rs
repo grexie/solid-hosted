@@ -883,7 +883,8 @@ async fn mcp_sidecar_webhook_tools_and_encryption_redaction() {
         "sealed DynamoDB JSON MUST NOT contain plaintext webhook header values or HMAC secret!"
     );
     let unsealed_rec = cipher.unseal_tenant_record(&sealed_rec).unwrap();
-    let unsealed_wh: HealthWebhookConfig = unsealed_rec.health_webhook.unwrap();
+    let unsealed_wh: HealthWebhookConfig =
+        unsealed_rec.all_health_webhooks().into_iter().next().unwrap();
     assert_eq!(
         unsealed_wh.secret.as_deref(),
         Some("whsec_very_secret_signing_key")
@@ -1119,4 +1120,962 @@ async fn default_domain_redirect_and_custom_domain_removal() {
         .execute_tenant_http("my-site.grexie.dev", "GET", "/")
         .await;
     assert_eq!(ok_again.status().as_u16(), 200);
+}
+
+// ============================================================================
+// 7. Ephemeral webhook API keys: strict `webhooks:write` scope, org/binding
+//    isolation, write-only headers, self-revoke, MCP revoke & expiry
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_webhook_token_scoping_revocation_and_write_only_headers() {
+    let daemon = new_test_daemon();
+    let (hook_url, captured) = spawn_webhook_receiver().await;
+
+    let ctx_a = seed_org_and_owner(
+        &daemon,
+        "org_ephem_a",
+        vec![(PackageTier::Pro, "slot_ea1"), (PackageTier::Pro, "slot_ea2")],
+    );
+    let ctx_b = seed_org_and_owner(&daemon, "org_ephem_b", vec![(PackageTier::Pro, "slot_eb1")]);
+
+    daemon.registry.upsert_tenant(TenantRecord {
+        tenant_id: "app_grexie-web_a1b2c3d4".into(),
+        tier: SubscriptionTier::Pro,
+        subscription_active: true,
+        domains: vec!["grexie-web.grexie.dev".into(), "web.example.com".into()],
+        owner_account_id: Some(ctx_a.org.account_id.clone()),
+        assigned_slot_id: Some("slot_ea1".into()),
+        assigned_package_tier: Some(PackageTier::Pro),
+        ..TenantRecord::default()
+    });
+    daemon.registry.upsert_tenant(TenantRecord {
+        tenant_id: "app_other-org_deadbeef".into(),
+        tier: SubscriptionTier::Pro,
+        subscription_active: true,
+        domains: vec!["other-org.grexie.dev".into()],
+        owner_account_id: Some(ctx_b.org.account_id.clone()),
+        assigned_slot_id: Some("slot_eb1".into()),
+        assigned_package_tier: Some(PackageTier::Pro),
+        ..TenantRecord::default()
+    });
+
+    // 1. Mint an org-scoped ephemeral webhook token via MCP (default 15 minutes / 900s)
+    let (status_mint, mint_resp) = call_mcp(
+        &daemon,
+        &ctx_a,
+        "solid_hosted_create_webhook_token",
+        serde_json::json!({ "name": "alert-routine-setup" }),
+    )
+    .await;
+    assert_eq!(status_mint, 200);
+    let minted = parse_mcp_tool_json(&mint_resp);
+    let raw_key = minted["token"].as_str().expect("token string").to_string();
+    let token_id = minted["token_id"].as_str().expect("token_id").to_string();
+    assert!(raw_key.starts_with("sh_wh_"), "ephemeral token prefix should be sh_wh_");
+    assert_eq!(minted["ttl_seconds"], 900);
+    assert_eq!(minted["scopes"], serde_json::json!(["webhooks:write"]));
+    assert_eq!(minted["org_id"], "org_ephem_a");
+
+    let mut ephem_hdrs = hyper::HeaderMap::new();
+    ephem_hdrs.insert("authorization", format!("Bearer {raw_key}").parse().unwrap());
+    ephem_hdrs.insert("content-type", "application/json".parse().unwrap());
+
+    // 2. Verify strict least-privilege: ephemeral token MUST get 403 on ALL non-webhook endpoints & /mcp!
+    for (method, path, body) in [
+        (hyper::Method::GET, "/api/apps", ""),
+        (hyper::Method::POST, "/api/apps", r#"{"name":"sneaky"}"#),
+        (hyper::Method::GET, "/api/auth/me", ""),
+        (hyper::Method::GET, "/api/auth/mcp-tokens", ""),
+        (hyper::Method::GET, "/api/org/users", ""),
+        (hyper::Method::GET, "/api/stacks", ""),
+        (hyper::Method::GET, "/api/apps/app_grexie-web_a1b2c3d4/health", ""),
+        (hyper::Method::PUT, "/api/org/env", r#"{"key":"FOO","value":"bar","secret":false}"#),
+        (hyper::Method::POST, "/mcp", r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#),
+    ] {
+        let resp = api::maybe_handle_platform_route(
+            &daemon,
+            &method,
+            path,
+            &ephem_hdrs,
+            Bytes::from(body),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            403,
+            "ephemeral webhook key MUST be rejected with 403 on {method} {path}"
+        );
+    }
+
+    // 3. Cross-org isolation: cannot configure another org's app webhook (403)
+    let cross_org = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::PUT,
+        "/api/apps/app_other-org_deadbeef/health-webhook",
+        &ephem_hdrs,
+        Bytes::from(serde_json::json!({ "url": hook_url }).to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cross_org.status().as_u16(), 403);
+
+    // 4. Configure per-app webhook AND org-wide webhook with secret Bearer header using the ephemeral key!
+    let set_app = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::PUT,
+        "/api/apps/app_grexie-web_a1b2c3d4/health-webhook",
+        &ephem_hdrs,
+        Bytes::from(
+            serde_json::json!({
+                "url": hook_url,
+                "headers": {
+                    "Authorization": "Bearer routine_super_secret_999"
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(set_app.status().as_u16(), 200);
+    let set_app_body = set_app.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        !String::from_utf8_lossy(&set_app_body).contains("routine_super_secret_999"),
+        "REST webhook response must NEVER echo write-only header values"
+    );
+
+    let set_org = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::PUT,
+        "/api/org/health-webhook",
+        &ephem_hdrs,
+        Bytes::from(
+            serde_json::json!({
+                "url": hook_url,
+                "headers": {
+                    "Authorization": "Bearer org_routine_secret_888"
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(set_org.status().as_u16(), 200);
+    let set_org_body = set_org.into_body().collect().await.unwrap().to_bytes();
+    assert!(!String::from_utf8_lossy(&set_org_body).contains("org_routine_secret_888"));
+
+    // Verify `solid_hosted_get_app_health` reports header names but NEVER values, and exposes org_health_webhook!
+    let (_, h_resp) = call_mcp(
+        &daemon,
+        &ctx_a,
+        "solid_hosted_get_app_health",
+        serde_json::json!({ "app_id": "app_grexie-web_a1b2c3d4" }),
+    )
+    .await;
+    let h_json = parse_mcp_tool_json(&h_resp);
+    let h_str = h_json.to_string();
+    assert!(!h_str.contains("routine_super_secret_999"));
+    assert!(!h_str.contains("org_routine_secret_888"));
+    assert_eq!(
+        h_json["health"]["webhook"]["header_names"],
+        serde_json::json!(["Authorization"])
+    );
+    assert_eq!(
+        h_json["org_health_webhook"]["header_names"],
+        serde_json::json!(["Authorization"])
+    );
+
+    // Verify AES-256-GCM sealing of AccountRecord.health_webhook!
+    let cipher = SecretsCipher::from_key_material("org-wh-master-key-test").unwrap();
+    let acc_live = daemon.accounts.get_account("org_ephem_a").unwrap();
+    let sealed_acc = cipher.seal_account_record(&acc_live).unwrap();
+    assert!(!serde_json::to_string(&sealed_acc)
+        .unwrap()
+        .contains("org_routine_secret_888"));
+    let unsealed_acc = cipher.unseal_account_record(&sealed_acc).unwrap();
+    assert_eq!(
+        unsealed_acc
+            .all_health_webhooks()
+            .into_iter()
+            .next()
+            .unwrap()
+            .headers["Authorization"]
+            .value,
+        "Bearer org_routine_secret_888"
+    );
+
+    // 5. Clear app webhook (so org webhook alone handles deliveries) then self-revoke the ephemeral key!
+    let del_app_wh = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::DELETE,
+        "/api/apps/app_grexie-web_a1b2c3d4/health-webhook",
+        &ephem_hdrs,
+        Bytes::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_app_wh.status().as_u16(), 200);
+
+    let rev_self = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::POST,
+        "/api/webhooks/tokens/revoke",
+        &ephem_hdrs,
+        Bytes::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rev_self.status().as_u16(), 200);
+
+    // Immediately after self-revoke, using the token returns 401!
+    let after_rev = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::PUT,
+        "/api/org/health-webhook",
+        &ephem_hdrs,
+        Bytes::from(serde_json::json!({ "url": hook_url }).to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_rev.status().as_u16(), 401);
+
+    // 6. Mint an app-bound ephemeral token and test binding restriction + MCP revoke!
+    let (_, mint2) = call_mcp(
+        &daemon,
+        &ctx_a,
+        "solid_hosted_create_webhook_token",
+        serde_json::json!({
+            "app_id": "app_grexie-web_a1b2c3d4",
+            "ttl_seconds": 300
+        }),
+    )
+    .await;
+    let m2 = parse_mcp_tool_json(&mint2);
+    let raw_key2 = m2["token"].as_str().unwrap().to_string();
+    let tok_id2 = m2["token_id"].as_str().unwrap().to_string();
+    assert_ne!(tok_id2, token_id);
+    let mut h2 = hyper::HeaderMap::new();
+    h2.insert("authorization", format!("Bearer {raw_key2}").parse().unwrap());
+    h2.insert("content-type", "application/json".parse().unwrap());
+
+    // App-bound token CANNOT touch org-level webhook (403)
+    let org_denied = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::PUT,
+        "/api/org/health-webhook",
+        &h2,
+        Bytes::from(serde_json::json!({ "url": hook_url }).to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(org_denied.status().as_u16(), 403);
+
+    // Revoke via MCP tool -> immediate 401!
+    let (_, mcp_rev) = call_mcp(
+        &daemon,
+        &ctx_a,
+        "solid_hosted_revoke_webhook_token",
+        serde_json::json!({ "token_id": tok_id2 }),
+    )
+    .await;
+    assert_eq!(parse_mcp_tool_json(&mcp_rev)["revoked"], true);
+    let post_mcp_rev = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::DELETE,
+        "/api/apps/app_grexie-web_a1b2c3d4/health-webhook",
+        &h2,
+        Bytes::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(post_mcp_rev.status().as_u16(), 401);
+
+    // 7. Verify org webhook actually receives deployment.activated with Authorization header, app_name & urls!
+    captured.lock().await.clear();
+    daemon
+        .deploy_release("app_grexie-web_a1b2c3d4", build_test_solid(APP_V1_WAT, "web"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let hooks = captured.lock().await;
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0].json["event"], "deployment.activated");
+    assert_eq!(hooks[0].json["org_id"], "org_ephem_a");
+    assert_eq!(hooks[0].json["app_id"], "app_grexie-web_a1b2c3d4");
+    assert_eq!(hooks[0].json["app_name"], "grexie-web");
+    assert_eq!(
+        hooks[0].json["urls"],
+        serde_json::json!(["https://grexie-web.grexie.dev", "https://web.example.com"])
+    );
+    assert_eq!(
+        hooks[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer org_routine_secret_888")
+    );
+}
+
+// ============================================================================
+// 8. Org-wide daily health digest (unconfigured/failing) & app lifecycle webhooks
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn org_daily_health_digest_and_app_lifecycle_webhooks() {
+    let daemon = new_test_daemon();
+    let (hook_url, captured) = spawn_webhook_receiver().await;
+    let ctx = seed_org_and_owner(
+        &daemon,
+        "org_life",
+        vec![
+            (PackageTier::Pro, "slot_l1"),
+            (PackageTier::Starter, "slot_l2"),
+            (PackageTier::Scale, "slot_l3"),
+        ],
+    );
+
+    // Set org-wide webhook via MCP (`org: true`)
+    let (_, wh_set) = call_mcp(
+        &daemon,
+        &ctx,
+        "solid_hosted_set_health_webhook",
+        serde_json::json!({
+            "org": true,
+            "url": hook_url,
+            "headers": { "Authorization": "Bearer org-digest-secret" }
+        }),
+    )
+    .await;
+    let wh_set_json = parse_mcp_tool_json(&wh_set);
+    assert_eq!(wh_set_json["org_id"], "org_life");
+    assert_eq!(wh_set_json["webhook"]["url"], hook_url);
+
+    // 1. Create an app via MCP -> fires `app.created` with app_id, app_name, domains, urls!
+    captured.lock().await.clear();
+    let (_, created_resp) = call_mcp(
+        &daemon,
+        &ctx,
+        "solid_hosted_create_app",
+        serde_json::json!({ "name": "alpha-service" }),
+    )
+    .await;
+    let created = parse_mcp_tool_json(&created_resp);
+    let app_id = created["app_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    {
+        let hooks = captured.lock().await;
+        assert!(
+            hooks.iter().any(|h| {
+                h.json["event"] == "app.created"
+                    && h.json["app_id"] == app_id
+                    && h.json["app_name"] == "alpha-service"
+                    && h.json["urls"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|u| u.as_str().unwrap().starts_with("https://alpha-service."))
+            }),
+            "expected app.created webhook, got: {hooks:?}"
+        );
+    }
+
+    // 2. Deploy the app -> fires `deployment.activated`
+    captured.lock().await.clear();
+    daemon
+        .deploy_release(&app_id, build_test_solid(APP_V1_WAT, "alpha"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        captured
+            .lock()
+            .await
+            .iter()
+            .any(|h| h.json["event"] == "deployment.activated" && h.json["app_id"] == app_id)
+    );
+
+    // 3. Unassign & reassign package slot -> fires `app.package_changed`
+    captured.lock().await.clear();
+    daemon
+        .unassign_app_package(&ctx.org.account_id, &app_id, None, now_epoch_s())
+        .await
+        .unwrap();
+    daemon
+        .assign_app_package(
+            &ctx.org.account_id,
+            &app_id,
+            None,
+            Some(PackageTier::Scale),
+            None,
+            false,
+            None,
+            now_epoch_s(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    {
+        let hooks = captured.lock().await;
+        assert!(hooks.iter().any(|h| {
+            h.json["event"] == "app.package_changed" && h.json["details"]["action"] == "unassigned"
+        }));
+        assert!(hooks.iter().any(|h| {
+            h.json["event"] == "app.package_changed" && h.json["details"]["action"] == "assigned"
+        }));
+    }
+
+    // 4. Funds exhausted lifecycle webhook + 6-hour cooldown deduplication!
+    captured.lock().await.clear();
+    let rec_now = daemon.registry.get_tenant(&app_id).unwrap();
+    let t_funds = now_epoch_s() + 50_000;
+    assert!(
+        health_sidecar::notify_app_funds_exhausted(
+            &daemon,
+            &rec_now,
+            "metering_limit_or_funds_exhausted",
+            "Prepaid balance exhausted",
+            t_funds,
+        )
+        .await
+    );
+    // Immediate repeat within 6h cooldown MUST be suppressed!
+    assert!(
+        !health_sidecar::notify_app_funds_exhausted(
+            &daemon,
+            &rec_now,
+            "metering_limit_or_funds_exhausted",
+            "Prepaid balance exhausted",
+            t_funds + 60,
+        )
+        .await
+    );
+    // After 6h cooldown expires, fires again!
+    assert!(
+        health_sidecar::notify_app_funds_exhausted(
+            &daemon,
+            &rec_now,
+            "metering_limit_or_funds_exhausted",
+            "Still out of funds",
+            t_funds + health_sidecar::FUNDS_ALERT_COOLDOWN_SECS,
+        )
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    {
+        let hooks = captured.lock().await;
+        let funds_ev: Vec<_> = hooks
+            .iter()
+            .filter(|h| h.json["event"] == "app.funds_exhausted")
+            .collect();
+        assert_eq!(funds_ev.len(), 2, "expected 2 funds_exhausted events (cooldown respected)");
+        assert_eq!(funds_ev[0].json["app_name"], "alpha-service");
+    }
+
+    // 5. Daily org health digest (`org.health.daily_digest`):
+    //    `app_id` has NO health sidecar (unconfigured); add a 2nd app with a FAILING sidecar,
+    //    and a 3rd app with a HEALTHY sidecar!
+    daemon.registry.upsert_tenant(TenantRecord {
+        tenant_id: "app_broken-api_11223344".into(),
+        tier: SubscriptionTier::Starter,
+        subscription_active: true,
+        domains: vec!["broken-api.grexie.dev".into()],
+        owner_account_id: Some(ctx.org.account_id.clone()),
+        assigned_slot_id: Some("slot_l2".into()),
+        assigned_package_tier: Some(PackageTier::Starter),
+        ..TenantRecord::default()
+    });
+    daemon
+        .deploy_release("app_broken-api_11223344", build_test_solid(APP_V1_WAT, "brk"))
+        .await
+        .unwrap();
+    health_sidecar::deploy_health_sidecar(
+        &daemon,
+        "app_broken-api_11223344",
+        build_test_solid(SIDECAR_UNHEALTHY_WAT, "brk_sc"),
+    )
+    .await
+    .unwrap();
+
+    daemon.registry.upsert_tenant(TenantRecord {
+        tenant_id: "app_good-api_55667788".into(),
+        tier: SubscriptionTier::Pro,
+        subscription_active: true,
+        domains: vec!["good-api.grexie.dev".into()],
+        owner_account_id: Some(ctx.org.account_id.clone()),
+        assigned_slot_id: Some("slot_l1".into()),
+        assigned_package_tier: Some(PackageTier::Pro),
+        ..TenantRecord::default()
+    });
+    daemon
+        .deploy_release("app_good-api_55667788", build_test_solid(APP_V1_WAT, "gd"))
+        .await
+        .unwrap();
+    health_sidecar::deploy_health_sidecar(
+        &daemon,
+        "app_good-api_55667788",
+        build_test_solid(SIDECAR_HEALTHY_WAT, "gd_sc"),
+    )
+    .await
+    .unwrap();
+
+    captured.lock().await.clear();
+    let day1 = now_epoch_s() + 100_000;
+    assert_eq!(
+        health_sidecar::maybe_send_org_daily_health_digests(&daemon, day1).await,
+        1
+    );
+    // Calling again 1 hour later MUST NOT re-send!
+    assert_eq!(
+        health_sidecar::maybe_send_org_daily_health_digests(&daemon, day1 + 3_600).await,
+        0
+    );
+    // Calling again 24 hours later MUST send!
+    assert_eq!(
+        health_sidecar::maybe_send_org_daily_health_digests(
+            &daemon,
+            day1 + health_sidecar::ORG_HEALTH_DIGEST_INTERVAL_SECS
+        )
+        .await,
+        1
+    );
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    {
+        let hooks = captured.lock().await;
+        let digests: Vec<_> = hooks
+            .iter()
+            .filter(|h| h.json["event"] == "org.health.daily_digest")
+            .collect();
+        assert_eq!(digests.len(), 2);
+        let d = &digests[0].json;
+        assert_eq!(d["org_id"], "org_life");
+        assert_eq!(d["total_apps"], 3);
+        assert_eq!(d["healthy_count"], 1);
+        assert_eq!(d["failing_count"], 1);
+        assert_eq!(d["unconfigured_count"], 1);
+        assert_eq!(d["failing_apps"][0]["app_name"], "broken-api");
+        assert_eq!(
+            d["failing_apps"][0]["urls"],
+            serde_json::json!(["https://broken-api.grexie.dev"])
+        );
+        assert_eq!(d["unconfigured_apps"][0]["app_name"], "alpha-service");
+    }
+
+    // 6. When EVERY app is configured and healthy, daily digest stays completely silent!
+    health_sidecar::deploy_health_sidecar(
+        &daemon,
+        &app_id,
+        build_test_solid(SIDECAR_HEALTHY_WAT, "a_sc"),
+    )
+    .await
+    .unwrap();
+    health_sidecar::deploy_health_sidecar(
+        &daemon,
+        "app_broken-api_11223344",
+        build_test_solid(SIDECAR_HEALTHY_WAT, "b_sc_ok"),
+    )
+    .await
+    .unwrap();
+    let day3 = day1 + 2 * health_sidecar::ORG_HEALTH_DIGEST_INTERVAL_SECS;
+    assert_eq!(
+        health_sidecar::maybe_send_org_daily_health_digests(&daemon, day3).await,
+        0,
+        "daily digest MUST stay silent when all apps are configured and healthy"
+    );
+}
+
+// ============================================================================
+// 9. Cluster-distributed, strictly deduplicated health checks across replicas
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_distributed_health_checks_shard_evenly_and_never_duplicate() {
+    let shared_leases = Arc::new(std::sync::Mutex::new(HashMap::<String, (u64, u64)>::new()));
+    let shared_artifacts = Arc::new(InMemoryArtifactRepo::new());
+
+    // Build 4 simulated ECS replicas sharing artifacts and the atomic lease store.
+    let mut nodes = Vec::new();
+    for _ in 0..4 {
+        let mut d = SolidDaemon::new(
+            DaemonConfig::default(),
+            TenantRegistry::new(),
+            shared_artifacts.clone(),
+            SolidDaemon::default_sqlite_buckets().unwrap(),
+            None,
+            Arc::new(InMemoryLedgerSink::default()),
+        )
+        .unwrap();
+        d.set_health_deploy_backoff_for_tests(vec![Duration::from_millis(1)]);
+        d.set_allow_loopback_health_webhooks_for_tests(true);
+        d.set_shared_health_leases_for_tests(shared_leases.clone());
+        nodes.push(d);
+    }
+
+    let all_replica_ids: Vec<String> = nodes.iter().map(|n| n.replica_id.clone()).collect();
+    for n in &nodes {
+        n.set_cluster_replicas(all_replica_ids.clone());
+    }
+
+    // Seed 16 standalone Scale apps on ALL 4 nodes (mirroring synced DynamoDB state).
+    let app_solid = build_test_solid(APP_V1_WAT, "dist_app");
+    let sc_solid = build_test_solid(SIDECAR_HEALTHY_WAT, "dist_sc");
+    let mut app_ids = Vec::new();
+    for i in 0..16usize {
+        let tid = format!("app_cluster_{i:02}");
+        app_ids.push(tid.clone());
+        // Stage release + sidecar once via node 0 into shared_artifacts, then mirror records to all nodes.
+        nodes[0].registry.upsert_tenant(TenantRecord {
+            tenant_id: tid.clone(),
+            tier: SubscriptionTier::Pro,
+            subscription_active: true,
+            domains: vec![format!("c{i:02}.grexie.dev")],
+            assigned_package_tier: Some(PackageTier::Scale),
+            ..TenantRecord::default()
+        });
+        nodes[0]
+            .deploy_release(&tid, app_solid.clone())
+            .await
+            .unwrap();
+        health_sidecar::deploy_health_sidecar(&nodes[0], &tid, sc_solid.clone())
+            .await
+            .unwrap();
+        let synced = nodes[0].registry.get_tenant(&tid).unwrap();
+        for n in &nodes {
+            let mut copy = synced.clone();
+            copy.health_state.last_checked_at_epoch_s = 0;
+            n.registry.upsert_tenant(copy);
+        }
+    }
+
+    // 1. Run periodic sweep on ALL 4 nodes for the same timestamp `t0`:
+    //    - Total checks across the entire cluster MUST equal exactly 16 (ZERO duplicates!)
+    //    - Work MUST be distributed across multiple nodes (never all 16 on 1 node!).
+    let t0 = now_epoch_s() + 200_000;
+    let mut per_node_counts = Vec::new();
+    for n in &nodes {
+        let c = health_sidecar::run_periodic_health_checks_once(n, t0).await;
+        per_node_counts.push(c);
+    }
+    let total_t0: usize = per_node_counts.iter().sum();
+    assert_eq!(
+        total_t0, 16,
+        "exactly 1 health check per app across cluster; got per_node={per_node_counts:?}"
+    );
+    let active_nodes = per_node_counts.iter().filter(|&&c| c > 0).count();
+    assert!(
+        active_nodes >= 2,
+        "health checks MUST be distributed across cluster nodes, not all on one node: {per_node_counts:?}"
+    );
+    assert!(
+        *per_node_counts.iter().max().unwrap() < 16,
+        "no single node should run all 16 health checks: {per_node_counts:?}"
+    );
+
+    // 2. Re-running ALL 4 nodes at `t0 + 5` (same 15s window) MUST execute 0 checks!
+    let mut repeat_total = 0usize;
+    for n in &nodes {
+        repeat_total += health_sidecar::run_periodic_health_checks_once(n, t0 + 5).await;
+    }
+    assert_eq!(repeat_total, 0, "no duplicate checks within the same interval");
+
+    // 3. Single-app rotation over consecutive intervals: across 20 Scale buckets, multiple
+    //    distinct cluster nodes execute checks for `app_cluster_00`, strictly once per bucket!
+    let mut owners_seen = std::collections::HashSet::new();
+    for step in 1..=20u64 {
+        let bucket = (t0 + step * 15) / 15;
+        let owner =
+            health_sidecar::select_health_owner_replica(&all_replica_ids, "app:app_cluster_00", bucket)
+                .unwrap()
+                .to_string();
+        owners_seen.insert(owner);
+    }
+    assert!(
+        owners_seen.len() >= 2,
+        "even a single app should rotate across cluster nodes over consecutive intervals: {owners_seen:?}"
+    );
+
+    // 4. Split-brain / rolling-deploy deduplication: deliberately give Node 0 and Node 1
+    //    stale single-node peer lists so BOTH believe they own all 16 apps at `t1 = t0 + 30`!
+    //    Atomic health check leasing MUST STILL guarantee total checks == 16 (ZERO duplicates)!
+    nodes[0].set_cluster_replicas(vec![nodes[0].replica_id.clone()]);
+    nodes[1].set_cluster_replicas(vec![nodes[1].replica_id.clone()]);
+    let t1 = t0 + 30;
+    let (c0, c1) = tokio::join!(
+        health_sidecar::run_periodic_health_checks_once(&nodes[0], t1),
+        health_sidecar::run_periodic_health_checks_once(&nodes[1], t1),
+    );
+    assert_eq!(
+        c0 + c1,
+        16,
+        "split-brain replicas MUST NOT duplicate health checks (c0={c0}, c1={c1})"
+    );
+
+    // 5. Failover when Node 0 leaves the cluster (Spot drain): remaining 3 nodes seamlessly
+    //    cover all 16 apps at `t2 = t0 + 60` with zero missed checks and zero duplicates!
+    let surviving_ids: Vec<String> = all_replica_ids[1..].to_vec();
+    for n in &nodes[1..] {
+        n.set_cluster_replicas(surviving_ids.clone());
+    }
+    let t2 = t0 + 60;
+    let mut failover_counts = Vec::new();
+    for n in &nodes[1..] {
+        failover_counts.push(health_sidecar::run_periodic_health_checks_once(n, t2).await);
+    }
+    let failover_total: usize = failover_counts.iter().sum();
+    assert_eq!(
+        failover_total, 16,
+        "surviving 3 nodes must cover all 16 apps after node departure: {failover_counts:?}"
+    );
+    assert!(
+        failover_counts.iter().filter(|&&c| c > 0).count() >= 2,
+        "failover checks must remain distributed across surviving nodes: {failover_counts:?}"
+    );
+}
+
+// ============================================================================
+// 10. Multi-provider webhooks per app AND per org (add / deliver / delete)
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_provider_webhooks_per_app_and_org_add_deliver_and_delete() {
+    let daemon = new_test_daemon();
+    let (org_hook_a, org_cap_a) = spawn_webhook_receiver().await;
+    let (org_hook_b, org_cap_b) = spawn_webhook_receiver().await;
+    let (app_hook_c, app_cap_c) = spawn_webhook_receiver().await;
+    let (app_hook_d, app_cap_d) = spawn_webhook_receiver().await;
+
+    let ctx = seed_org_and_owner(&daemon, "org_multi_wh", vec![(PackageTier::Pro, "slot_m1")]);
+    daemon.registry.upsert_tenant(TenantRecord {
+        tenant_id: "app_multi-svc_12345678".into(),
+        tier: SubscriptionTier::Pro,
+        subscription_active: true,
+        domains: vec!["multi-svc.grexie.dev".into()],
+        owner_account_id: Some(ctx.org.account_id.clone()),
+        assigned_slot_id: Some("slot_m1".into()),
+        assigned_package_tier: Some(PackageTier::Pro),
+        ..TenantRecord::default()
+    });
+
+    // Mint an ephemeral `webhooks:write` key to test multi-provider REST add & delete too!
+    let (_, mint_resp) = call_mcp(
+        &daemon,
+        &ctx,
+        "solid_hosted_create_webhook_token",
+        serde_json::json!({}),
+    )
+    .await;
+    let raw_key = parse_mcp_tool_json(&mint_resp)["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut ephem_hdrs = hyper::HeaderMap::new();
+    ephem_hdrs.insert("authorization", format!("Bearer {raw_key}").parse().unwrap());
+    ephem_hdrs.insert("content-type", "application/json".parse().unwrap());
+
+    // 1. Add TWO distinct org-level providers (Provider A via MCP, Provider B via REST POST /api/org/health-webhooks)
+    let (_, org_a_resp) = call_mcp(
+        &daemon,
+        &ctx,
+        "solid_hosted_set_health_webhook",
+        serde_json::json!({
+            "org": true,
+            "name": "cursor-alerts",
+            "url": org_hook_a,
+            "headers": { "Authorization": "Bearer secret-org-a" }
+        }),
+    )
+    .await;
+    let org_a_json = parse_mcp_tool_json(&org_a_resp);
+    let org_a_id = org_a_json["webhook"]["webhook_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(org_a_json["webhooks"].as_array().unwrap().len(), 1);
+
+    let org_b_resp = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::POST,
+        "/api/org/health-webhooks",
+        &ephem_hdrs,
+        Bytes::from(
+            serde_json::json!({
+                "name": "slack-ops",
+                "url": org_hook_b,
+                "headers": { "Authorization": "Bearer secret-org-b" }
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(org_b_resp.status().as_u16(), 200);
+    let org_b_json: serde_json::Value =
+        serde_json::from_slice(&org_b_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let org_b_id = org_b_json["webhook"]["webhook_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        org_b_json["webhooks"].as_array().unwrap().len(),
+        2,
+        "adding a second org provider must keep the first provider"
+    );
+
+    // 2. Add TWO distinct app-level providers (Provider C via MCP, Provider D via REST POST /api/apps/:id/health-webhooks)
+    let (_, app_c_resp) = call_mcp(
+        &daemon,
+        &ctx,
+        "solid_hosted_set_health_webhook",
+        serde_json::json!({
+            "app_id": "app_multi-svc_12345678",
+            "name": "pagerduty",
+            "url": app_hook_c,
+            "headers": { "X-Provider-Key": "pd-secret-c" }
+        }),
+    )
+    .await;
+    let app_c_json = parse_mcp_tool_json(&app_c_resp);
+    let app_c_id = app_c_json["webhook"]["webhook_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let app_d_resp = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::POST,
+        "/api/apps/app_multi-svc_12345678/health-webhooks",
+        &ephem_hdrs,
+        Bytes::from(
+            serde_json::json!({
+                "name": "discord",
+                "url": app_hook_d,
+                "headers": { "X-Provider-Key": "disc-secret-d" }
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(app_d_resp.status().as_u16(), 200);
+    let app_d_json: serde_json::Value =
+        serde_json::from_slice(&app_d_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let app_d_id = app_d_json["webhook"]["webhook_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(app_d_json["webhooks"].as_array().unwrap().len(), 2);
+
+    // Verify `solid_hosted_get_app_health` lists all providers with redacted header names only!
+    let (_, h_resp) = call_mcp(
+        &daemon,
+        &ctx,
+        "solid_hosted_get_app_health",
+        serde_json::json!({ "app_id": "app_multi-svc_12345678" }),
+    )
+    .await;
+    let h_json = parse_mcp_tool_json(&h_resp);
+    let h_str = h_json.to_string();
+    assert!(!h_str.contains("secret-org-a") && !h_str.contains("secret-org-b"));
+    assert!(!h_str.contains("pd-secret-c") && !h_str.contains("disc-secret-d"));
+    assert_eq!(h_json["org_health_webhooks"].as_array().unwrap().len(), 2);
+    assert_eq!(h_json["health"]["webhooks"].as_array().unwrap().len(), 2);
+
+    // Verify AES-256-GCM sealing covers ALL providers in `health_webhooks` on both Account & Tenant!
+    let cipher = SecretsCipher::from_key_material("multi-wh-cipher-key-test").unwrap();
+    let sealed_org = cipher
+        .seal_account_record(&daemon.accounts.get_account("org_multi_wh").unwrap())
+        .unwrap();
+    let sealed_org_str = serde_json::to_string(&sealed_org).unwrap();
+    assert!(!sealed_org_str.contains("secret-org-a") && !sealed_org_str.contains("secret-org-b"));
+    let unsealed_org = cipher.unseal_account_record(&sealed_org).unwrap();
+    assert_eq!(unsealed_org.all_health_webhooks().len(), 2);
+    assert_eq!(
+        unsealed_org.all_health_webhooks()[1].headers["Authorization"].value,
+        "Bearer secret-org-b"
+    );
+
+    // 3. Deploy the app -> ALL FOUR distinct provider endpoints receive `deployment.activated`!
+    daemon
+        .deploy_release("app_multi-svc_12345678", build_test_solid(APP_V1_WAT, "m1"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(org_cap_a.lock().await.len(), 1);
+    assert_eq!(org_cap_b.lock().await.len(), 1);
+    assert_eq!(app_cap_c.lock().await.len(), 1);
+    assert_eq!(app_cap_d.lock().await.len(), 1);
+    assert_eq!(
+        org_cap_a.lock().await[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer secret-org-a")
+    );
+    assert_eq!(
+        org_cap_b.lock().await[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer secret-org-b")
+    );
+    assert_eq!(
+        app_cap_c.lock().await[0].headers.get("x-provider-key").map(String::as_str),
+        Some("pd-secret-c")
+    );
+    assert_eq!(
+        app_cap_d.lock().await[0].headers.get("x-provider-key").map(String::as_str),
+        Some("disc-secret-d")
+    );
+
+    // 4. Daily org health digest delivers to BOTH org providers!
+    org_cap_a.lock().await.clear();
+    org_cap_b.lock().await.clear();
+    assert_eq!(
+        health_sidecar::maybe_send_org_daily_health_digests(&daemon, now_epoch_s() + 300_000).await,
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(org_cap_a.lock().await.len(), 1);
+    assert_eq!(org_cap_b.lock().await.len(), 1);
+    assert_eq!(org_cap_a.lock().await[0].json["event"], "org.health.daily_digest");
+    assert_eq!(org_cap_b.lock().await[0].json["event"], "org.health.daily_digest");
+
+    // 5. Delete Provider A from org via MCP `solid_hosted_delete_health_webhook` AND delete Provider D
+    //    from app via REST `DELETE /api/apps/:id/health-webhooks/:webhook_id` (using ephemeral key).
+    //    Only Provider B (org) and Provider C (app) remain!
+    let (_, del_org_a) = call_mcp(
+        &daemon,
+        &ctx,
+        "solid_hosted_delete_health_webhook",
+        serde_json::json!({ "org": true, "webhook_id": org_a_id }),
+    )
+    .await;
+    let del_org_json = parse_mcp_tool_json(&del_org_a);
+    assert_eq!(del_org_json["removed_count"], 1);
+    assert_eq!(del_org_json["webhooks"].as_array().unwrap().len(), 1);
+    assert_eq!(del_org_json["webhooks"][0]["webhook_id"], org_b_id);
+
+    let del_app_d = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::DELETE,
+        &format!("/api/apps/app_multi-svc_12345678/health-webhooks/{app_d_id}"),
+        &ephem_hdrs,
+        Bytes::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_app_d.status().as_u16(), 200);
+    let del_app_json: serde_json::Value =
+        serde_json::from_slice(&del_app_d.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(del_app_json["removed_count"], 1);
+    assert_eq!(del_app_json["webhooks"].as_array().unwrap().len(), 1);
+    assert_eq!(del_app_json["webhooks"][0]["webhook_id"], app_c_id);
+
+    // 6. Redeploy app -> ONLY surviving Provider B (org) and Provider C (app) receive the event!
+    org_cap_a.lock().await.clear();
+    org_cap_b.lock().await.clear();
+    app_cap_c.lock().await.clear();
+    app_cap_d.lock().await.clear();
+    daemon
+        .deploy_release("app_multi-svc_12345678", build_test_solid(APP_V2_WAT, "m2"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(org_cap_a.lock().await.len(), 0, "deleted org provider A must not receive events");
+    assert_eq!(org_cap_b.lock().await.len(), 1, "remaining org provider B must receive events");
+    assert_eq!(app_cap_c.lock().await.len(), 1, "remaining app provider C must receive events");
+    assert_eq!(app_cap_d.lock().await.len(), 0, "deleted app provider D must not receive events");
 }

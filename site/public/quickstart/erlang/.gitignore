@@ -1,0 +1,9 @@
+.env
+.solid-signing.key
+*.key
+*.solid
+solid-app
+dist/
+target/
+node_modules/
+__pycache__/

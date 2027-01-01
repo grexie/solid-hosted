@@ -27,7 +27,7 @@ Solid separates portable WebAssembly artefacts from ahead-of-time native executa
 
 ## 2. Installing the CLI & All 23 Plugins
 
-Prebuilt binaries are published for **macOS Apple silicon (`darwin-arm64`)**, **Linux ARM64 (`linux-arm64`)**, and **Linux x86_64 (`linux-amd64`)**, alongside all 23 portable `.solid-plugin` compiler/site plugins (22 languages + Grexie Pages):
+Prebuilt binaries are published for **macOS Apple silicon (`darwin-arm64`)**, **macOS Intel (`darwin-amd64`)**, **Linux ARM64 (`linux-arm64`)**, and **Linux x86_64 (`linux-amd64`)**, alongside all 23 portable `.solid-plugin` compiler/site plugins (22 languages + Grexie Pages):
 
 ```bash
 curl -fsSL https://solid.grexie.com/install.sh | sh

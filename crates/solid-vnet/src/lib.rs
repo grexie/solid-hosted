@@ -795,6 +795,7 @@ services:
             created_at_epoch_s: 1,
             updated_at_epoch_s: 1,
             health_webhook: None,
+            health_webhooks: Vec::new(),
         };
 
         let web_tunnel = StackVnetTunnel::new(

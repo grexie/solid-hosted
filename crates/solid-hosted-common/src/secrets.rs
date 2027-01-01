@@ -233,6 +233,10 @@ impl SecretsCipher {
         if let Some(ref mut wh) = out.health_webhook {
             self.seal_health_webhook(&format!("tenant:{}:health_webhook", out.tenant_id), wh)?;
         }
+        let tenant_wh_ctx = format!("tenant:{}:health_webhook", out.tenant_id);
+        for wh in out.health_webhooks.iter_mut() {
+            self.seal_health_webhook(&tenant_wh_ctx, wh)?;
+        }
         Ok(out)
     }
 
@@ -263,6 +267,10 @@ impl SecretsCipher {
         }
         if let Some(ref mut wh) = out.health_webhook {
             self.unseal_health_webhook(&format!("tenant:{}:health_webhook", out.tenant_id), wh)?;
+        }
+        let tenant_wh_ctx = format!("tenant:{}:health_webhook", out.tenant_id);
+        for wh in out.health_webhooks.iter_mut() {
+            self.unseal_health_webhook(&tenant_wh_ctx, wh)?;
         }
         Ok(out)
     }
@@ -317,6 +325,10 @@ impl SecretsCipher {
         if let Some(ref mut wh) = out.health_webhook {
             self.seal_health_webhook(&format!("stack:{}:health_webhook", out.stack_id), wh)?;
         }
+        let stack_wh_ctx = format!("stack:{}:health_webhook", out.stack_id);
+        for wh in out.health_webhooks.iter_mut() {
+            self.seal_health_webhook(&stack_wh_ctx, wh)?;
+        }
         Ok(out)
     }
 
@@ -329,10 +341,14 @@ impl SecretsCipher {
         if let Some(ref mut wh) = out.health_webhook {
             self.unseal_health_webhook(&format!("stack:{}:health_webhook", out.stack_id), wh)?;
         }
+        let stack_wh_ctx = format!("stack:{}:health_webhook", out.stack_id);
+        for wh in out.health_webhooks.iter_mut() {
+            self.unseal_health_webhook(&stack_wh_ctx, wh)?;
+        }
         Ok(out)
     }
 
-    /// Returns a clone of `acc` with all secret `env_vars` sealed.
+    /// Returns a clone of `acc` with all secret `env_vars` and org `health_webhook` secrets sealed.
     pub fn seal_account_record(
         &self,
         acc: &AccountRecord,
@@ -346,10 +362,17 @@ impl SecretsCipher {
                 entry.value_sealed = Some(true);
             }
         }
+        if let Some(ref mut wh) = out.health_webhook {
+            self.seal_health_webhook(&format!("org:{}:health_webhook", out.account_id), wh)?;
+        }
+        let org_wh_ctx = format!("org:{}:health_webhook", out.account_id);
+        for wh in out.health_webhooks.iter_mut() {
+            self.seal_health_webhook(&org_wh_ctx, wh)?;
+        }
         Ok(out)
     }
 
-    /// Unseals all secret `env_vars` on a loaded `AccountRecord`.
+    /// Unseals all secret `env_vars` and org `health_webhook` secrets on a loaded `AccountRecord`.
     pub fn unseal_account_record(
         &self,
         acc: &AccountRecord,
@@ -362,6 +385,13 @@ impl SecretsCipher {
                 entry.value = self.unseal_secret(&ctx, &sv)?;
                 entry.value_sealed = Some(false);
             }
+        }
+        if let Some(ref mut wh) = out.health_webhook {
+            self.unseal_health_webhook(&format!("org:{}:health_webhook", out.account_id), wh)?;
+        }
+        let org_wh_ctx = format!("org:{}:health_webhook", out.account_id);
+        for wh in out.health_webhooks.iter_mut() {
+            self.unseal_health_webhook(&org_wh_ctx, wh)?;
         }
         Ok(out)
     }

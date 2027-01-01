@@ -8,6 +8,7 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use aws_sdk_dynamodb::operation::put_item::PutItemError;
 use aws_sdk_dynamodb::types::{AttributeValue, Delete, Put, ReturnValue, TransactWriteItem, Update};
 use aws_sdk_dynamodb::Client as DynamoClient;
 use solid_db::{
@@ -1683,7 +1684,7 @@ impl ControlPlaneStore {
         if let Some(c) = &self.secrets_cipher {
             let sealed = c.seal_stack_record(stack)?;
             Ok(serde_json::to_string(&sealed)?)
-        } else if stack.health_webhook.is_none() || allow_unsealed_secrets_dev() {
+        } else if stack.all_health_webhooks().is_empty() || allow_unsealed_secrets_dev() {
             Ok(serde_json::to_string(stack)?)
         } else {
             anyhow::bail!(
@@ -3835,12 +3836,11 @@ impl ControlPlaneStore {
             }
         } else {
             let inactive_ttl = tok.inactive_expires_at().max(0) as u64;
-            if inactive_ttl > 0 {
-                inactive_ttl
-            } else if tok.expires_at_epoch_s > 0 {
-                tok.expires_at_epoch_s
-            } else {
-                now_epoch_s().saturating_add(DEFAULT_MCP_TOKEN_TTL_SECS)
+            match (tok.expires_at_epoch_s > 0, inactive_ttl > 0) {
+                (true, true) => tok.expires_at_epoch_s.min(inactive_ttl),
+                (true, false) => tok.expires_at_epoch_s,
+                (false, true) => inactive_ttl,
+                (false, false) => now_epoch_s().saturating_add(DEFAULT_MCP_TOKEN_TTL_SECS),
             }
         }
     }
@@ -4490,6 +4490,57 @@ impl ControlPlaneStore {
             }
         }
         Ok(peers)
+    }
+
+    /// Atomically claims a periodic health check lease `(lease_key, time_bucket)` across the
+    /// entire cluster so **at most one** replica executes a health check for an app within its
+    /// cadence window — even during rolling deploys, autoscaling, or brief clock skew.
+    ///
+    /// Does NOT bump `CONTROL#VERSION` (zero extra control-plane sync traffic). Items expire
+    /// automatically via DynamoDB `ttl_epoch_s`.
+    pub async fn claim_health_check_bucket(
+        &self,
+        lease_key: &str,
+        time_bucket: u64,
+        now_s: u64,
+        interval_secs: u64,
+        owner_replica_id: &str,
+    ) -> Result<bool> {
+        let pk = format!("HEALTH_LEASE#{lease_key}");
+        let min_gap = interval_secs.saturating_sub(3).max(1);
+        let min_prev_ts = now_s.saturating_sub(min_gap);
+        let ttl_epoch_s = now_s.saturating_add(interval_secs.max(3_600).saturating_mul(2));
+        let res = self
+            .client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(pk))
+            .item("sk", AttributeValue::S("BUCKET".to_string()))
+            .item("bucket", AttributeValue::N(time_bucket.to_string()))
+            .item("checked_at_epoch_s", AttributeValue::N(now_s.to_string()))
+            .item("owner", AttributeValue::S(owner_replica_id.to_string()))
+            .item("ttl_epoch_s", AttributeValue::N(ttl_epoch_s.to_string()))
+            .condition_expression(
+                "attribute_not_exists(pk) OR (#b < :new_bucket AND (attribute_not_exists(checked_at_epoch_s) OR checked_at_epoch_s <= :min_prev_ts))",
+            )
+            .expression_attribute_names("#b", "bucket")
+            .expression_attribute_values(":new_bucket", AttributeValue::N(time_bucket.to_string()))
+            .expression_attribute_values(":min_prev_ts", AttributeValue::N(min_prev_ts.to_string()))
+            .send()
+            .await;
+        match res {
+            Ok(_) => Ok(true),
+            Err(sdk_err) => {
+                if matches!(
+                    sdk_err.as_service_error(),
+                    Some(PutItemError::ConditionalCheckFailedException(_))
+                ) {
+                    Ok(false)
+                } else {
+                    Err(sdk_err).context("control-plane claim_health_check_bucket failed")
+                }
+            }
+        }
     }
 }
 

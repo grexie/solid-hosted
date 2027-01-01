@@ -253,7 +253,14 @@ async fn maybe_handle_platform_route_with_ip_inner(
                 .unwrap_or(false);
             if wants_sse {
                 match resolve_caller_detailed(daemon, headers).await {
-                    CallerResolution::Authenticated(_) => {}
+                    CallerResolution::Authenticated(ctx) => {
+                        if is_webhook_only_token(&ctx) {
+                            return Some(json_resp(
+                                403,
+                                r#"{"error":"forbidden: ephemeral webhook token can only configure or clear health webhooks"}"#,
+                            ));
+                        }
+                    }
                     CallerResolution::InactiveTerminated => {
                         return Some(crate::oauth::unauthorized_inactive_mcp_response());
                     }
@@ -267,6 +274,12 @@ async fn maybe_handle_platform_route_with_ip_inner(
         if method == hyper::Method::POST {
             match resolve_caller_detailed(daemon, headers).await {
                 CallerResolution::Authenticated(ctx) => {
+                    if is_webhook_only_token(&ctx) {
+                        return Some(json_resp(
+                            403,
+                            r#"{"error":"forbidden: ephemeral webhook token can only configure or clear health webhooks"}"#,
+                        ));
+                    }
                     let (status, val) = handle_mcp_jsonrpc(daemon, &ctx, &body).await;
                     return Some(json_resp(status, &val.to_string()));
                 }
@@ -1968,6 +1981,17 @@ async fn maybe_handle_platform_route_with_ip_inner(
                     }
                 }
             }
+            crate::health_sidecar::notify_app_lifecycle(
+                daemon,
+                &rec,
+                "app.created",
+                serde_json::json!({
+                    "source": "console_api",
+                    "assigned_slot_id": rec.assigned_slot_id,
+                    "assigned_package_tier": rec.assigned_package_tier,
+                }),
+            )
+            .await;
             return Some(json_resp(
                 201,
                 &safe_app_json_with_status(daemon, &updated_org, rec, now_s).to_string(),
@@ -2077,9 +2101,24 @@ async fn maybe_handle_platform_route_with_ip_inner(
             }
         }
 
-        let ctx = match require_caller_or_401(daemon, headers).await {
-            Ok(c) => c,
-            Err(r) => return Some(r),
+        let is_webhook_mut_route = (sub == "health-webhook"
+            || sub == "health-webhooks"
+            || sub.starts_with("health-webhook/")
+            || sub.starts_with("health-webhooks/"))
+            && matches!(
+                method,
+                &hyper::Method::PUT | &hyper::Method::POST | &hyper::Method::DELETE
+            );
+        let ctx = if is_webhook_mut_route {
+            match require_webhook_caller_or_401(daemon, headers).await {
+                Ok(c) => c,
+                Err(r) => return Some(r),
+            }
+        } else {
+            match require_caller_or_401(daemon, headers).await {
+                Ok(c) => c,
+                Err(r) => return Some(r),
+            }
         };
         let Some(mut rec) = daemon.registry.get_tenant(app_id) else {
             return Some(json_resp(404, r#"{"error":"app not found"}"#));
@@ -2273,7 +2312,10 @@ async fn maybe_handle_platform_route_with_ip_inner(
                     },
                 );
             }
-            ("health-webhook", &hyper::Method::PUT) | ("health-webhook", &hyper::Method::POST) => {
+            ("health-webhook", &hyper::Method::PUT)
+            | ("health-webhook", &hyper::Method::POST)
+            | ("health-webhooks", &hyper::Method::PUT)
+            | ("health-webhooks", &hyper::Method::POST) => {
                 if !ctx.user.role.can_deploy_and_edit_apps() {
                     return Some(json_resp(
                         403,
@@ -2282,6 +2324,10 @@ async fn maybe_handle_platform_route_with_ip_inner(
                 }
                 #[derive(serde::Deserialize, Default)]
                 struct WebhookReq {
+                    #[serde(default)]
+                    webhook_id: Option<String>,
+                    #[serde(default)]
+                    name: Option<String>,
                     #[serde(default)]
                     url: Option<String>,
                     #[serde(default)]
@@ -2294,9 +2340,30 @@ async fn maybe_handle_platform_route_with_ip_inner(
                 let Ok(req) = serde_json::from_slice::<WebhookReq>(&body) else {
                     return Some(json_resp(400, r#"{"error":"invalid health webhook JSON"}"#));
                 };
-                if req.clear || req.url.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                    rec.health_webhook = None;
+                let saved_view = if req.clear
+                    || req.url.as_deref().map(str::trim).unwrap_or("").is_empty()
+                {
+                    let selector = req
+                        .webhook_id
+                        .as_deref()
+                        .or(req.name.as_deref())
+                        .or(req.url.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let _ = rec.remove_health_webhook(selector);
+                    None
                 } else {
+                    let clean_name = match crate::health_sidecar::validate_webhook_name(
+                        req.name.as_deref(),
+                    ) {
+                        Ok(n) => n,
+                        Err(msg) => {
+                            return Some(json_resp(
+                                400,
+                                &serde_json::json!({"error": msg}).to_string(),
+                            ))
+                        }
+                    };
                     let allow_lb = daemon
                         .allow_loopback_health_webhooks
                         .load(std::sync::atomic::Ordering::Relaxed);
@@ -2308,7 +2375,26 @@ async fn maybe_handle_platform_route_with_ip_inner(
                     )
                     .await
                     {
-                        Ok(cfg) => rec.health_webhook = Some(cfg),
+                        Ok(mut cfg) => {
+                            cfg.name = clean_name;
+                            if let Some(wid) = req
+                                .webhook_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                cfg.webhook_id = wid.to_string();
+                            }
+                            match rec.upsert_health_webhook(cfg) {
+                                Ok(saved) => Some(saved.public_view()),
+                                Err(msg) => {
+                                    return Some(json_resp(
+                                        400,
+                                        &serde_json::json!({"error": msg}).to_string(),
+                                    ))
+                                }
+                            }
+                        }
                         Err(msg) => {
                             return Some(json_resp(
                                 400,
@@ -2316,7 +2402,7 @@ async fn maybe_handle_platform_route_with_ip_inner(
                             ))
                         }
                     }
-                }
+                };
                 daemon.registry.upsert_tenant(rec.clone());
                 if let Some(store) = &daemon.control_store {
                     if let Err(e) = store.save_tenant(&rec).await {
@@ -2326,23 +2412,51 @@ async fn maybe_handle_platform_route_with_ip_inner(
                         ));
                     }
                 }
+                let views = rec.health_webhook_views();
                 return Some(json_resp(
                     200,
                     &serde_json::json!({
                         "app_id": app_id,
-                        "webhook": rec.health_webhook.as_ref().map(|w| w.public_view()),
+                        "webhook": saved_view.or_else(|| views.first().cloned()),
+                        "webhooks": views,
                     })
                     .to_string(),
                 ));
             }
-            ("health-webhook", &hyper::Method::DELETE) => {
+            (sub_del, &hyper::Method::DELETE)
+                if sub_del == "health-webhook"
+                    || sub_del == "health-webhooks"
+                    || sub_del.starts_with("health-webhook/")
+                    || sub_del.starts_with("health-webhooks/") =>
+            {
                 if !ctx.user.role.can_deploy_and_edit_apps() {
                     return Some(json_resp(
                         403,
                         r#"{"error":"Developer, Manager, or Owner role required"}"#,
                     ));
                 }
-                rec.health_webhook = None;
+                #[derive(serde::Deserialize, Default)]
+                struct DeleteWebhookReq {
+                    #[serde(default)]
+                    webhook_id: Option<String>,
+                    #[serde(default)]
+                    url: Option<String>,
+                    #[serde(default)]
+                    name: Option<String>,
+                }
+                let parsed = serde_json::from_slice::<DeleteWebhookReq>(&body).unwrap_or_default();
+                let path_sel = sub_del
+                    .strip_prefix("health-webhooks/")
+                    .or_else(|| sub_del.strip_prefix("health-webhook/"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains('/'));
+                let selector = path_sel
+                    .or_else(|| parsed.webhook_id.as_deref())
+                    .or_else(|| parsed.url.as_deref())
+                    .or_else(|| parsed.name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let removed = rec.remove_health_webhook(selector);
                 daemon.registry.upsert_tenant(rec.clone());
                 if let Some(store) = &daemon.control_store {
                     if let Err(e) = store.save_tenant(&rec).await {
@@ -2352,11 +2466,16 @@ async fn maybe_handle_platform_route_with_ip_inner(
                         ));
                     }
                 }
+                let views = rec.health_webhook_views();
+                let removed_views: Vec<_> = removed.iter().map(|w| w.public_view()).collect();
                 return Some(json_resp(
                     200,
                     &serde_json::json!({
                         "app_id": app_id,
-                        "webhook": serde_json::Value::Null,
+                        "removed_count": removed_views.len(),
+                        "removed": removed_views,
+                        "webhook": views.first(),
+                        "webhooks": views,
                     })
                     .to_string(),
                 ));
@@ -3221,16 +3340,32 @@ async fn maybe_handle_platform_route_with_ip_inner(
                         "name": stack.name,
                         "version": stack.version,
                         "status": overall,
-                        "health_webhook": stack.health_webhook.as_ref().map(|w| w.public_view()),
+                        "health_webhook": stack.health_webhook_views().into_iter().next(),
+                        "health_webhooks": stack.health_webhook_views(),
                         "services": services,
                     })
                     .to_string(),
                 ));
             }
         }
-        if let Some(stack_ref) = rest.strip_suffix("/health-webhook") {
-            if !stack_ref.is_empty() && !stack_ref.contains('/') {
-                let ctx = match require_caller_or_401(daemon, headers).await {
+        let stack_wh_match: Option<(&str, Option<&str>)> =
+            if let Some(sr) = rest.strip_suffix("/health-webhook") {
+                Some((sr, None))
+            } else if let Some(sr) = rest.strip_suffix("/health-webhooks") {
+                Some((sr, None))
+            } else if let Some((sr, wid)) = rest.split_once("/health-webhooks/") {
+                Some((sr, Some(wid)))
+            } else if let Some((sr, wid)) = rest.split_once("/health-webhook/") {
+                Some((sr, Some(wid)))
+            } else {
+                None
+            };
+        if let Some((stack_ref, path_wid)) = stack_wh_match {
+            if !stack_ref.is_empty()
+                && !stack_ref.contains('/')
+                && path_wid.map(|w| !w.is_empty() && !w.contains('/')).unwrap_or(true)
+            {
+                let ctx = match require_webhook_caller_or_401(daemon, headers).await {
                     Ok(c) => c,
                     Err(r) => return Some(r),
                 };
@@ -3248,11 +3383,48 @@ async fn maybe_handle_platform_route_with_ip_inner(
                 else {
                     return Some(json_resp(404, r#"{"error":"stack not found"}"#));
                 };
+                if let Some(bound) = ctx.bound_app_id.as_deref() {
+                    let expected = format!("stack:{}", stack.stack_id);
+                    if bound != expected {
+                        return Some(json_resp(
+                            403,
+                            r#"{"error":"forbidden: token is bound to a different app or stack"}"#,
+                        ));
+                    }
+                }
+                let mut saved_view = None;
+                let mut removed_views = Vec::new();
                 if method == hyper::Method::DELETE {
-                    stack.health_webhook = None;
-                } else if method == hyper::Method::PUT || method == hyper::Method::POST {
+                    #[derive(serde::Deserialize, Default)]
+                    struct DelReq {
+                        #[serde(default)]
+                        webhook_id: Option<String>,
+                        #[serde(default)]
+                        url: Option<String>,
+                        #[serde(default)]
+                        name: Option<String>,
+                    }
+                    let parsed = serde_json::from_slice::<DelReq>(&body).unwrap_or_default();
+                    let selector = path_wid
+                        .or_else(|| parsed.webhook_id.as_deref())
+                        .or_else(|| parsed.url.as_deref())
+                        .or_else(|| parsed.name.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    removed_views = stack
+                        .remove_health_webhook(selector)
+                        .iter()
+                        .map(|w| w.public_view())
+                        .collect();
+                } else if (method == hyper::Method::PUT || method == hyper::Method::POST)
+                    && path_wid.is_none()
+                {
                     #[derive(serde::Deserialize, Default)]
                     struct StackWebhookReq {
+                        #[serde(default)]
+                        webhook_id: Option<String>,
+                        #[serde(default)]
+                        name: Option<String>,
                         #[serde(default)]
                         url: Option<String>,
                         #[serde(default)]
@@ -3266,8 +3438,30 @@ async fn maybe_handle_platform_route_with_ip_inner(
                         return Some(json_resp(400, r#"{"error":"invalid health webhook JSON"}"#));
                     };
                     if req.clear || req.url.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                        stack.health_webhook = None;
+                        let selector = req
+                            .webhook_id
+                            .as_deref()
+                            .or(req.name.as_deref())
+                            .or(req.url.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        removed_views = stack
+                            .remove_health_webhook(selector)
+                            .iter()
+                            .map(|w| w.public_view())
+                            .collect();
                     } else {
+                        let clean_name = match crate::health_sidecar::validate_webhook_name(
+                            req.name.as_deref(),
+                        ) {
+                            Ok(n) => n,
+                            Err(msg) => {
+                                return Some(json_resp(
+                                    400,
+                                    &serde_json::json!({"error": msg}).to_string(),
+                                ))
+                            }
+                        };
                         let allow_lb = daemon
                             .allow_loopback_health_webhooks
                             .load(std::sync::atomic::Ordering::Relaxed);
@@ -3279,7 +3473,26 @@ async fn maybe_handle_platform_route_with_ip_inner(
                         )
                         .await
                         {
-                            Ok(cfg) => stack.health_webhook = Some(cfg),
+                            Ok(mut cfg) => {
+                                cfg.name = clean_name;
+                                if let Some(wid) = req
+                                    .webhook_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    cfg.webhook_id = wid.to_string();
+                                }
+                                match stack.upsert_health_webhook(cfg) {
+                                    Ok(saved) => saved_view = Some(saved.public_view()),
+                                    Err(msg) => {
+                                        return Some(json_resp(
+                                            400,
+                                            &serde_json::json!({"error": msg}).to_string(),
+                                        ))
+                                    }
+                                }
+                            }
                             Err(msg) => {
                                 return Some(json_resp(
                                     400,
@@ -3301,12 +3514,16 @@ async fn maybe_handle_platform_route_with_ip_inner(
                         ));
                     }
                 }
+                let views = stack.health_webhook_views();
                 return Some(json_resp(
                     200,
                     &serde_json::json!({
                         "stack_id": stack.stack_id,
                         "name": stack.name,
-                        "webhook": stack.health_webhook.as_ref().map(|w| w.public_view()),
+                        "webhook": saved_view.or_else(|| views.first().cloned()),
+                        "webhooks": views,
+                        "removed_count": removed_views.len(),
+                        "removed": removed_views,
                     })
                     .to_string(),
                 ));
@@ -3378,7 +3595,300 @@ async fn maybe_handle_platform_route_with_ip_inner(
         }
     }
 
+    // Organisation-wide multi-provider health & lifecycle webhooks:
+    // - `POST`/`PUT /api/org/health-webhook` or `/api/org/health-webhooks` (add or update a provider)
+    // - `DELETE /api/org/health-webhook` or `/api/org/health-webhooks` or `/api/org/health-webhooks/:webhook_id`
+    // Accepts normal org callers (Developer+) AND org-scoped ephemeral `webhooks:write` tokens.
+    let org_wh_path_wid: Option<Option<&str>> =
+        if path == "/api/org/health-webhook" || path == "/api/org/health-webhooks" {
+            Some(None)
+        } else if let Some(wid) = path
+            .strip_prefix("/api/org/health-webhooks/")
+            .or_else(|| path.strip_prefix("/api/org/health-webhook/"))
+            .filter(|w| !w.is_empty() && !w.contains('/'))
+        {
+            Some(Some(wid))
+        } else {
+            None
+        };
+    if let Some(path_wid) = org_wh_path_wid {
+        if matches!(
+            method,
+            &hyper::Method::PUT | &hyper::Method::POST | &hyper::Method::DELETE
+        ) {
+            let ctx = match require_webhook_caller_or_401(daemon, headers).await {
+                Ok(c) => c,
+                Err(r) => return Some(r),
+            };
+            if !ctx.user.role.can_deploy_and_edit_apps() {
+                return Some(json_resp(
+                    403,
+                    r#"{"error":"Developer, Manager, or Owner role required"}"#,
+                ));
+            }
+            if ctx.bound_app_id.is_some() {
+                return Some(json_resp(
+                    403,
+                    r#"{"error":"forbidden: single-app or single-stack scoped token cannot modify organisation-wide webhooks"}"#,
+                ));
+            }
+
+            enum OrgWhOp {
+                Upsert(solid_hosted_common::HealthWebhookConfig),
+                Remove(Option<String>),
+            }
+
+            let op = if method == hyper::Method::DELETE {
+                #[derive(serde::Deserialize, Default)]
+                struct DelReq {
+                    #[serde(default)]
+                    webhook_id: Option<String>,
+                    #[serde(default)]
+                    url: Option<String>,
+                    #[serde(default)]
+                    name: Option<String>,
+                }
+                let parsed = serde_json::from_slice::<DelReq>(&body).unwrap_or_default();
+                let sel = path_wid
+                    .or_else(|| parsed.webhook_id.as_deref())
+                    .or_else(|| parsed.url.as_deref())
+                    .or_else(|| parsed.name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                OrgWhOp::Remove(sel)
+            } else if path_wid.is_none() {
+                #[derive(serde::Deserialize, Default)]
+                struct OrgWebhookReq {
+                    #[serde(default)]
+                    webhook_id: Option<String>,
+                    #[serde(default)]
+                    name: Option<String>,
+                    #[serde(default)]
+                    url: Option<String>,
+                    #[serde(default)]
+                    headers: BTreeMap<String, String>,
+                    #[serde(default)]
+                    secret: Option<String>,
+                    #[serde(default)]
+                    clear: bool,
+                }
+                let Ok(req) = serde_json::from_slice::<OrgWebhookReq>(&body) else {
+                    return Some(json_resp(400, r#"{"error":"invalid health webhook JSON"}"#));
+                };
+                let raw_url = req.url.as_deref().map(str::trim).unwrap_or("");
+                if req.clear || raw_url.is_empty() {
+                    let sel = req
+                        .webhook_id
+                        .as_deref()
+                        .or(req.name.as_deref())
+                        .or(req.url.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    OrgWhOp::Remove(sel)
+                } else {
+                    let clean_name = match crate::health_sidecar::validate_webhook_name(
+                        req.name.as_deref(),
+                    ) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            return Some(json_resp(
+                                400,
+                                &serde_json::json!({"error": e}).to_string(),
+                            ));
+                        }
+                    };
+                    let allow_lb = daemon
+                        .allow_loopback_health_webhooks
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    match crate::health_sidecar::validate_health_webhook_config(
+                        raw_url,
+                        &req.headers,
+                        req.secret.as_deref(),
+                        allow_lb,
+                    )
+                    .await
+                    {
+                        Ok(mut cfg) => {
+                            cfg.name = clean_name;
+                            if let Some(wid) = req
+                                .webhook_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                cfg.webhook_id = wid.to_string();
+                            }
+                            OrgWhOp::Upsert(cfg)
+                        }
+                        Err(e) => {
+                            return Some(json_resp(
+                                400,
+                                &serde_json::json!({"error": e}).to_string(),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                return Some(json_resp(405, r#"{"error":"method not allowed"}"#));
+            };
+
+            let mut saved_view = None;
+            let mut removed_views = Vec::new();
+            let updated_org = if let Some(store) = &daemon.control_store {
+                let mut saved_out = None;
+                let mut removed_out = Vec::new();
+                let res = store
+                    .update_account_cas(&ctx.org.account_id, |acc| {
+                        match &op {
+                            OrgWhOp::Upsert(cfg) => {
+                                let saved = acc
+                                    .upsert_health_webhook(cfg.clone())
+                                    .map_err(|e| anyhow::anyhow!("validation:{e}"))?;
+                                saved_out = Some(saved.public_view());
+                            }
+                            OrgWhOp::Remove(sel) => {
+                                removed_out = acc
+                                    .remove_health_webhook(sel.as_deref())
+                                    .iter()
+                                    .map(|w| w.public_view())
+                                    .collect();
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await;
+                saved_view = saved_out;
+                removed_views = removed_out;
+                match res {
+                    Ok(Some(acc)) => acc,
+                    Ok(None) => return Some(json_resp(404, r#"{"error":"organisation not found"}"#)),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if let Some(val_err) = msg.strip_prefix("validation:") {
+                            return Some(json_resp(
+                                400,
+                                &serde_json::json!({"error": val_err}).to_string(),
+                            ));
+                        }
+                        tracing::error!("save org health webhook failed: {e:#}");
+                        return Some(json_resp(
+                            503,
+                            r#"{"error":"Temporary control-plane persistence error."}"#,
+                        ));
+                    }
+                }
+            } else {
+                let Some(mut acc) = daemon.accounts.get_account(&ctx.org.account_id) else {
+                    return Some(json_resp(404, r#"{"error":"organisation not found"}"#));
+                };
+                match op {
+                    OrgWhOp::Upsert(cfg) => match acc.upsert_health_webhook(cfg) {
+                        Ok(saved) => saved_view = Some(saved.public_view()),
+                        Err(e) => {
+                            return Some(json_resp(
+                                400,
+                                &serde_json::json!({"error": e}).to_string(),
+                            ));
+                        }
+                    },
+                    OrgWhOp::Remove(sel) => {
+                        removed_views = acc
+                            .remove_health_webhook(sel.as_deref())
+                            .iter()
+                            .map(|w| w.public_view())
+                            .collect();
+                    }
+                }
+                acc
+            };
+            let views = updated_org.health_webhook_views();
+            daemon.accounts.upsert_account(updated_org);
+            return Some(json_resp(
+                200,
+                &serde_json::json!({
+                    "org_id": ctx.org.account_id,
+                    "webhook": saved_view.or_else(|| views.first().cloned()),
+                    "webhooks": views,
+                    "removed_count": removed_views.len(),
+                    "removed": removed_views,
+                })
+                .to_string(),
+            ));
+        }
+    }
+
+    // Ephemeral webhook token revocation (self-revoke with the ephemeral Bearer token itself,
+    // or revoke by `token_id` as an authenticated org member).
+    if (path == "/api/webhooks/tokens/revoke" && method == hyper::Method::POST)
+        || (path == "/api/webhooks/tokens/current" && method == hyper::Method::DELETE)
+    {
+        let ctx = match require_webhook_caller_or_401(daemon, headers).await {
+            Ok(c) => c,
+            Err(r) => return Some(r),
+        };
+        #[derive(serde::Deserialize, Default)]
+        struct RevokeReq {
+            #[serde(default)]
+            token_id: Option<String>,
+        }
+        let parsed = serde_json::from_slice::<RevokeReq>(&body).unwrap_or_default();
+        let target_token_id = if is_webhook_only_token(&ctx) {
+            match ctx.token_id.clone() {
+                Some(tid) => tid,
+                None => return Some(json_resp(400, r#"{"error":"no active token to revoke"}"#)),
+            }
+        } else if let Some(tid) = parsed
+            .token_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tid.to_string()
+        } else {
+            return Some(json_resp(400, r#"{"error":"token_id is required"}"#));
+        };
+
+        let Some(revoked_rec) = daemon
+            .accounts
+            .revoke_mcp_token(&ctx.org.account_id, &target_token_id)
+        else {
+            return Some(json_resp(404, r#"{"error":"webhook token not found"}"#));
+        };
+        daemon.accounts.remove_mcp_token(&revoked_rec.token_sha256);
+        if let Some(store) = &daemon.control_store {
+            if let Err(e) = store.delete_mcp_token(&revoked_rec.token_sha256).await {
+                tracing::error!("delete_mcp_token during webhook token revoke failed: {e:#}");
+                return Some(json_resp(
+                    503,
+                    r#"{"error":"Temporary control-plane persistence error while revoking token."}"#,
+                ));
+            }
+        }
+        return Some(json_resp(
+            200,
+            &serde_json::json!({
+                "revoked": true,
+                "token_id": target_token_id
+            })
+            .to_string(),
+        ));
+    }
+
     None
+}
+
+pub const SCOPE_WEBHOOKS_WRITE: &str = "webhooks:write";
+
+/// Returns `true` when `ctx` was authenticated via a narrow ephemeral webhook token
+/// (`scopes == ["webhooks:write"]`). Such tokens are strictly isolated to health-webhook
+/// configuration/clearing endpoints and self-revocation.
+pub(crate) fn is_webhook_only_token(ctx: &AuthContext) -> bool {
+    match ctx.scopes.as_deref() {
+        Some(scopes) if !scopes.is_empty() => scopes.iter().all(|s| s == SCOPE_WEBHOOKS_WRITE),
+        _ => false,
+    }
 }
 
 /// Detailed authentication resolution distinguishing normal unauthenticated requests from
@@ -3390,6 +3900,28 @@ pub enum CallerResolution {
 }
 
 async fn require_caller_or_401(
+    daemon: &SolidDaemon,
+    headers: &hyper::HeaderMap,
+) -> Result<AuthContext, hyper::Response<Full<Bytes>>> {
+    match resolve_caller_detailed(daemon, headers).await {
+        CallerResolution::Authenticated(ctx) => {
+            if is_webhook_only_token(&ctx) {
+                return Err(json_resp(
+                    403,
+                    r#"{"error":"forbidden: ephemeral webhook token can only configure or clear health webhooks"}"#,
+                ));
+            }
+            Ok(ctx)
+        }
+        CallerResolution::InactiveTerminated => Err(json_resp(
+            401,
+            r#"{"error":"This connection was terminated after 3 months of inactivity. Please reconnect.","code":"connection_inactive_terminated"}"#,
+        )),
+        CallerResolution::Unauthenticated => Err(json_resp(401, r#"{"error":"unauthorised"}"#)),
+    }
+}
+
+async fn require_webhook_caller_or_401(
     daemon: &SolidDaemon,
     headers: &hyper::HeaderMap,
 ) -> Result<AuthContext, hyper::Response<Full<Bytes>>> {
@@ -3537,7 +4069,7 @@ pub async fn resolve_caller(
     headers: &hyper::HeaderMap,
 ) -> Option<AuthContext> {
     match resolve_caller_detailed(daemon, headers).await {
-        CallerResolution::Authenticated(ctx) => Some(ctx),
+        CallerResolution::Authenticated(ctx) if !is_webhook_only_token(&ctx) => Some(ctx),
         _ => None,
     }
 }

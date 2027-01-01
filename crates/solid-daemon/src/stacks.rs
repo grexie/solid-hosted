@@ -1205,6 +1205,10 @@ pub async fn commit_stack_tx(
                         health_webhook: existing_tenant
                             .as_ref()
                             .and_then(|t| t.health_webhook.clone()),
+                        health_webhooks: existing_tenant
+                            .as_ref()
+                            .map(|t| t.health_webhooks.clone())
+                            .unwrap_or_default(),
                         redirect_default_domain_to: existing_tenant
                             .as_ref()
                             .and_then(|t| t.redirect_default_domain_to.clone()),
@@ -1212,6 +1216,10 @@ pub async fn commit_stack_tx(
                             .as_ref()
                             .map(|t| t.expose_solid_hosted_header)
                             .unwrap_or(false),
+                        last_funds_alert_epoch_s: existing_tenant
+                            .as_ref()
+                            .map(|t| t.last_funds_alert_epoch_s)
+                            .unwrap_or(0),
                     };
 
                     new_tenants.push(tenant);
@@ -1247,6 +1255,10 @@ pub async fn commit_stack_tx(
                     created_at_epoch_s: created_at,
                     updated_at_epoch_s: now,
                     health_webhook: prev_stack.as_ref().and_then(|s| s.health_webhook.clone()),
+                    health_webhooks: prev_stack
+                        .as_ref()
+                        .map(|s| s.health_webhooks.clone())
+                        .unwrap_or_default(),
                 };
 
                 // 4b. PRE-ACTIVATION STACK HEALTH GATE:
@@ -1720,7 +1732,8 @@ pub fn stack_detail_json(stack: &StackRecord, daemon: &SolidDaemon) -> serde_jso
         "volumes": summary.volumes,
         "services": summary.services,
         "service_runtime": svc_envs,
-        "health_webhook": stack.health_webhook.as_ref().map(|w| w.public_view()),
+        "health_webhook": stack.health_webhook_views().into_iter().next(),
+        "health_webhooks": stack.health_webhook_views(),
         "created_at_epoch_s": stack.created_at_epoch_s,
         "updated_at_epoch_s": stack.updated_at_epoch_s,
     })

@@ -126,12 +126,13 @@ async fn hosted_bounded_queue_429_and_sibling_isolation() {
     )
     .unwrap();
 
-    // Noisy tenant A runs a slow loop (hits epoch timeout), saturating its bounded queue (depth 8).
+    // Noisy tenant A runs a slow loop (hits fuel limit), saturating its bounded queue.
+    // Give tenant A prepaid credits so monthly fuel limits don't trigger 503 mid-burst before 429.
     registry.upsert_tenant(TenantRecord {
         tenant_id: "noisy-a".into(),
         tier: SubscriptionTier::Starter,
         subscription_active: true,
-        prepaid_microcents: 0,
+        prepaid_microcents: 100_000_000,
         domains: vec!["a.solid.grexie.com".into()],
         active_release_sha256: None,
         debug_token: "tok-a".into(),

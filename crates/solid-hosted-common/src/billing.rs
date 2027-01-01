@@ -764,9 +764,57 @@ pub struct AccountRecord {
     /// Bounded recent audit trail for slot/billing/fallback/expiry mutations (zero secret values).
     #[serde(default)]
     pub audit_log: Vec<OrgAuditEvent>,
+    /// Legacy single organisation-wide HTTPS webhook (merged automatically with `health_webhooks`).
+    #[serde(default)]
+    pub health_webhook: Option<crate::HealthWebhookConfig>,
+    /// Multi-provider organisation-wide HTTPS webhooks receiving health alerts, deployment
+    /// activations, daily unconfigured/failing health digests, and app lifecycle events.
+    #[serde(default)]
+    pub health_webhooks: Vec<crate::HealthWebhookConfig>,
+    /// Epoch seconds when the last daily organisation health reminder (`org.health.daily_digest`)
+    /// was dispatched (used with atomic CAS across replicas to guarantee at most one per 24h).
+    #[serde(default)]
+    pub last_health_digest_epoch_s: u64,
 }
 
 impl AccountRecord {
+    /// Returns all configured organisation-wide webhooks (merging any legacy single `health_webhook`).
+    pub fn all_health_webhooks(&self) -> Vec<crate::HealthWebhookConfig> {
+        crate::merge_health_webhooks(&self.health_webhook, &self.health_webhooks)
+    }
+
+    /// Returns redacted public views of all configured organisation-wide webhooks.
+    pub fn health_webhook_views(&self) -> Vec<crate::HealthWebhookPublicView> {
+        self.all_health_webhooks()
+            .iter()
+            .map(crate::HealthWebhookConfig::public_view)
+            .collect()
+    }
+
+    /// Adds or updates a provider webhook on this organisation.
+    pub fn upsert_health_webhook(
+        &mut self,
+        cfg: crate::HealthWebhookConfig,
+    ) -> Result<crate::HealthWebhookConfig, String> {
+        crate::upsert_health_webhook_in_list(
+            &mut self.health_webhook,
+            &mut self.health_webhooks,
+            cfg,
+        )
+    }
+
+    /// Removes one matching webhook (by `webhook_id`, `url`, or `name`) or clears all when `None`.
+    pub fn remove_health_webhook(
+        &mut self,
+        selector: Option<&str>,
+    ) -> Vec<crate::HealthWebhookConfig> {
+        crate::remove_health_webhook_from_list(
+            &mut self.health_webhook,
+            &mut self.health_webhooks,
+            selector,
+        )
+    }
+
     pub fn record_audit(
         &mut self,
         actor_user_id: Option<String>,
@@ -1897,6 +1945,22 @@ impl AccountStore {
             .values()
             .filter(|t| {
                 t.user_id == user_id
+                    && !t.revoked
+                    && !t.is_inactive_expired(now_s)
+                    && (t.expires_at_epoch_s == 0 || now_s < t.expires_at_epoch_s)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn list_mcp_tokens_for_org(&self, org_id: &str) -> Vec<McpTokenRecord> {
+        let now_s = now_epoch_s();
+        self.mcp_tokens
+            .read()
+            .unwrap()
+            .values()
+            .filter(|t| {
+                t.account_id == org_id
                     && !t.revoked
                     && !t.is_inactive_expired(now_s)
                     && (t.expires_at_epoch_s == 0 || now_s < t.expires_at_epoch_s)

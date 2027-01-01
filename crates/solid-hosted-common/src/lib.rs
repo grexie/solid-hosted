@@ -351,10 +351,21 @@ pub struct HealthWebhookHeader {
     pub value_sealed: Option<bool>,
 }
 
+/// Maximum number of configured health/lifecycle webhooks per scope (org, app, or stack).
+pub const MAX_WEBHOOKS_PER_SCOPE: usize = 16;
+
 /// Configured webhook for live health state transitions (`app.health.issue` / `app.health.recovered`
-/// or `stack.health.*`) and new version activations (`deployment.activated` / `stack.deployment.activated`).
+/// or `stack.health.*`), new version activations (`deployment.activated` / `stack.deployment.activated`),
+/// daily org health reminders (`org.health.daily_digest`), and app lifecycle events.
+/// Multiple providers may be configured per organisation, app, or stack.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HealthWebhookConfig {
+    /// Stable unique identifier (e.g. `wh_a1b2c3d4e5f6`) used for updating or deleting a single provider.
+    #[serde(default)]
+    pub webhook_id: String,
+    /// Optional provider label (e.g. `"cursor-alerts"`, `"slack"`, `"pagerduty"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub url: String,
     #[serde(default)]
     pub headers: std::collections::BTreeMap<String, HealthWebhookHeader>,
@@ -367,17 +378,153 @@ pub struct HealthWebhookConfig {
 /// Redacted public view of `HealthWebhookConfig` (never returns secret or header values).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthWebhookPublicView {
+    pub webhook_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub url: String,
     pub header_names: Vec<String>,
     pub secret_set: bool,
 }
 
+pub fn generate_webhook_id() -> String {
+    let mut rnd = [0u8; 6];
+    let _ = getrandom::getrandom(&mut rnd);
+    format!("wh_{}", hex::encode(rnd))
+}
+
+fn ensure_webhook_id(wh: &mut HealthWebhookConfig) {
+    if wh.webhook_id.trim().is_empty() {
+        // Deterministic fallback ID for legacy records loaded before `webhook_id` existed.
+        use sha2::{Digest, Sha256};
+        let h = hex::encode(Sha256::digest(wh.url.as_bytes()));
+        wh.webhook_id = format!("wh_{}", &h[..12]);
+    }
+}
+
+/// Merges legacy single `health_webhook` with multi-provider `health_webhooks` without duplication.
+pub fn merge_health_webhooks(
+    legacy: &Option<HealthWebhookConfig>,
+    list: &[HealthWebhookConfig],
+) -> Vec<HealthWebhookConfig> {
+    let mut out: Vec<HealthWebhookConfig> = list
+        .iter()
+        .cloned()
+        .map(|mut w| {
+            ensure_webhook_id(&mut w);
+            w
+        })
+        .collect();
+    if let Some(mut leg) = legacy.clone() {
+        ensure_webhook_id(&mut leg);
+        if !out
+            .iter()
+            .any(|w| w.webhook_id == leg.webhook_id || w.url == leg.url)
+        {
+            out.insert(0, leg);
+        }
+    }
+    out
+}
+
+/// Migrates any legacy single webhook into `list`, then inserts or updates `cfg` by `webhook_id`
+/// (if specified) or by `url`. Returns the stored webhook with its assigned `webhook_id`.
+pub fn upsert_health_webhook_in_list(
+    legacy: &mut Option<HealthWebhookConfig>,
+    list: &mut Vec<HealthWebhookConfig>,
+    mut cfg: HealthWebhookConfig,
+) -> Result<HealthWebhookConfig, String> {
+    if let Some(mut leg) = legacy.take() {
+        ensure_webhook_id(&mut leg);
+        if !list
+            .iter()
+            .any(|w| w.webhook_id == leg.webhook_id || w.url == leg.url)
+        {
+            list.insert(0, leg);
+        }
+    }
+    for w in list.iter_mut() {
+        ensure_webhook_id(w);
+    }
+
+    let explicit_id = cfg.webhook_id.trim().to_string();
+    if !explicit_id.is_empty() {
+        if let Some(existing) = list.iter_mut().find(|w| w.webhook_id == explicit_id) {
+            cfg.webhook_id = explicit_id;
+            *existing = cfg.clone();
+            return Ok(cfg);
+        }
+        return Err(format!("webhook '{explicit_id}' not found"));
+    }
+
+    if let Some(existing) = list.iter_mut().find(|w| w.url == cfg.url) {
+        cfg.webhook_id = existing.webhook_id.clone();
+        if cfg.name.is_none() {
+            cfg.name = existing.name.clone();
+        }
+        *existing = cfg.clone();
+        return Ok(cfg);
+    }
+
+    if list.len() >= MAX_WEBHOOKS_PER_SCOPE {
+        return Err(format!(
+            "at most {MAX_WEBHOOKS_PER_SCOPE} webhooks may be configured on this scope"
+        ));
+    }
+    cfg.webhook_id = generate_webhook_id();
+    list.push(cfg.clone());
+    Ok(cfg)
+}
+
+/// Removes one matching webhook (by `webhook_id`, `url`, or `name`) or clears all webhooks
+/// when `selector` is `None`. Returns all removed webhook entries.
+pub fn remove_health_webhook_from_list(
+    legacy: &mut Option<HealthWebhookConfig>,
+    list: &mut Vec<HealthWebhookConfig>,
+    selector: Option<&str>,
+) -> Vec<HealthWebhookConfig> {
+    if let Some(mut leg) = legacy.take() {
+        ensure_webhook_id(&mut leg);
+        if !list
+            .iter()
+            .any(|w| w.webhook_id == leg.webhook_id || w.url == leg.url)
+        {
+            list.insert(0, leg);
+        }
+    }
+    for w in list.iter_mut() {
+        ensure_webhook_id(w);
+    }
+
+    let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+        return std::mem::take(list);
+    };
+    let mut removed = Vec::new();
+    let mut kept = Vec::with_capacity(list.len());
+    for w in list.drain(..) {
+        if w.webhook_id == sel || w.url == sel || w.name.as_deref() == Some(sel) {
+            removed.push(w);
+        } else {
+            kept.push(w);
+        }
+    }
+    *list = kept;
+    removed
+}
+
 impl HealthWebhookConfig {
     pub fn public_view(&self) -> HealthWebhookPublicView {
+        let mut copy = self.clone();
+        ensure_webhook_id(&mut copy);
         HealthWebhookPublicView {
-            url: self.url.clone(),
-            header_names: self.headers.keys().cloned().collect(),
-            secret_set: self.secret.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+            webhook_id: copy.webhook_id,
+            name: copy.name,
+            url: copy.url,
+            header_names: copy.headers.keys().cloned().collect(),
+            secret_set: copy
+                .secret
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false),
         }
     }
 }
@@ -476,9 +623,14 @@ pub struct TenantRecord {
     /// Latest health status reported by the app's free health sidecar.
     #[serde(default)]
     pub health_state: AppHealthState,
-    /// Optional HTTPS webhook receiving new-version activations & post-deployment live health changes.
+    /// Legacy single HTTPS webhook field (retained for backwards-compatible deserialisation;
+    /// merged automatically with `health_webhooks`).
     #[serde(default)]
     pub health_webhook: Option<HealthWebhookConfig>,
+    /// Multi-provider HTTPS webhooks receiving new-version activations, post-deployment live
+    /// health changes, and app lifecycle events.
+    #[serde(default)]
+    pub health_webhooks: Vec<HealthWebhookConfig>,
     /// When `Some(custom_domain)`, disables direct app routing on the default `*.grexie.dev` /
     /// `*.solid.grexie.com` subdomain and redirects (HTTP 308) all requests to `https://<custom_domain><path>`.
     #[serde(default)]
@@ -487,6 +639,10 @@ pub struct TenantRecord {
     /// Disabled (`false`) by default for clean white-label responses.
     #[serde(default)]
     pub expose_solid_hosted_header: bool,
+    /// Epoch seconds when the last `app.funds_exhausted` lifecycle webhook was dispatched
+    /// (rate-limited to avoid alert storms while an app is unavailable).
+    #[serde(default)]
+    pub last_funds_alert_epoch_s: u64,
 }
 
 impl Default for TenantRecord {
@@ -522,8 +678,10 @@ impl Default for TenantRecord {
             health_sidecar_sha256: None,
             health_state: AppHealthState::default(),
             health_webhook: None,
+            health_webhooks: Vec::new(),
             redirect_default_domain_to: None,
             expose_solid_hosted_header: false,
+            last_funds_alert_epoch_s: 0,
         }
     }
 }
@@ -546,6 +704,36 @@ pub fn is_custom_domain_hostname(host: &str) -> bool {
 }
 
 impl TenantRecord {
+    /// Returns all configured app webhooks (merging any legacy single `health_webhook`).
+    pub fn all_health_webhooks(&self) -> Vec<HealthWebhookConfig> {
+        merge_health_webhooks(&self.health_webhook, &self.health_webhooks)
+    }
+
+    /// Returns redacted public views of all configured app webhooks.
+    pub fn health_webhook_views(&self) -> Vec<HealthWebhookPublicView> {
+        self.all_health_webhooks()
+            .iter()
+            .map(HealthWebhookConfig::public_view)
+            .collect()
+    }
+
+    /// Adds or updates a provider webhook on this app.
+    pub fn upsert_health_webhook(
+        &mut self,
+        cfg: HealthWebhookConfig,
+    ) -> Result<HealthWebhookConfig, String> {
+        upsert_health_webhook_in_list(&mut self.health_webhook, &mut self.health_webhooks, cfg)
+    }
+
+    /// Removes one matching webhook (by `webhook_id`, `url`, or `name`) or clears all when `None`.
+    pub fn remove_health_webhook(&mut self, selector: Option<&str>) -> Vec<HealthWebhookConfig> {
+        remove_health_webhook_from_list(
+            &mut self.health_webhook,
+            &mut self.health_webhooks,
+            selector,
+        )
+    }
+
     /// Current `solid:db` data stored in megabytes (MiB = 1,048,576 bytes).
     pub fn db_storage_mb(&self) -> f64 {
         self.db_storage_bytes as f64 / BYTES_PER_MB as f64

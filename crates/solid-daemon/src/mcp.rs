@@ -240,7 +240,7 @@ async fn handle_mcp_jsonrpc_inner(
                 id,
                 serde_json::json!({
                     "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": { "tools": { "listChanged": false } },
+                    "capabilities": { "tools": { "listChanged": true } },
                     "serverInfo": { "name": "solid-hosted", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": format!(
                         "Authenticated as '{}' ({:?}) in organisation '{}'. New accounts include a free 40-day Starter trial (1 app slot on *.grexie.dev, no credit card required). Paid Starter ($10/yr), Pro ($30/yr) and Scale ($100/yr) package slots unlock custom domains and higher allowances.",
@@ -304,6 +304,9 @@ fn required_scope_for_tool(tool: &str, args: &serde_json::Value) -> Option<&'sta
         | "solid_hosted_assign_package"
         | "solid_hosted_unassign_package"
         | "solid_hosted_set_health_webhook"
+        | "solid_hosted_delete_health_webhook"
+        | "solid_hosted_create_webhook_token"
+        | "solid_hosted_revoke_webhook_token"
         | "solid_hosted_delete_app"
         | "solid_hosted_delete_stack" => Some("apps:write"),
         "solid_hosted_create_deploy_upload"
@@ -629,6 +632,17 @@ async fn execute_tool(
                     }
                 }
             }
+            crate::health_sidecar::notify_app_lifecycle(
+                daemon,
+                &rec,
+                "app.created",
+                serde_json::json!({
+                    "source": "mcp",
+                    "assigned_slot_id": rec.assigned_slot_id,
+                    "assigned_package_tier": rec.assigned_package_tier,
+                }),
+            )
+            .await;
             Ok(serde_json::json!({
                 "app_id": tenant_id,
                 "url": format!("https://{domain}"),
@@ -1304,10 +1318,20 @@ async fn execute_tool(
                     .registry
                     .get_tenant(app_id)
                     .ok_or_else(|| format!("app '{app_id}' not found"))?;
+                let org_webhooks = daemon
+                    .accounts
+                    .get_account(&ctx.org.account_id)
+                    .map(|acc| acc.health_webhook_views())
+                    .unwrap_or_default();
                 return Ok(serde_json::json!({
                     "app_id": app_id,
+                    "app_name": crate::health_sidecar::app_display_name(&rec),
+                    "domains": rec.domains,
+                    "urls": crate::health_sidecar::app_urls(&rec),
                     "release_sha256": rec.active_release_sha256,
                     "health": crate::health_sidecar::health_state_json(daemon, &rec),
+                    "org_health_webhook": org_webhooks.first(),
+                    "org_health_webhooks": org_webhooks,
                     "check_outcome": outcome,
                 }));
             }
@@ -1371,12 +1395,18 @@ async fn execute_tool(
                     "stack_name": stack.name,
                     "version": stack.version,
                     "status": overall,
-                    "health_webhook": stack.health_webhook.as_ref().map(|w| w.public_view()),
+                    "health_webhook": stack.health_webhook_views().into_iter().next(),
+                    "health_webhooks": stack.health_webhook_views(),
                     "services": services,
                 }));
             }
 
             // Org-wide health summary across all visible apps
+            let org_wh_views = daemon
+                .accounts
+                .get_account(&ctx.org.account_id)
+                .map(|a| a.health_webhook_views())
+                .unwrap_or_default();
             let apps: Vec<serde_json::Value> = daemon
                 .registry
                 .list_tenants()
@@ -1388,7 +1418,9 @@ async fn execute_tool(
                 .map(|t| {
                     serde_json::json!({
                         "app_id": t.tenant_id,
+                        "app_name": crate::health_sidecar::app_display_name(&t),
                         "domains": t.domains,
+                        "urls": crate::health_sidecar::app_urls(&t),
                         "stack_id": t.stack_id,
                         "stack_service": t.stack_service,
                         "release_sha256": t.active_release_sha256,
@@ -1398,42 +1430,148 @@ async fn execute_tool(
                 .collect();
             Ok(serde_json::json!({
                 "org_id": ctx.org.account_id,
+                "org_health_webhook": org_wh_views.first(),
+                "org_health_webhooks": org_wh_views,
                 "apps": apps,
             }))
         }
 
-        "solid_hosted_set_health_webhook" => {
+        "solid_hosted_set_health_webhook" | "solid_hosted_delete_health_webhook" => {
             if !ctx.user.role.can_deploy_and_edit_apps() {
                 return Err("forbidden: Developer, Manager, or Owner role required".into());
             }
-            let clear = args["clear"].as_bool().unwrap_or(false);
+            let is_delete_tool = tool == "solid_hosted_delete_health_webhook";
+            let action_delete = is_delete_tool
+                || args["clear"].as_bool().unwrap_or(false)
+                || args["action"]
+                    .as_str()
+                    .map(|a| a.eq_ignore_ascii_case("delete") || a.eq_ignore_ascii_case("remove"))
+                    .unwrap_or(false);
+            let target_org = args["org"].as_bool().unwrap_or(false)
+                || args["scope"]
+                    .as_str()
+                    .map(|s| s.eq_ignore_ascii_case("org"))
+                    .unwrap_or(false);
             let raw_url = args["url"].as_str().map(str::trim).unwrap_or("");
-            let mut headers_map = BTreeMap::new();
-            if let Some(obj) = args["headers"].as_object() {
-                for (k, v) in obj {
-                    let s = v
-                        .as_str()
-                        .ok_or_else(|| format!("webhook header '{k}' value must be a string"))?;
-                    headers_map.insert(k.clone(), s.to_string());
-                }
+            let req_webhook_id = args["webhook_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let req_name = args["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let delete_all = args["all"].as_bool().unwrap_or(false);
+
+            enum McpWhOp {
+                Upsert(solid_hosted_common::HealthWebhookConfig),
+                Remove(Option<String>),
             }
-            let secret = args["secret"].as_str();
-            let allow_lb = daemon
-                .allow_loopback_health_webhooks
-                .load(std::sync::atomic::Ordering::Relaxed);
-            let new_cfg = if clear || raw_url.is_empty() {
-                None
+
+            let op = if action_delete || raw_url.is_empty() {
+                let selector = req_webhook_id
+                    .or_else(|| (!raw_url.is_empty()).then_some(raw_url))
+                    .or(req_name)
+                    .map(str::to_string);
+                if is_delete_tool && selector.is_none() && !delete_all {
+                    return Err(
+                        "provide 'webhook_id', 'url', or 'name' to delete a specific webhook, or pass 'all': true to remove all webhooks on this scope"
+                            .into(),
+                    );
+                }
+                McpWhOp::Remove(selector)
             } else {
-                Some(
-                    crate::health_sidecar::validate_health_webhook_config(
-                        raw_url,
-                        &headers_map,
-                        secret,
-                        allow_lb,
-                    )
-                    .await?,
+                let clean_name = crate::health_sidecar::validate_webhook_name(req_name)?;
+                let mut headers_map = BTreeMap::new();
+                if let Some(obj) = args["headers"].as_object() {
+                    for (k, v) in obj {
+                        let s = v.as_str().ok_or_else(|| {
+                            format!("webhook header '{k}' value must be a string")
+                        })?;
+                        headers_map.insert(k.clone(), s.to_string());
+                    }
+                }
+                let secret = args["secret"].as_str();
+                let allow_lb = daemon
+                    .allow_loopback_health_webhooks
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let mut cfg = crate::health_sidecar::validate_health_webhook_config(
+                    raw_url,
+                    &headers_map,
+                    secret,
+                    allow_lb,
                 )
+                .await?;
+                cfg.name = clean_name;
+                if let Some(wid) = req_webhook_id {
+                    cfg.webhook_id = wid.to_string();
+                }
+                McpWhOp::Upsert(cfg)
             };
+
+            if target_org {
+                if ctx.bound_app_id.is_some() {
+                    return Err("forbidden: single-app connection cannot configure organisation-wide webhooks".into());
+                }
+                let mut saved_view = None;
+                let mut removed_views = Vec::new();
+                let updated_org = if let Some(store) = &daemon.control_store {
+                    let mut saved_out = None;
+                    let mut removed_out = Vec::new();
+                    let acc = store
+                        .update_account_cas(&ctx.org.account_id, |acc| {
+                            match &op {
+                                McpWhOp::Upsert(cfg) => {
+                                    let saved = acc
+                                        .upsert_health_webhook(cfg.clone())
+                                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                                    saved_out = Some(saved.public_view());
+                                }
+                                McpWhOp::Remove(sel) => {
+                                    removed_out = acc
+                                        .remove_health_webhook(sel.as_deref())
+                                        .iter()
+                                        .map(|w| w.public_view())
+                                        .collect();
+                                }
+                            }
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .ok_or("organisation not found")?;
+                    saved_view = saved_out;
+                    removed_views = removed_out;
+                    acc
+                } else {
+                    let mut acc = daemon
+                        .accounts
+                        .get_account(&ctx.org.account_id)
+                        .ok_or("organisation not found")?;
+                    match op {
+                        McpWhOp::Upsert(cfg) => {
+                            saved_view = Some(acc.upsert_health_webhook(cfg)?.public_view());
+                        }
+                        McpWhOp::Remove(sel) => {
+                            removed_views = acc
+                                .remove_health_webhook(sel.as_deref())
+                                .iter()
+                                .map(|w| w.public_view())
+                                .collect();
+                        }
+                    }
+                    acc
+                };
+                let views = updated_org.health_webhook_views();
+                daemon.accounts.upsert_account(updated_org);
+                return Ok(serde_json::json!({
+                    "org_id": ctx.org.account_id,
+                    "webhook": saved_view.or_else(|| views.first().cloned()),
+                    "webhooks": views,
+                    "removed_count": removed_views.len(),
+                    "removed": removed_views,
+                }));
+            }
 
             if let Some(stack_ref) = args["stack_id"]
                 .as_str()
@@ -1447,16 +1585,33 @@ async fn execute_tool(
                     .filter(|s| s.org_id == ctx.org.account_id)
                     .or_else(|| daemon.stacks.find_by_org_and_name(&ctx.org.account_id, stack_ref))
                     .ok_or_else(|| format!("stack '{stack_ref}' not found"))?;
-                stack.health_webhook = new_cfg;
+                let mut saved_view = None;
+                let mut removed_views = Vec::new();
+                match op {
+                    McpWhOp::Upsert(cfg) => {
+                        saved_view = Some(stack.upsert_health_webhook(cfg)?.public_view());
+                    }
+                    McpWhOp::Remove(sel) => {
+                        removed_views = stack
+                            .remove_health_webhook(sel.as_deref())
+                            .iter()
+                            .map(|w| w.public_view())
+                            .collect();
+                    }
+                }
                 stack.updated_at_epoch_s = now_epoch_s();
                 daemon.stacks.upsert_stack(stack.clone());
                 if let Some(store) = &daemon.control_store {
                     store.save_stack(&stack).await.map_err(|e| e.to_string())?;
                 }
+                let views = stack.health_webhook_views();
                 return Ok(serde_json::json!({
                     "stack_id": stack.stack_id,
                     "stack_name": stack.name,
-                    "webhook": stack.health_webhook.as_ref().map(|w| w.public_view()),
+                    "webhook": saved_view.or_else(|| views.first().cloned()),
+                    "webhooks": views,
+                    "removed_count": removed_views.len(),
+                    "removed": removed_views,
                 }));
             }
 
@@ -1464,23 +1619,205 @@ async fn execute_tool(
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or("provide either 'app_id' or 'stack_id'/'stack_name'")?;
+                .ok_or("provide 'org': true, 'app_id', or 'stack_id'/'stack_name'")?;
             ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
             let mut rec = daemon
                 .registry
                 .get_tenant(app_id)
                 .ok_or_else(|| format!("app '{app_id}' not found"))?;
-            rec.health_webhook = new_cfg;
+            let mut saved_view = None;
+            let mut removed_views = Vec::new();
+            match op {
+                McpWhOp::Upsert(cfg) => {
+                    saved_view = Some(rec.upsert_health_webhook(cfg)?.public_view());
+                }
+                McpWhOp::Remove(sel) => {
+                    removed_views = rec
+                        .remove_health_webhook(sel.as_deref())
+                        .iter()
+                        .map(|w| w.public_view())
+                        .collect();
+                }
+            }
             daemon.registry.upsert_tenant(rec.clone());
             if let Some(store) = &daemon.control_store {
                 store.save_tenant(&rec).await.map_err(|e| e.to_string())?;
             }
+            let views = rec.health_webhook_views();
             Ok(serde_json::json!({
                 "app_id": app_id,
-                "webhook": rec.health_webhook.as_ref().map(|w| w.public_view()),
+                "webhook": saved_view.or_else(|| views.first().cloned()),
+                "webhooks": views,
+                "removed_count": removed_views.len(),
+                "removed": removed_views,
             }))
         }
 
+        "solid_hosted_create_webhook_token" => {
+            if !ctx.user.role.can_deploy_and_edit_apps() {
+                return Err("Forbidden: Developer, Manager, or Owner role required.".into());
+            }
+            let ttl_seconds = args
+                .get("ttl_seconds")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(900)
+                .clamp(60, 900);
+            let req_app_id = args
+                .get("app_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let req_stack_id = args
+                .get("stack_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if req_app_id.is_some() && req_stack_id.is_some() {
+                return Err("Pass either 'app_id' or 'stack_id', not both.".into());
+            }
+
+            let bound_target: Option<String> = if let Some(aid) = req_app_id {
+                let rec = daemon
+                    .registry
+                    .get_tenant(aid)
+                    .ok_or_else(|| format!("App '{aid}' not found"))?;
+                if rec.owner_account_id.as_deref() != Some(ctx.org.account_id.as_str()) {
+                    return Err("Forbidden: app belongs to another organisation.".into());
+                }
+                ctx.can_access_app(aid)?;
+                Some(aid.to_string())
+            } else if let Some(sid) = req_stack_id {
+                if ctx.bound_app_id.is_some() {
+                    return Err(
+                        "Forbidden: this connection is bound to a single app and cannot target a stack."
+                            .into(),
+                    );
+                }
+                let stack = daemon
+                    .stacks
+                    .get_stack(sid)
+                    .filter(|s| s.org_id == ctx.org.account_id)
+                    .or_else(|| daemon.stacks.find_by_org_and_name(&ctx.org.account_id, sid))
+                    .ok_or_else(|| format!("Stack '{sid}' not found"))?;
+                Some(format!("stack:{}", stack.stack_id))
+            } else {
+                // Inherit any single-app binding from a trial-scoped caller; otherwise org-wide webhook scope.
+                ctx.bound_app_id.clone()
+            };
+
+            let raw_token = format!("sh_wh_{}", crate::passkey::PasskeyAuth::random_hex(32));
+            let token_sha256 = crate::passkey::PasskeyAuth::sha256_hex(&raw_token);
+            let token_id = format!("tok_wh_{}", crate::passkey::PasskeyAuth::random_hex(8));
+            let expires_at = now_s.saturating_add(ttl_seconds);
+            let token_rec = solid_hosted_common::McpTokenRecord {
+                token_id: token_id.clone(),
+                token_sha256: token_sha256.clone(),
+                account_id: ctx.org.account_id.clone(),
+                user_id: ctx.user.user_id.clone(),
+                name: format!("ephemeral-webhook-{}", &token_id[7..15]),
+                scopes: vec![crate::api::SCOPE_WEBHOOKS_WRITE.to_string()],
+                created_at_epoch_s: now_s,
+                revoked: false,
+                auth_epoch: ctx.user.auth_epoch,
+                expires_at_epoch_s: expires_at,
+                last_used_at: Some(now_s as i64),
+                trial_scoped: ctx.trial_scoped,
+                client_name: Some("ephemeral-webhook-key".to_string()),
+                bound_client_id: None,
+                bound_app_id: bound_target.clone(),
+            };
+            if let Some(store) = &daemon.control_store {
+                store
+                    .save_mcp_token(&token_rec)
+                    .await
+                    .map_err(|e| format!("Failed to persist ephemeral webhook key: {e:#}"))?;
+            }
+            daemon.accounts.upsert_mcp_token(token_rec);
+
+            let base_url = crate::oauth::public_base_url();
+            let bound_stack_id = bound_target
+                .as_deref()
+                .and_then(|b| b.strip_prefix("stack:"))
+                .map(str::to_string);
+            let bound_app_id_out = if bound_stack_id.is_some() {
+                None
+            } else {
+                bound_target
+            };
+            Ok(serde_json::json!({
+                "token_id": token_id,
+                "token": raw_token,
+                "token_type": "Bearer",
+                "org_id": ctx.org.account_id,
+                "scopes": [crate::api::SCOPE_WEBHOOKS_WRITE],
+                "ttl_seconds": ttl_seconds,
+                "expires_at_epoch_s": expires_at,
+                "bound_app_id": bound_app_id_out,
+                "bound_stack_id": bound_stack_id,
+                "endpoints": {
+                    "add_org_webhook": format!("POST {base_url}/api/org/health-webhooks"),
+                    "set_org_webhook": format!("PUT {base_url}/api/org/health-webhook"),
+                    "delete_org_webhook": format!("DELETE {base_url}/api/org/health-webhooks/{{webhook_id}}"),
+                    "clear_org_webhooks": format!("DELETE {base_url}/api/org/health-webhook"),
+                    "add_app_webhook": format!("POST {base_url}/api/apps/{{app_id}}/health-webhooks"),
+                    "set_app_webhook": format!("PUT {base_url}/api/apps/{{app_id}}/health-webhook"),
+                    "delete_app_webhook": format!("DELETE {base_url}/api/apps/{{app_id}}/health-webhooks/{{webhook_id}}"),
+                    "clear_app_webhooks": format!("DELETE {base_url}/api/apps/{{app_id}}/health-webhook"),
+                    "add_stack_webhook": format!("POST {base_url}/api/stacks/{{stack_id}}/health-webhooks"),
+                    "set_stack_webhook": format!("PUT {base_url}/api/stacks/{{stack_id}}/health-webhook"),
+                    "delete_stack_webhook": format!("DELETE {base_url}/api/stacks/{{stack_id}}/health-webhooks/{{webhook_id}}"),
+                    "clear_stack_webhooks": format!("DELETE {base_url}/api/stacks/{{stack_id}}/health-webhook"),
+                    "revoke_self": format!("POST {base_url}/api/webhooks/tokens/revoke"),
+                },
+                "revoke_tool": "solid_hosted_revoke_webhook_token",
+                "note": "Strictly scoped to setting or clearing health webhooks in this organisation only. Revoke immediately when finished via solid_hosted_revoke_webhook_token or POST /api/webhooks/tokens/revoke."
+            }))
+        }
+        "solid_hosted_revoke_webhook_token" => {
+            if !ctx.user.role.can_deploy_and_edit_apps() {
+                return Err("Forbidden: Developer, Manager, or Owner role required.".into());
+            }
+            let token_id = args["token_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("missing token_id")?;
+            // Ensure this tool only revokes ephemeral webhook tokens belonging to this org!
+            let matching = daemon
+                .accounts
+                .list_mcp_tokens_for_org(&ctx.org.account_id)
+                .into_iter()
+                .find(|t| t.token_id == token_id);
+            let Some(tok) = matching else {
+                return Err(format!("Webhook token '{token_id}' not found in your organisation."));
+            };
+            if !tok
+                .scopes
+                .iter()
+                .all(|s| s == crate::api::SCOPE_WEBHOOKS_WRITE)
+                || tok.scopes.is_empty()
+            {
+                return Err(
+                    "Forbidden: solid_hosted_revoke_webhook_token can only revoke ephemeral webhook tokens."
+                        .into(),
+                );
+            }
+            let revoked = daemon
+                .accounts
+                .revoke_mcp_token(&ctx.org.account_id, token_id)
+                .ok_or_else(|| format!("Webhook token '{token_id}' not found"))?;
+            daemon.accounts.remove_mcp_token(&revoked.token_sha256);
+            if let Some(store) = &daemon.control_store {
+                store
+                    .delete_mcp_token(&revoked.token_sha256)
+                    .await
+                    .map_err(|e| format!("Failed to revoke token in control store: {e:#}"))?;
+            }
+            Ok(serde_json::json!({
+                "revoked": true,
+                "token_id": token_id
+            }))
+        }
         "solid_hosted_delete_stack" => {
             if !ctx.user.role.can_deploy_and_edit_apps() {
                 return Err("forbidden: Developer, Manager, or Owner role required".into());
@@ -1915,21 +2252,77 @@ fn tool_definitions() -> serde_json::Value {
         },
         {
             "name": "solid_hosted_set_health_webhook",
-            "description": "Configure or clear an HTTPS webhook (with arbitrary custom headers such as Authorization / X-API-Key and optional HMAC signing secret) for an app or stack. Webhooks fire ONLY when a new version activates live or when a live app transitions into/out of an unhealthy state after deployment — never for unhealthy candidates during deployment. Stack apps deliver one aggregated webhook for the entire stack.",
+            "description": "Add or update an HTTPS webhook provider (up to 16 providers per scope, with optional human-readable `name`, arbitrary custom write-only headers such as Authorization / X-API-Key, and optional HMAC signing secret) for the entire organisation (`org: true`), a standalone app (`app_id`), or a stack (`stack_id`/`stack_name`). Adding a new URL appends another provider without removing existing providers; passing an existing `webhook_id` or `url` updates that provider in place. Use `solid_hosted_delete_health_webhook` (or `action: \"delete\"`) to remove a specific provider.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "app_id": { "type": "string", "description": "Standalone app ID (omit if targeting a stack)" },
-                    "stack_id": { "type": "string", "description": "Stack ID for a single stack-wide webhook" },
-                    "stack_name": { "type": "string", "description": "Stack name for a single stack-wide webhook" },
-                    "url": { "type": "string", "description": "Target HTTPS webhook URL (omit or pass clear: true to remove)" },
+                    "org": { "type": "boolean", "default": false, "description": "Set true to add/update a provider webhook on the entire organisation (receives health, deploy, daily digest & lifecycle events for every app and stack)." },
+                    "app_id": { "type": "string", "description": "Standalone app ID (omit if targeting org or stack)" },
+                    "stack_id": { "type": "string", "description": "Stack ID for a stack-wide provider webhook" },
+                    "stack_name": { "type": "string", "description": "Stack name for a stack-wide provider webhook" },
+                    "webhook_id": { "type": "string", "description": "Optional existing webhook_id to update or delete a specific provider" },
+                    "name": { "type": "string", "description": "Optional human-readable provider label (e.g. 'cursor-alerts', 'slack', 'pagerduty')" },
+                    "url": { "type": "string", "description": "Target HTTPS webhook URL" },
                     "headers": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "Custom HTTP headers to send with every webhook POST (stored write-only and encrypted at rest)"
+                        "description": "Custom HTTP headers to send with every webhook POST (stored write-only and encrypted at rest; never readable again)"
                     },
                     "secret": { "type": "string", "description": "Optional HMAC-SHA256 signing secret for X-Solid-Health-Signature" },
-                    "clear": { "type": "boolean", "default": false }
+                    "action": { "type": "string", "enum": ["upsert", "delete"], "default": "upsert" },
+                    "clear": { "type": "boolean", "default": false, "description": "Legacy shortcut: remove matching webhook_id/url/name, or clear all webhooks on this scope if omitted" }
+                }
+            }
+        },
+        {
+            "name": "solid_hosted_delete_health_webhook",
+            "description": "Delete a specific webhook provider (by `webhook_id`, `url`, or `name`) — or all webhooks when `all: true` — from the organisation (`org: true`), an app (`app_id`), or a stack (`stack_id`/`stack_name`), leaving other configured providers untouched.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "org": { "type": "boolean", "default": false, "description": "Set true to delete from organisation-wide webhooks" },
+                    "app_id": { "type": "string", "description": "App ID to delete a webhook from" },
+                    "stack_id": { "type": "string", "description": "Stack ID to delete a webhook from" },
+                    "stack_name": { "type": "string", "description": "Stack name to delete a webhook from" },
+                    "webhook_id": { "type": "string", "description": "Specific webhook_id (e.g. wh_...) to delete" },
+                    "url": { "type": "string", "description": "Specific webhook URL to delete" },
+                    "name": { "type": "string", "description": "Specific provider label to delete" },
+                    "all": { "type": "boolean", "default": false, "description": "Set true to remove every webhook on this scope" }
+                }
+            }
+        },
+        {
+            "name": "solid_hosted_create_webhook_token",
+            "description": "Mint a short-lived ephemeral Bearer API key (default 15 minutes / 900s, max 900s) strictly scoped to setting or clearing health webhooks (`PUT`/`DELETE /api/org/health-webhook`, `/api/apps/:id/health-webhook`, and `/api/stacks/:id/health-webhook`) for this organisation only. Ideal when a local shell script needs to register webhooks using secrets from environment variables without those secrets ever passing through chat or MCP arguments. Revoke immediately when finished via `solid_hosted_revoke_webhook_token` or `POST /api/webhooks/tokens/revoke`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ttl_seconds": {
+                        "type": "integer",
+                        "minimum": 60,
+                        "maximum": 900,
+                        "default": 900,
+                        "description": "Token lifetime in seconds (60-900; defaults to 900 = 15 minutes)."
+                    },
+                    "app_id": {
+                        "type": "string",
+                        "description": "Optional: restrict this ephemeral token to a single app in your organisation."
+                    },
+                    "stack_id": {
+                        "type": "string",
+                        "description": "Optional: restrict this ephemeral token to a single stack in your organisation."
+                    }
+                }
+            }
+        },
+        {
+            "name": "solid_hosted_revoke_webhook_token",
+            "description": "Immediately revoke an ephemeral webhook API key minted by `solid_hosted_create_webhook_token`.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["token_id"],
+                "properties": {
+                    "token_id": { "type": "string", "description": "The token_id returned by solid_hosted_create_webhook_token." }
                 }
             }
         },

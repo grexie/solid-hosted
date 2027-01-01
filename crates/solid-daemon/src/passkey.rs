@@ -661,6 +661,7 @@ impl PasskeyAuth {
                 trial_granted: false,
                 signup_at_epoch_s: now_s,
                 audit_log: Vec::new(),
+                ..AccountRecord::default()
             };
             let user = OrgUser {
                 user_id,

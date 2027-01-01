@@ -78,8 +78,11 @@ Every new account automatically includes **one free Starter slot for 40 days fro
 | `solid_hosted_deploy_solid` | `developer` | Deploy a `.solid` artefact via inline `solid_base64`, `solid_url`, or `create_upload_url: true`. Gated by the app's health sidecar (if attached) with automatic rollback on failure. |
 | `solid_hosted_deploy_health_sidecar` | `developer` | Deploy or update a **free** health sidecar (`.solid` component, 10M gas/call, mounts target app at `http://sidecar/`) via `solid_base64`, `solid_url`, or `create_upload_url: true`. |
 | `solid_hosted_delete_health_sidecar` | `developer` | Remove the optional health sidecar from an app. |
-| `solid_hosted_get_app_health` | `viewer` | Query live health sidecar status (`healthy` / `issue` / `unknown` / `none`), cadence, last probe detail, rollback info, and webhook config for an `app_id`, `stack_id`, or the whole org (pass `run_check: true` as Developer+ for an immediate free probe). |
-| `solid_hosted_set_health_webhook` | `developer` | Configure or clear an HTTPS webhook (including arbitrary custom headers such as `Authorization` / `X-API-Key` and optional HMAC secret) on an `app_id` or `stack_id`. |
+| `solid_hosted_get_app_health` | `viewer` | Query live health sidecar status (`healthy` / `issue` / `unknown` / `none`), cadence, last probe detail, rollback info, `app_name`, `urls`, and redacted webhook provider lists (`webhooks`, `org_health_webhooks`, showing `webhook_id`, `name`, `url`, `header_names`, and `secret_set`) for an `app_id`, `stack_id`, or the whole org (pass `run_check: true` as Developer+ for an immediate free probe). |
+| `solid_hosted_set_health_webhook` | `developer` | Add or update an HTTPS webhook provider (up to 16 providers per scope, with optional `name`, write-only custom headers, and optional HMAC secret) on an entire organisation (`org: true`), a single app (`app_id`), or a stack (`stack_id`). Adding a new URL appends another provider without overwriting existing ones. |
+| `solid_hosted_delete_health_webhook` | `developer` | Delete a specific webhook provider (by `webhook_id`, `url`, or `name`) — or all webhooks (`all: true`) — from an organisation (`org: true`), an app (`app_id`), or a stack (`stack_id`), leaving other configured providers untouched. |
+| `solid_hosted_create_webhook_token` | `developer` | Mint a short-lived ephemeral Bearer API key (`sh_wh_...`, default 15 minutes / `900s`, max `900s`) strictly scoped to `webhooks:write` for this organisation only — ideal for registering webhooks with secret headers from local shell environment variables without those secrets ever passing through chat or MCP arguments. |
+| `solid_hosted_revoke_webhook_token` | `developer` | Immediately revoke an ephemeral webhook API key minted by `solid_hosted_create_webhook_token` by `token_id`. |
 | `solid_hosted_set_app_env` | `developer` | Set/delete **public** (`secret: false`) or **write-only secret** (`secret: true`) app env vars (overrides org env vars). |
 | `solid_hosted_set_org_env` | `manager` | Set/delete **public** or **write-only secret** org-level env vars inherited by all org apps. |
 | `solid_hosted_mount_storage` | `developer` | Mount a **Bring-Your-Own S3-compatible bucket** (AWS S3, R2, MinIO, B2, Spaces) as a writable VFS (`solid-storage`). |
@@ -134,16 +137,65 @@ Any standalone app or stack service can be assigned an optional **free** health 
 - **100% Free & Strictly Isolated:** Zero subscription cost and zero fuel/egress/DB billing deductions (both the sidecar and its probe calls to the app are free). Each sidecar invocation is capped at **10M gas (fuel)**, **16 MiB memory**, and **5s timeout**, and mounts **only** the target app at **`http://sidecar/`** (all other hosts, HTTPS, raw TCP, and metadata IPs are strictly denied).
 - **Sidecar Contract:** Solid invokes HTTP sidecars with `GET /health` (headers `X-Solid-Health-Trigger`, `X-Solid-App-Id`, `X-Solid-Release-Sha256`, `X-Solid-Attempt`; env `SOLID_SIDECAR_URL=http://sidecar/`). Return HTTP `2xx` for **Healthy** (or non-`2xx` / JSON `{"healthy":false,"detail":"..."}` for **Issue**). CLI sidecars are also supported (exit 0 = Healthy).
 - **Deployment Gating & Atomic Rollback:** When a sidecar is deployed for an app, new releases never reach public traffic until the sidecar returns healthy. Solid probes the staged candidate release immediately and retries up to **12 times with automatic backoff** (capped at 15s). If all retries fail, the deployment — including the **entire stack** if the app belongs to a stack — is **rolled back automatically** to the previous version.
-- **Steady-State Monitoring Cadence by Tier:**
+- **Steady-State Monitoring Cadence by Tier (Cluster-Distributed & Strictly Deduplicated):**
   - **Starter / Trial Starter:** once per hour (`3600s`)
   - **Pro / Base (legacy):** once per minute (`60s`)
   - **Scale:** every `15s`
-- **Webhooks (with Custom Headers & Optional HMAC Signing):** Configure via Console, REST (`/api/apps/:id/health-webhook` or `/api/stacks/:id/health-webhook`), or MCP `solid_hosted_set_health_webhook` (supports arbitrary write-only custom HTTP headers such as `Authorization` or `X-API-Key`, encrypted at rest with AES-256-GCM, plus optional `X-Solid-Health-Signature`).
-  - Webhooks are **never** called for unhealthy candidates during deployment.
-  - Webhooks fire **only** when:
-    1. A new version activates live (`deployment.activated` / `stack.deployment.activated`), or
-    2. A live app transitions into or recovers from an unhealthy state after deployment (`app.health.issue` / `app.health.recovered` / `stack.health.issue` / `stack.health.recovered`).
-  - **Stack aggregation:** Apps inside a stack always deliver **one single webhook for the entire stack**.
+  - Health checks are automatically Rendezvous-sharded across all live ECS cluster nodes and guarded by an atomic per-app DynamoDB lease so load spreads across the cluster while **strictly one** check executes per app per interval (zero duplication even during rolling deploys or Spot scaling).
+- **Webhooks (Multiple Providers per Organisation, App & Stack, with Write-Only Custom Headers & Optional HMAC Signing):**
+  - Configure up to **16 independent webhook providers** per organisation, per app, and per stack (e.g. an AI alert routine + Slack + PagerDuty + Discord) via Console, REST (`/api/org/health-webhooks`, `/api/apps/:id/health-webhooks`, `/api/stacks/:id/health-webhooks`, or singular `/health-webhook`), or MCP (`solid_hosted_set_health_webhook` to add/update, `solid_hosted_delete_health_webhook` to remove a specific provider by `webhook_id`, `url`, or `name`).
+  - **Write-only headers:** Custom HTTP headers (e.g. `Authorization: Bearer ...`, `X-API-Key`) and the optional HMAC secret (`X-Solid-Health-Signature`) are encrypted at rest with AES-256-GCM and **never returned in plaintext** — `solid_hosted_get_app_health` returns only `webhook_id`, `name`, `url`, `header_names`, and `secret_set: true`.
+  - **Organisation-wide webhooks (`POST /api/org/health-webhooks` / `PUT /api/org/health-webhook` or `org: true`):** Every configured org provider receives events for all standalone apps and stacks in the organisation (deduplicated by URL with any per-app/per-stack webhook). Every event payload includes `org_id`, `org_name`, `app_id`, `app_name`, `domains`, and `urls` (`["https://..."]`).
+  - **Supported Events:**
+    - **Deployments:** `deployment.activated`, `stack.deployment.activated` (never fired for failed/rolled-back candidates during deployment).
+    - **Live Health Transitions:** `app.health.issue`, `app.health.recovered`, `stack.health.issue`, `stack.health.recovered` (apps in a stack always deliver **one aggregated webhook for the entire stack**).
+    - **Daily Organisation Health Reminder:** `org.health.daily_digest` (delivered once per 24 hours to the org webhook whenever at least one app in the organisation has no health sidecar configured or is currently failing, listing `failing_apps` and `unconfigured_apps` with `app_id`, `app_name`, `domains`, and `urls`; silent when all apps are configured and healthy).
+    - **App Lifecycle Events:** `app.created`, `app.package_changed` (slot assigned/unassigned), `app.funds_exhausted` (rate-limited to at most once per 6 hours per app when billing funds or package quota are exhausted), and `app.deleted`.
+
+### Configuring Webhooks Without Passing Secrets Through Chat (Ephemeral Webhook Key)
+
+When a webhook requires a secret header stored in a local environment variable (e.g. `$WEBHOOK_SECRET`) that must **never** appear in chat or MCP tool arguments:
+
+1. **Mint a 15-minute `webhooks:write` key via MCP** (`solid_hosted_create_webhook_token`) and save the result directly to a private temporary file (`chmod 600`), optionally narrowing to a single `app_id` or `stack_id`. The key can **only** set or clear health webhooks in this organisation and self-revoke (all other REST routes and `/mcp` return `403`).
+2. **Register the webhook from your shell** reading the secret straight from the environment:
+
+```bash
+# Add (or update by URL/webhook_id) an organisation-wide webhook provider
+curl -fsS -X POST "https://solid.grexie.com/api/org/health-webhooks" \
+  -H "Authorization: Bearer ${SOLID_WEBHOOK_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -nc --arg name "health-alerts" --arg url "$WEBHOOK_URL" --arg auth "Bearer ${WEBHOOK_SECRET}" \
+        '{name: $name, url: $url, headers: {Authorization: $auth}}')"
+
+# Add (or update) a per-app webhook provider (repeat with a different URL for additional providers)
+curl -fsS -X POST "https://solid.grexie.com/api/apps/${APP_ID}/health-webhooks" \
+  -H "Authorization: Bearer ${SOLID_WEBHOOK_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -nc --arg name "slack" --arg url "$WEBHOOK_URL" --arg auth "Bearer ${WEBHOOK_SECRET}" \
+        '{name: $name, url: $url, headers: {Authorization: $auth}}')"
+
+# Add (or update) a per-stack webhook provider
+curl -fsS -X POST "https://solid.grexie.com/api/stacks/${STACK_ID}/health-webhooks" \
+  -H "Authorization: Bearer ${SOLID_WEBHOOK_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -nc --arg name "pagerduty" --arg url "$WEBHOOK_URL" --arg auth "Bearer ${WEBHOOK_SECRET}" \
+        '{name: $name, url: $url, headers: {Authorization: $auth}}')"
+
+# Delete one specific provider by webhook_id (returned above) without affecting other providers:
+curl -fsS -X DELETE "https://solid.grexie.com/api/org/health-webhooks/${WEBHOOK_ID}" \
+  -H "Authorization: Bearer ${SOLID_WEBHOOK_TOKEN}"
+```
+
+(`PUT /api/org/health-webhook`, `PUT /api/apps/${APP_ID}/health-webhook`, and `PUT /api/stacks/${STACK_ID}/health-webhook` are accepted as aliases; `DELETE` without a `:webhook_id` or body clears all webhooks on that scope.)
+
+3. **Immediately revoke the ephemeral key when finished** (or call MCP `solid_hosted_revoke_webhook_token` with `token_id`):
+
+```bash
+curl -fsS -X POST "https://solid.grexie.com/api/webhooks/tokens/revoke" \
+  -H "Authorization: Bearer ${SOLID_WEBHOOK_TOKEN}"
+```
+
+4. **Verify without leaking values:** Call `solid_hosted_get_app_health` — confirm `webhook.header_names` (or `org_health_webhook.header_names`) includes `"Authorization"`.
 
 ---
 

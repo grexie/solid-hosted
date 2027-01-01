@@ -61,6 +61,10 @@ const MAX_HEALTH_DETAIL_CHARS: usize = 512;
 const MAX_WEBHOOK_HEADERS: usize = 16;
 const MAX_WEBHOOK_HEADER_VALUE_BYTES: usize = 4096;
 const PERIODIC_UNCHANGED_PERSIST_SECS: u64 = 300;
+/// Daily reminder cadence for org-wide unconfigured/failing health digests (24 hours).
+pub const ORG_HEALTH_DIGEST_INTERVAL_SECS: u64 = 86_400;
+/// Cooldown between `app.funds_exhausted` lifecycle webhooks for the same app (6 hours).
+pub const FUNDS_ALERT_COOLDOWN_SECS: u64 = 6 * 3_600;
 
 /// S3 release subdirectory ID for a tenant's health sidecar (`tenants/<id>/releases/sidecar-<sha>/`).
 pub fn sidecar_release_key(sha256: &str) -> String {
@@ -912,15 +916,128 @@ pub fn effective_health_interval_secs(daemon: &SolidDaemon, rec: &TenantRecord) 
     health_check_interval_secs_for_tier(slot_tier)
 }
 
+/// Selects the single owning cluster replica for `(shard_key, time_bucket)` using
+/// Highest-Random-Weight (Rendezvous) SHA-256 hashing.
+///
+/// Properties:
+/// - **Even cluster distribution:** Apps and stacks spread evenly across all live replicas
+///   rather than piling onto a single node.
+/// - **Cross-node rotation over time:** Varying `time_bucket` (`now_s / interval`) rotates
+///   ownership across replicas on consecutive cadence windows even for a single app.
+/// - **Minimal reshuffling on scale/Spot events:** Joining or draining a node only reassigns
+///   `~1/N` of shards.
+pub fn select_health_owner_replica<'a>(
+    replicas: &'a [String],
+    shard_key: &str,
+    time_bucket: u64,
+) -> Option<&'a str> {
+    let mut best: Option<([u8; 32], &'a str)> = None;
+    for rid in replicas {
+        let mut h = Sha256::new();
+        h.update(b"solid-health-shard:v1:");
+        h.update(shard_key.as_bytes());
+        h.update(b":");
+        h.update(time_bucket.to_be_bytes());
+        h.update(b":");
+        h.update(rid.as_bytes());
+        let digest: [u8; 32] = h.finalize().into();
+        match best {
+            None => best = Some((digest, rid.as_str())),
+            Some((best_digest, best_rid)) => {
+                if digest > best_digest || (digest == best_digest && rid.as_str() > best_rid) {
+                    best = Some((digest, rid.as_str()));
+                }
+            }
+        }
+    }
+    best.map(|(_, rid)| rid)
+}
+
+/// Atomically claims the cluster-wide health check lease for `(lease_key, time_bucket)` so
+/// **strictly at most one** node executes a health check per app per interval across the entire
+/// cluster — even during rolling deploys, autoscaling, or split-brain peer views.
+async fn try_claim_health_check_slot(
+    daemon: &SolidDaemon,
+    lease_key: &str,
+    time_bucket: u64,
+    now_s: u64,
+    interval_secs: u64,
+) -> bool {
+    if let Some(store) = &daemon.control_store {
+        match store
+            .claim_health_check_bucket(
+                lease_key,
+                time_bucket,
+                now_s,
+                interval_secs,
+                &daemon.replica_id,
+            )
+            .await
+        {
+            Ok(claimed) => return claimed,
+            Err(e) => {
+                tracing::warn!(
+                    lease_key,
+                    "cluster health check lease claim failed; skipping to avoid duplicate probes: {e:#}"
+                );
+                return false;
+            }
+        }
+    }
+
+    let min_gap = interval_secs.saturating_sub(3).max(1);
+    let min_prev_ts = now_s.saturating_sub(min_gap);
+    let mut map = daemon.local_health_leases.lock().unwrap();
+    if let Some(&(prev_bucket, prev_ts)) = map.get(lease_key) {
+        if prev_bucket >= time_bucket || prev_ts > min_prev_ts {
+            return false;
+        }
+    }
+    map.insert(lease_key.to_string(), (time_bucket, now_s));
+    true
+}
+
 /// Executes one sweep of the periodic health sidecar monitor across all live apps with sidecars.
+/// - **Distributed across the cluster (no single-node bottleneck, zero duplicates):**
+///   1. Rendezvous-hashes each standalone app (`app:<id>`) or whole stack (`stack:<id>`) across
+///      all live ECS replicas so every replica shares health-check load evenly and rotates over
+///      consecutive cadence windows.
+///   2. Atomically claims a per-app DynamoDB lease (`HEALTH_LEASE#app:<id>`) before running the
+///      sidecar so **strictly one** health check runs per app per interval across the entire
+///      cluster, even during rolling updates, autoscaling, or brief clock skew.
 /// - Respects per-tier cadence: Starter/Trial = 1/hr (3600s), Pro = 1/min (60s), Scale = 15s.
 /// - Persists immediately on any status transition (and at most every 5 min when unchanged so
 ///   DynamoDB RCU stays near zero on Scale apps).
-/// - Groups apps belonging to the same stack so a stack delivers **one aggregated webhook**.
+/// - Groups apps belonging to the same stack onto the same owning replica so a stack delivers
+///   **one aggregated webhook**.
 pub async fn run_periodic_health_checks_once(daemon: &SolidDaemon, now_s: u64) -> usize {
+    if daemon.is_draining() {
+        return 0;
+    }
+
+    let replicas = daemon.cluster_replicas();
     let tenants = daemon.registry.list_tenants();
     let mut checked = 0usize;
     let mut stack_transitions: HashMap<String, Vec<String>> = HashMap::new();
+
+    // Compute per-stack minimum cadence so every service in a stack shares the exact same
+    // shard owner within a sweep (preserving single aggregated stack webhook delivery).
+    let mut stack_min_intervals: HashMap<String, u64> = HashMap::new();
+    for rec in &tenants {
+        if rec.health_sidecar_sha256.is_none()
+            || rec.active_release_sha256.is_none()
+            || !rec.subscription_active
+        {
+            continue;
+        }
+        if let Some(ref sid) = rec.stack_id {
+            let iv = effective_health_interval_secs(daemon, rec).max(1);
+            stack_min_intervals
+                .entry(sid.clone())
+                .and_modify(|cur| *cur = (*cur).min(iv))
+                .or_insert(iv);
+        }
+    }
 
     for rec in tenants {
         let Some(sidecar_sha) = rec.health_sidecar_sha256.clone() else {
@@ -932,10 +1049,32 @@ pub async fn run_periodic_health_checks_once(daemon: &SolidDaemon, now_s: u64) -
         if !rec.subscription_active {
             continue;
         }
-        let interval = effective_health_interval_secs(daemon, &rec);
+        let interval = effective_health_interval_secs(daemon, &rec).max(1);
+
+        // 1. Cluster sharding: only the Rendezvous-selected owner replica handles this shard.
+        let (shard_key, shard_bucket) = if let Some(ref sid) = rec.stack_id {
+            let siv = stack_min_intervals.get(sid).copied().unwrap_or(interval);
+            (format!("stack:{sid}"), now_s / siv)
+        } else {
+            (format!("app:{}", rec.tenant_id), now_s / interval)
+        };
+        if select_health_owner_replica(&replicas, &shard_key, shard_bucket)
+            != Some(daemon.replica_id.as_str())
+        {
+            continue;
+        }
+
+        // 2. Fast local cadence check before touching any distributed lease.
         if rec.health_state.last_checked_at_epoch_s > 0
             && now_s.saturating_sub(rec.health_state.last_checked_at_epoch_s) < interval
         {
+            continue;
+        }
+
+        // 3. Atomic cluster-wide deduplication lease: strictly one check per app per interval!
+        let app_bucket = now_s / interval;
+        let lease_key = format!("app:{}", rec.tenant_id);
+        if !try_claim_health_check_slot(daemon, &lease_key, app_bucket, now_s, interval).await {
             continue;
         }
 
@@ -967,22 +1106,33 @@ pub async fn run_periodic_health_checks_once(daemon: &SolidDaemon, now_s: u64) -
         if latest.active_release_sha256.as_deref() != Some(active_sha.as_str()) {
             continue;
         }
-        let prev_status = latest.health_state.status;
+        let mut prev_status = latest.health_state.status;
         let prev_checked = latest.health_state.last_checked_at_epoch_s;
         apply_outcome_to_state(&mut latest.health_state, &active_sha, &outcome, now_s);
         daemon.registry.upsert_tenant(latest.clone());
 
-        let status_changed = prev_status != latest.health_state.status;
+        let mut status_changed = prev_status != latest.health_state.status;
         let persist_periodic = now_s.saturating_sub(prev_checked) >= PERIODIC_UNCHANGED_PERSIST_SECS;
         if (status_changed || persist_periodic) && daemon.control_store.is_some() {
             if let Some(store) = &daemon.control_store {
+                // On a status transition, strongly-read DynamoDB once to deduplicate webhooks if
+                // a sibling replica already persisted the same transition during membership churn.
+                if status_changed {
+                    if let Ok(Some(db_rec)) = store.load_tenant_consistent(&latest.tenant_id).await {
+                        if db_rec.active_release_sha256.as_deref() == Some(active_sha.as_str()) {
+                            prev_status = db_rec.health_state.status;
+                            status_changed = prev_status != latest.health_state.status;
+                        }
+                    }
+                }
                 if let Err(e) = store.save_tenant(&latest).await {
                     tracing::warn!(tenant = %latest.tenant_id, "failed to persist periodic health state: {e:#}");
                 }
             }
         }
 
-        if should_notify_live_transition(prev_status, latest.health_state.status) {
+        if status_changed && should_notify_live_transition(prev_status, latest.health_state.status)
+        {
             if let Some(stack_id) = latest.stack_id.clone() {
                 stack_transitions
                     .entry(stack_id)
@@ -1001,7 +1151,184 @@ pub async fn run_periodic_health_checks_once(daemon: &SolidDaemon, now_s: u64) -
         }
     }
 
+    // Dispatch any due 24-hour organisation health digests (unconfigured/failing apps).
+    let _ = maybe_send_org_daily_health_digests(daemon, now_s).await;
+
     checked
+}
+
+/// Dispatches a daily (`24h`) organisation-wide reminder (`org.health.daily_digest`) to each
+/// organisation with an org-wide `health_webhook` configured whenever at least one app in that
+/// organisation either has no health sidecar configured (`unconfigured_apps`) or is currently
+/// failing (`failing_apps`).
+///
+/// Uses atomic DynamoDB CAS on `AccountRecord.last_health_digest_epoch_s` so multiple ECS
+/// replicas racing at the 24-hour boundary never deliver duplicate daily digests.
+pub async fn maybe_send_org_daily_health_digests(daemon: &SolidDaemon, now_s: u64) -> usize {
+    if daemon.is_draining() {
+        return 0;
+    }
+    let replicas = daemon.cluster_replicas();
+    let day_bucket = now_s / ORG_HEALTH_DIGEST_INTERVAL_SECS;
+    let accounts = daemon.accounts.list_accounts();
+    let mut sent = 0usize;
+
+    for org in accounts {
+        let webhooks = org.all_health_webhooks();
+        if webhooks.is_empty() {
+            continue;
+        }
+        if select_health_owner_replica(&replicas, &format!("org-digest:{}", org.account_id), day_bucket)
+            != Some(daemon.replica_id.as_str())
+        {
+            continue;
+        }
+        if org.last_health_digest_epoch_s > 0
+            && now_s.saturating_sub(org.last_health_digest_epoch_s)
+                < ORG_HEALTH_DIGEST_INTERVAL_SECS
+        {
+            continue;
+        }
+
+        let mut org_apps: Vec<TenantRecord> = daemon
+            .registry
+            .list_tenants()
+            .into_iter()
+            .filter(|t| t.owner_account_id.as_deref() == Some(org.account_id.as_str()))
+            .collect();
+        org_apps.sort_by(|a, b| a.tenant_id.cmp(&b.tenant_id));
+
+        let mut failing_apps = Vec::new();
+        let mut unconfigured_apps = Vec::new();
+        let mut healthy_count = 0usize;
+        let mut unknown_count = 0usize;
+
+        for app in &org_apps {
+            if app.health_sidecar_sha256.is_none() {
+                unconfigured_apps.push(serde_json::json!({
+                    "app_id": app.tenant_id,
+                    "app_name": app_display_name(app),
+                    "domains": app.domains,
+                    "urls": app_urls(app),
+                    "release_sha256": app.active_release_sha256,
+                    "stack_id": app.stack_id,
+                    "status": "none",
+                }));
+            } else {
+                match app.health_state.status {
+                    AppHealthStatus::Issue => {
+                        failing_apps.push(serde_json::json!({
+                            "app_id": app.tenant_id,
+                            "app_name": app_display_name(app),
+                            "domains": app.domains,
+                            "urls": app_urls(app),
+                            "release_sha256": app.active_release_sha256,
+                            "stack_id": app.stack_id,
+                            "status": "issue",
+                            "detail": app.health_state.detail,
+                            "consecutive_failures": app.health_state.consecutive_failures,
+                            "last_checked_at_epoch_s": app.health_state.last_checked_at_epoch_s,
+                            "last_http_status": app.health_state.last_http_status,
+                        }));
+                    }
+                    AppHealthStatus::Healthy => healthy_count += 1,
+                    AppHealthStatus::Unknown => unknown_count += 1,
+                }
+            }
+        }
+
+        // Stay silent when every app in the organisation is configured and healthy.
+        if failing_apps.is_empty() && unconfigured_apps.is_empty() {
+            continue;
+        }
+
+        // Atomically claim the 24-hour digest slot before delivering so sibling ECS replicas
+        // cannot emit duplicate reminders.
+        let claimed = if let Some(store) = &daemon.control_store {
+            match store
+                .update_account_cas(&org.account_id, |acc| {
+                    if acc.all_health_webhooks().is_empty() {
+                        anyhow::bail!("webhook_removed");
+                    }
+                    if acc.last_health_digest_epoch_s > 0
+                        && now_s.saturating_sub(acc.last_health_digest_epoch_s)
+                            < ORG_HEALTH_DIGEST_INTERVAL_SECS
+                    {
+                        anyhow::bail!("digest_already_sent");
+                    }
+                    acc.last_health_digest_epoch_s = now_s;
+                    Ok(())
+                })
+                .await
+            {
+                Ok(Some(updated)) => {
+                    daemon.accounts.upsert_account(updated);
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            match daemon.accounts.get_account(&org.account_id) {
+                Some(mut latest)
+                    if !latest.all_health_webhooks().is_empty()
+                        && (latest.last_health_digest_epoch_s == 0
+                            || now_s.saturating_sub(latest.last_health_digest_epoch_s)
+                                >= ORG_HEALTH_DIGEST_INTERVAL_SECS) =>
+                {
+                    latest.last_health_digest_epoch_s = now_s;
+                    daemon.accounts.upsert_account(latest);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !claimed {
+            continue;
+        }
+
+        let payload = serde_json::json!({
+            "event": "org.health.daily_digest",
+            "timestamp_epoch_s": now_s,
+            "org_id": org.account_id,
+            "org_name": org.handle,
+            "total_apps": org_apps.len(),
+            "healthy_count": healthy_count,
+            "unknown_count": unknown_count,
+            "failing_count": failing_apps.len(),
+            "unconfigured_count": unconfigured_apps.len(),
+            "failing_apps": failing_apps,
+            "unconfigured_apps": unconfigured_apps,
+        });
+
+        let mut any_delivered = false;
+        for wh in &webhooks {
+            match deliver_health_webhook(
+                daemon,
+                wh,
+                "org.health.daily_digest",
+                ("X-Solid-Org-Id", &org.account_id),
+                &payload,
+            )
+            .await
+            {
+                Ok(_) => {
+                    any_delivered = true;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        org_id = %org.account_id,
+                        url = %wh.url,
+                        "failed to deliver org.health.daily_digest webhook: {e:#}"
+                    );
+                }
+            }
+        }
+        if any_delivered {
+            sent += 1;
+        }
+    }
+
+    sent
 }
 
 // ============================================================================
@@ -1117,11 +1444,24 @@ pub async fn validate_health_webhook_config(
     }
 
     Ok(HealthWebhookConfig {
+        webhook_id: String::new(),
+        name: None,
         url: url.to_string(),
         headers: clean_headers,
         secret: clean_secret,
         secret_sealed: Some(false),
     })
+}
+
+/// Validates an optional human-readable webhook provider label (`<= 64` printable chars).
+pub fn validate_webhook_name(raw: Option<&str>) -> std::result::Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > 64 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("webhook name must be 1..=64 printable characters".into());
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn sign_webhook_payload(secret: &str, timestamp: u64, body: &[u8]) -> String {
@@ -1287,6 +1627,72 @@ pub async fn deliver_health_webhook(
 
 /// Fires the standalone-app `deployment.activated` webhook when a new version goes live.
 /// Skipped for stack apps (stacks deliver ONE aggregated webhook for the entire stack).
+/// Derives a clean human-readable app name from `rec` (e.g. `app_grexie-website_48fb1...` -> `grexie-website`).
+pub fn app_display_name(rec: &TenantRecord) -> String {
+    if let Some(svc) = rec.stack_service.as_deref().filter(|s| !s.is_empty()) {
+        return svc.to_string();
+    }
+    if let Some(rest) = rec.tenant_id.strip_prefix("app_") {
+        if let Some((slug, suffix)) = rest.rsplit_once('_') {
+            if !slug.is_empty() && suffix.len() >= 6 && suffix.chars().all(|c| c.is_ascii_hexdigit()) {
+                return slug.to_string();
+            }
+        }
+        if !rest.is_empty() {
+            return rest.to_string();
+        }
+    }
+    rec.tenant_id.clone()
+}
+
+/// Returns canonical `https://<domain>` URLs for all configured domains on an app.
+pub fn app_urls(rec: &TenantRecord) -> Vec<String> {
+    rec.domains
+        .iter()
+        .map(|d| format!("https://{}", d.trim()))
+        .collect()
+}
+
+fn org_info_for_owner(
+    daemon: &SolidDaemon,
+    org_id: Option<&str>,
+) -> (Option<String>, Option<String>, Vec<HealthWebhookConfig>) {
+    let Some(oid) = org_id else {
+        return (None, None, Vec::new());
+    };
+    match daemon.accounts.get_account(oid) {
+        Some(acc) => (
+            Some(acc.account_id.clone()),
+            Some(acc.handle.clone()),
+            acc.all_health_webhooks(),
+        ),
+        None => (Some(oid.to_string()), None, Vec::new()),
+    }
+}
+
+/// Collects deduplicated webhook targets for a standalone app: all app-level provider webhooks
+/// plus all owning organisation-wide provider webhooks (deduplicated by URL).
+fn collect_standalone_webhooks(
+    daemon: &SolidDaemon,
+    rec: &TenantRecord,
+) -> (Option<String>, Option<String>, Vec<HealthWebhookConfig>) {
+    let (org_id, org_name, org_whs) =
+        org_info_for_owner(daemon, rec.owner_account_id.as_deref());
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for wh in rec.all_health_webhooks() {
+        if seen.insert(wh.url.clone()) {
+            out.push(wh);
+        }
+    }
+    for wh in org_whs {
+        if seen.insert(wh.url.clone()) {
+            out.push(wh);
+        }
+    }
+    (org_id, org_name, out)
+}
+
 pub async fn notify_standalone_app_deployed(
     daemon: &SolidDaemon,
     rec: &TenantRecord,
@@ -1296,57 +1702,72 @@ pub async fn notify_standalone_app_deployed(
     if rec.stack_id.is_some() {
         return;
     }
-    let Some(wh) = rec.health_webhook.clone() else {
+    let (org_id, org_name, webhooks) = collect_standalone_webhooks(daemon, rec);
+    if webhooks.is_empty() {
         return;
-    };
+    }
     let payload = serde_json::json!({
         "event": "deployment.activated",
         "timestamp_epoch_s": now_epoch_s(),
+        "org_id": org_id,
+        "org_name": org_name,
         "app_id": rec.tenant_id,
+        "app_name": app_display_name(rec),
         "domains": rec.domains,
+        "urls": app_urls(rec),
         "release_sha256": new_sha,
         "previous_release_sha256": previous_sha,
         "health_sidecar_deployed": rec.health_sidecar_sha256.is_some(),
         "health": health_state_json(daemon, rec),
     });
-    if let Err(e) = deliver_health_webhook(
-        daemon,
-        &wh,
-        "deployment.activated",
-        ("X-Solid-App-Id", &rec.tenant_id),
-        &payload,
-    )
-    .await
-    {
-        tracing::warn!(
-            tenant = %rec.tenant_id,
-            url = %wh.url,
-            "failed to deliver deployment.activated webhook: {e:#}"
-        );
+    for wh in webhooks {
+        if let Err(e) = deliver_health_webhook(
+            daemon,
+            &wh,
+            "deployment.activated",
+            ("X-Solid-App-Id", &rec.tenant_id),
+            &payload,
+        )
+        .await
+        {
+            tracing::warn!(
+                tenant = %rec.tenant_id,
+                url = %wh.url,
+                "failed to deliver deployment.activated webhook: {e:#}"
+            );
+        }
     }
 }
 
-/// Collects deduplicated stack webhook targets (stack-level `health_webhook` first, falling back
-/// to any service-level `health_webhook` so a stack always delivers ONE webhook per endpoint).
+/// Collects deduplicated stack webhook targets (all stack-level webhooks, any service-level
+/// webhooks, and all owning organisation-wide webhooks, so a stack delivers ONE aggregated
+/// webhook per distinct provider endpoint).
 fn collect_stack_webhooks(
+    daemon: &SolidDaemon,
     stack: &StackRecord,
     tenants: &[TenantRecord],
-) -> Vec<HealthWebhookConfig> {
+) -> (Option<String>, Option<String>, Vec<HealthWebhookConfig>) {
+    let (org_id, org_name, org_whs) = org_info_for_owner(daemon, Some(&stack.org_id));
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    if let Some(wh) = &stack.health_webhook {
+    for wh in stack.all_health_webhooks() {
         if seen.insert(wh.url.clone()) {
-            out.push(wh.clone());
+            out.push(wh);
         }
     }
     for t in tenants {
-        if let Some(wh) = &t.health_webhook {
+        for wh in t.all_health_webhooks() {
             if seen.insert(wh.url.clone()) {
-                out.push(wh.clone());
+                out.push(wh);
             }
         }
     }
-    out
+    for wh in org_whs {
+        if seen.insert(wh.url.clone()) {
+            out.push(wh);
+        }
+    }
+    (org_id, org_name, out)
 }
 
 /// Fires **ONE aggregated webhook for the entire stack** when a stack deployment activates a new version.
@@ -1356,18 +1777,33 @@ pub async fn notify_stack_deployed(
     tenants: &[TenantRecord],
     previous_version: Option<u64>,
 ) {
-    let webhooks = collect_stack_webhooks(stack, tenants);
+    let (org_id, org_name, webhooks) = collect_stack_webhooks(daemon, stack, tenants);
     if webhooks.is_empty() {
         return;
     }
     let mut services = serde_json::Map::new();
+    let mut all_urls = Vec::new();
     for (svc_name, svc) in &stack.services {
         let tenant = tenants.iter().find(|t| t.tenant_id == svc.tenant_id);
+        let urls = tenant.map(app_urls).unwrap_or_else(|| {
+            svc.public_hostname
+                .as_ref()
+                .map(|h| vec![format!("https://{h}")])
+                .unwrap_or_default()
+        });
+        for u in &urls {
+            if !all_urls.contains(u) {
+                all_urls.push(u.clone());
+            }
+        }
         services.insert(
             svc_name.clone(),
             serde_json::json!({
                 "app_id": svc.tenant_id,
+                "app_name": tenant.map(app_display_name).unwrap_or_else(|| svc_name.clone()),
                 "hostname": svc.hostname,
+                "domains": tenant.map(|t| t.domains.clone()).unwrap_or_default(),
+                "urls": urls,
                 "public_url": svc.public_hostname.as_ref().map(|h| format!("https://{h}")),
                 "release_sha256": svc.release_sha256,
                 "health_sidecar_deployed": tenant.map(|t| t.health_sidecar_sha256.is_some()).unwrap_or(false),
@@ -1378,8 +1814,11 @@ pub async fn notify_stack_deployed(
     let payload = serde_json::json!({
         "event": "stack.deployment.activated",
         "timestamp_epoch_s": now_epoch_s(),
+        "org_id": org_id,
+        "org_name": org_name,
         "stack_id": stack.stack_id,
         "stack_name": stack.name,
+        "urls": all_urls,
         "version": stack.version,
         "previous_version": previous_version,
         "services": services,
@@ -1422,9 +1861,10 @@ async fn notify_standalone_live_health(
     rec: &TenantRecord,
     prev_status: AppHealthStatus,
 ) {
-    let Some(wh) = rec.health_webhook.clone() else {
+    let (org_id, org_name, webhooks) = collect_standalone_webhooks(daemon, rec);
+    if webhooks.is_empty() {
         return;
-    };
+    }
     let event = if rec.health_state.status == AppHealthStatus::Issue {
         "app.health.issue"
     } else {
@@ -1433,28 +1873,34 @@ async fn notify_standalone_live_health(
     let payload = serde_json::json!({
         "event": event,
         "timestamp_epoch_s": now_epoch_s(),
+        "org_id": org_id,
+        "org_name": org_name,
         "app_id": rec.tenant_id,
+        "app_name": app_display_name(rec),
         "domains": rec.domains,
+        "urls": app_urls(rec),
         "release_sha256": rec.active_release_sha256,
         "previous_status": prev_status.as_str(),
         "status": rec.health_state.status.as_str(),
         "health": health_state_json(daemon, rec),
     });
-    if let Err(e) = deliver_health_webhook(
-        daemon,
-        &wh,
-        event,
-        ("X-Solid-App-Id", &rec.tenant_id),
-        &payload,
-    )
-    .await
-    {
-        tracing::warn!(
-            tenant = %rec.tenant_id,
-            url = %wh.url,
-            event = event,
-            "failed to deliver standalone live health webhook: {e:#}"
-        );
+    for wh in webhooks {
+        if let Err(e) = deliver_health_webhook(
+            daemon,
+            &wh,
+            event,
+            ("X-Solid-App-Id", &rec.tenant_id),
+            &payload,
+        )
+        .await
+        {
+            tracing::warn!(
+                tenant = %rec.tenant_id,
+                url = %wh.url,
+                event = event,
+                "failed to deliver standalone live health webhook: {e:#}"
+            );
+        }
     }
 }
 
@@ -1469,7 +1915,7 @@ async fn notify_stack_live_health(
         .values()
         .filter_map(|svc| daemon.registry.get_tenant(&svc.tenant_id))
         .collect();
-    let webhooks = collect_stack_webhooks(stack, &tenants);
+    let (org_id, org_name, webhooks) = collect_stack_webhooks(daemon, stack, &tenants);
     if webhooks.is_empty() {
         return;
     }
@@ -1482,12 +1928,28 @@ async fn notify_stack_live_health(
         "stack.health.recovered"
     };
     let mut services = serde_json::Map::new();
+    let mut all_urls = Vec::new();
     for (svc_name, svc) in &stack.services {
         let tenant = tenants.iter().find(|t| t.tenant_id == svc.tenant_id);
+        let urls = tenant.map(app_urls).unwrap_or_else(|| {
+            svc.public_hostname
+                .as_ref()
+                .map(|h| vec![format!("https://{h}")])
+                .unwrap_or_default()
+        });
+        for u in &urls {
+            if !all_urls.contains(u) {
+                all_urls.push(u.clone());
+            }
+        }
         services.insert(
             svc_name.clone(),
             serde_json::json!({
                 "app_id": svc.tenant_id,
+                "app_name": tenant.map(app_display_name).unwrap_or_else(|| svc_name.clone()),
+                "domains": tenant.map(|t| t.domains.clone()).unwrap_or_default(),
+                "urls": urls,
+                "public_url": svc.public_hostname.as_ref().map(|h| format!("https://{h}")),
                 "release_sha256": svc.release_sha256,
                 "changed": changed_app_ids.iter().any(|id| id == &svc.tenant_id),
                 "health_sidecar_deployed": tenant.map(|t| t.health_sidecar_sha256.is_some()).unwrap_or(false),
@@ -1498,8 +1960,11 @@ async fn notify_stack_live_health(
     let payload = serde_json::json!({
         "event": event,
         "timestamp_epoch_s": now_epoch_s(),
+        "org_id": org_id,
+        "org_name": org_name,
         "stack_id": stack.stack_id,
         "stack_name": stack.name,
+        "urls": all_urls,
         "version": stack.version,
         "status": if any_issue { "issue" } else { "healthy" },
         "changed_app_ids": changed_app_ids,
@@ -1525,11 +1990,142 @@ async fn notify_stack_live_health(
     }
 }
 
+/// Fires an app lifecycle webhook (`app.created`, `app.package_changed`, `app.deleted`,
+/// `app.funds_exhausted`, etc.) to both the app's webhook (if configured) and its owning
+/// organisation's webhook (deduplicated by URL). Always includes `org_id`, `org_name`,
+/// `app_id`, `app_name`, `domains`, and `urls`.
+pub async fn notify_app_lifecycle(
+    daemon: &SolidDaemon,
+    rec: &TenantRecord,
+    event: &str,
+    details: serde_json::Value,
+) {
+    let (org_id, org_name, webhooks) = collect_standalone_webhooks(daemon, rec);
+    if webhooks.is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({
+        "event": event,
+        "timestamp_epoch_s": now_epoch_s(),
+        "org_id": org_id,
+        "org_name": org_name,
+        "app_id": rec.tenant_id,
+        "app_name": app_display_name(rec),
+        "domains": rec.domains,
+        "urls": app_urls(rec),
+        "stack_id": rec.stack_id,
+        "assigned_package_tier": rec.assigned_package_tier,
+        "subscription_active": rec.subscription_active,
+        "release_sha256": rec.active_release_sha256,
+        "details": details,
+    });
+    for wh in webhooks {
+        if let Err(e) = deliver_health_webhook(
+            daemon,
+            &wh,
+            event,
+            ("X-Solid-App-Id", &rec.tenant_id),
+            &payload,
+        )
+        .await
+        {
+            tracing::warn!(
+                tenant = %rec.tenant_id,
+                url = %wh.url,
+                event = event,
+                "failed to deliver app lifecycle webhook: {e:#}"
+            );
+        }
+    }
+}
+
+/// Rate-limited `app.funds_exhausted` lifecycle webhook (at most once per 6 hours per app).
+/// Returns `true` if the alert was claimed and dispatched (or `false` if suppressed by cooldown
+/// or if no app/org webhook is configured).
+pub async fn notify_app_funds_exhausted(
+    daemon: &SolidDaemon,
+    rec: &TenantRecord,
+    reason: &str,
+    detail: &str,
+    now_s: u64,
+) -> bool {
+    let (_, _, webhooks) = collect_standalone_webhooks(daemon, rec);
+    if webhooks.is_empty() {
+        return false;
+    }
+    let Some(mut latest) = daemon.registry.get_tenant(&rec.tenant_id) else {
+        return false;
+    };
+    if latest.last_funds_alert_epoch_s > 0
+        && now_s.saturating_sub(latest.last_funds_alert_epoch_s) < FUNDS_ALERT_COOLDOWN_SECS
+    {
+        return false;
+    }
+    latest.last_funds_alert_epoch_s = now_s;
+    daemon.registry.upsert_tenant(latest.clone());
+    if let Some(store) = &daemon.control_store {
+        let _ = store.save_tenant(&latest).await;
+    }
+    notify_app_lifecycle(
+        daemon,
+        &latest,
+        "app.funds_exhausted",
+        serde_json::json!({
+            "reason": reason,
+            "detail": truncate_detail(detail),
+        }),
+    )
+    .await;
+    true
+}
+
+/// Non-blocking hot-path wrapper for `notify_app_funds_exhausted` so visitor HTTP 503 responses
+/// never wait on outbound webhook delivery.
+pub fn spawn_notify_app_funds_exhausted(
+    daemon: &SolidDaemon,
+    rec: &TenantRecord,
+    reason: &'static str,
+    detail: String,
+    now_s: u64,
+) {
+    let (_, _, webhooks) = collect_standalone_webhooks(daemon, rec);
+    if webhooks.is_empty() {
+        return;
+    }
+    let Some(mut latest) = daemon.registry.get_tenant(&rec.tenant_id) else {
+        return;
+    };
+    if latest.last_funds_alert_epoch_s > 0
+        && now_s.saturating_sub(latest.last_funds_alert_epoch_s) < FUNDS_ALERT_COOLDOWN_SECS
+    {
+        return;
+    }
+    latest.last_funds_alert_epoch_s = now_s;
+    daemon.registry.upsert_tenant(latest.clone());
+    let daemon_bg = daemon.clone();
+    tokio::spawn(async move {
+        if let Some(store) = &daemon_bg.control_store {
+            let _ = store.save_tenant(&latest).await;
+        }
+        notify_app_lifecycle(
+            &daemon_bg,
+            &latest,
+            "app.funds_exhausted",
+            serde_json::json!({
+                "reason": reason,
+                "detail": truncate_detail(&detail),
+            }),
+        )
+        .await;
+    });
+}
+
 /// Canonical JSON view of an app's health sidecar configuration and current status.
 pub fn health_state_json(daemon: &SolidDaemon, rec: &TenantRecord) -> serde_json::Value {
     let deployed = rec.health_sidecar_sha256.is_some();
     let interval_secs = effective_health_interval_secs(daemon, rec);
     let st = &rec.health_state;
+    let webhook_views = rec.health_webhook_views();
     serde_json::json!({
         "sidecar_deployed": deployed,
         "sidecar_sha256": rec.health_sidecar_sha256,
@@ -1549,7 +2145,8 @@ pub fn health_state_json(daemon: &SolidDaemon, rec: &TenantRecord) -> serde_json
         "last_rollback_release_sha256": st.last_rollback_release_sha256,
         "last_rollback_at_epoch_s": st.last_rollback_at_epoch_s,
         "last_rollback_reason": st.last_rollback_reason,
-        "webhook": rec.health_webhook.as_ref().map(|w| w.public_view()),
+        "webhook": webhook_views.first(),
+        "webhooks": webhook_views,
     })
 }
 
