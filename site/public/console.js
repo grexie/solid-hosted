@@ -1,7 +1,7 @@
 // Solid Hosted — Passkey-Only WebAuthn Console (Trial, Per-App Packages, Fallback & 90-Day MCP)
 (() => {
   const $ = (id) => document.getElementById(id);
-  let state = { me: null, apps: [], users: [], billing: null, pendingDelete: null };
+  let state = { me: null, apps: [], users: [], billing: null, pendingDelete: null, selectedAppId: null, lastWebhookAppId: null };
 
   const TIER_LABEL = {
     trial_starter: "Starter (trial)",
@@ -69,13 +69,15 @@
   }
 
   async function api(path, opts = {}) {
+    const method = String(opts.method || "GET").toUpperCase();
+    const isBinary = opts.body instanceof ArrayBuffer || opts.body instanceof Uint8Array;
+    const isMutation = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
     const resp = await fetch(path, {
       credentials: "same-origin",
       ...opts,
       headers: {
-        ...(opts.body && !(opts.body instanceof ArrayBuffer) && !(opts.body instanceof Uint8Array)
-          ? { "content-type": "application/json" }
-          : {}),
+        ...(isMutation ? { "x-solid-csrf": "1" } : {}),
+        ...(isMutation && !isBinary ? { "content-type": "application/json" } : {}),
         ...(opts.headers || {}),
       },
     });
@@ -251,12 +253,91 @@
   }
 
   function switchTab(name) {
+    if (state.selectedAppId) {
+      closeAppDetail({ pushUrl: true, silentTab: true });
+    }
     document.querySelectorAll(".tab-btn").forEach((b) => {
       b.classList.toggle("active", b.getAttribute("data-tab") === name);
     });
     document.querySelectorAll(".tab-pane").forEach((p) => {
       p.classList.toggle("hidden", p.id !== `tab-${name}`);
     });
+  }
+
+  function formatPackageLabel(app) {
+    const slots = state.billing?.slots || state.me?.org?.package_slots || [];
+    const curSlotId = app.assigned_slot_id || "";
+    const curSlot = curSlotId ? slots.find((s) => s.slot_id === curSlotId) : null;
+    const curTier = curSlot?.tier || app.assigned_package_tier || "";
+    if (curSlotId || curTier) {
+      return { label: TIER_LABEL[curTier] || curTier || "Assigned", muted: false };
+    }
+    const fb = state.billing?.apps_without_package || state.me?.org?.apps_without_package || "hard_stop";
+    return {
+      label: fb === "payg_credits" ? "Pay-As-You-Go" : "No package",
+      muted: true,
+    };
+  }
+
+  function formatHealthInterval(secs) {
+    const n = Number(secs || 0);
+    if (!n) return "1/hr";
+    if (n < 60) return `every ${n}s`;
+    if (n === 60) return "1/min";
+    if (n < 3600) return `every ${Math.round(n / 60)}m`;
+    if (n === 3600) return "1/hr";
+    return `every ${Math.round(n / 3600)}h`;
+  }
+
+  function renderHealthBadgeHtml(app) {
+    const h = app?.health;
+    if (!h?.sidecar_deployed) return "";
+    const cadence = formatHealthInterval(h.check_interval_secs);
+    const title = h.detail ? `${h.detail} (${cadence})` : `Health sidecar active (${cadence})`;
+    if (h.status === "healthy") {
+      return `<span class="badge badge-health-ok" title="${escapeHtml(title)}">Healthy</span>`;
+    }
+    if (h.status === "issue") {
+      return `<span class="badge badge-health-issue" title="${escapeHtml(title)}">Issue</span>`;
+    }
+    return `<span class="badge badge-pending" title="${escapeHtml(title)}">Sidecar Pending</span>`;
+  }
+
+  function openAppDetail(appId, opts = {}) {
+    if (!appId) return;
+    state.selectedAppId = appId;
+    if (opts.pushUrl !== false) {
+      const url = new URL(window.location.href);
+      url.searchParams.set("app", appId);
+      url.hash = "";
+      window.history.pushState({ appId }, "", `${url.pathname}?${url.searchParams.toString()}`);
+    }
+    $("org-tabs-nav")?.classList.add("hidden");
+    document.querySelectorAll(".tab-pane").forEach((p) => p.classList.add("hidden"));
+    $("app-detail-view")?.classList.remove("hidden");
+    $("app-detail-domain-note")?.classList.add("hidden");
+    renderAppDetail();
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+
+  function closeAppDetail(opts = {}) {
+    state.selectedAppId = null;
+    state.lastWebhookAppId = null;
+    $("app-detail-view")?.classList.add("hidden");
+    $("org-tabs-nav")?.classList.remove("hidden");
+    if (opts.pushUrl !== false) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("app");
+      const qs = url.searchParams.toString();
+      window.history.pushState({}, "", qs ? `${url.pathname}?${qs}` : url.pathname);
+    }
+    if (!opts.silentTab) {
+      const activeBtn = document.querySelector(".tab-btn.active");
+      const tab = activeBtn?.getAttribute("data-tab") || "apps";
+      document.querySelectorAll(".tab-pane").forEach((p) => {
+        p.classList.toggle("hidden", p.id !== `tab-${tab}`);
+      });
+    }
   }
 
   const TIER_ORDER = ["trial_starter", "starter", "pro", "scale", "base_legacy"];
@@ -330,180 +411,413 @@
 
   function renderApps() {
     const tbody = $("apps-tbody");
-    const selects = [$("deploy-app-select"), $("s3-app-select"), $("env-app-select")];
-    selects.forEach((sel) => {
-      if (!sel) return;
-      const cur = sel.value;
-      sel.innerHTML = state.apps.length
-        ? state.apps
-            .map(
-              (a) =>
-                `<option value="${escapeHtml(a.app_id)}">${escapeHtml(a.app_id)} (${escapeHtml(a.domains?.[0] || "")})</option>`
-            )
-            .join("")
-        : `<option value="">No apps provisioned yet</option>`;
-      if (cur && state.apps.some((a) => a.app_id === cur)) sel.value = cur;
-    });
     updateCountPill("apps-count", state.apps.length);
-    if (!tbody) return;
     if (!state.apps.length) {
-      tbody.innerHTML = `<tr><td colspan="6" style="color:var(--ink-secondary)">No apps yet. Create your first app above using your free 40-day Starter (trial) slot or a paid package.</td></tr>`;
-      return;
+      $("new-app-drawer")?.classList.remove("hidden");
     }
-    tbody.innerHTML = state.apps
-      .map((a) => {
-        const safeId = escapeHtml(a.app_id);
-        const displayName = formatAppDisplayName(a.app_id);
-        const safeName = escapeHtml(displayName);
-        const isDeployed = Boolean(a.active_release_sha256);
-        const diag = a.unavailability_diagnostic;
-        const diagHtml = diag
-          ? `<div style="margin-top:4px;font-size:11.5px;color:#b42318;background:#fef3f2;border:1px solid #fecdca;border-radius:6px;padding:3px 7px;line-height:1.35">
-               <strong>Paused (${escapeHtml(diag.reason || "unavailable")}):</strong> ${escapeHtml(diag.detail || diag.recommended_action || "Choose a plan or add capacity in Billing.")}
-             </div>`
-          : "";
-        const subIdHtml = displayName !== a.app_id
-          ? `<button class="app-id-sub" type="button" data-copy-val="${safeId}" data-copy-label="app ID" title="Click to copy ${safeId}">${safeId}</button>`
-          : "";
-        const sortedDomains = [...(a.domains || [])].sort(
-          (x, y) => Number(isDefaultHostedDomain(x)) - Number(isDefaultHostedDomain(y))
-        );
-        const activeDomains = sortedDomains
-          .map((d) => {
-            const safeD = escapeHtml(d);
-            const cls = isDefaultHostedDomain(d) ? "domain-link domain-default" : "domain-link";
-            return `<a class="${cls}" href="https://${encodeURIComponent(d)}" target="_blank" rel="noopener noreferrer" title="${safeD}"><span class="domain-link-text">${safeD}</span><span class="domain-arrow" aria-hidden="true">↗</span></a>`;
+    if (tbody) {
+      if (!state.apps.length) {
+        tbody.innerHTML = `<tr><td colspan="4" style="color:var(--ink-secondary)">No apps yet. Create your first app above using your free 40-day Starter (trial) slot or a paid package.</td></tr>`;
+      } else {
+        tbody.innerHTML = state.apps
+          .map((a) => {
+            const safeId = escapeHtml(a.app_id);
+            const displayName = formatAppDisplayName(a.app_id);
+            const safeName = escapeHtml(displayName);
+            const isDeployed = Boolean(a.active_release_sha256);
+            const diag = a.unavailability_diagnostic;
+            const healthBadge = renderHealthBadgeHtml(a);
+            const stackBadge = a.stack_service
+              ? `<span class="badge badge-stack" title="Part of stack ${escapeHtml(a.stack_id || "")}">stack:${escapeHtml(a.stack_service)}</span>`
+              : "";
+            const healthNote =
+              a.health?.sidecar_deployed && a.health?.status === "issue" && a.health?.detail
+                ? `<div class="health-detail-note">${escapeHtml(a.health.detail)}</div>`
+                : "";
+            const diagHtml = diag
+              ? `<div style="margin-top:4px;font-size:11.5px;color:#b42318;background:#fef3f2;border:1px solid #fecdca;border-radius:6px;padding:3px 7px;line-height:1.35">
+                   <strong>Paused (${escapeHtml(diag.reason || "unavailable")}):</strong> ${escapeHtml(diag.detail || diag.recommended_action || "Choose a plan or add capacity in Billing.")}
+                 </div>`
+              : "";
+            const subIdHtml = displayName !== a.app_id
+              ? `<button class="app-id-sub" type="button" data-copy-val="${safeId}" data-copy-label="app ID" title="Click to copy ${safeId}">${safeId}</button>`
+              : "";
+            const sortedDomains = [...(a.domains || [])].sort(
+              (x, y) => Number(isDefaultHostedDomain(x)) - Number(isDefaultHostedDomain(y))
+            );
+            const activeDomains = sortedDomains
+              .map((d) => {
+                const safeD = escapeHtml(d);
+                const cls = isDefaultHostedDomain(d) ? "domain-link domain-default" : "domain-link";
+                return `<a class="${cls}" href="https://${encodeURIComponent(d)}" target="_blank" rel="noopener noreferrer" title="${safeD}"><span class="domain-link-text">${safeD}</span><span class="domain-arrow" aria-hidden="true">↗</span></a>`;
+              })
+              .join("");
+            const pendingDomains = (a.pending_domains || [])
+              .map(
+                (d) =>
+                  `<div class="domain-pending"><span class="domain-link-text">${escapeHtml(d)}</span><span class="badge badge-pending">Pending DCV</span></div>`
+              )
+              .join("");
+            const domainsCell =
+              activeDomains || pendingDomains
+                ? `<div class="domain-list">${activeDomains}${pendingDomains}</div>`
+                : `<span class="cell-empty">—</span>`;
+            const shaCell = isDeployed
+              ? `<button class="sha-btn" type="button" data-copy-val="${escapeHtml(a.active_release_sha256)}" data-copy-label="release SHA-256" title="Click to copy ${escapeHtml(a.active_release_sha256)}">${escapeHtml(a.active_release_sha256.slice(0, 8))}</button>`
+              : `<span class="release-idle">Not deployed</span>`;
+            const pkg = formatPackageLabel(a);
+
+            return `<tr class="app-row-clickable" data-open-app="${safeId}" tabindex="0" role="button" aria-label="Configure ${safeName}">
+              <td>
+                <div class="app-cell">
+                  <div class="app-name-row" style="flex-wrap:wrap">
+                    <span class="status-dot ${diag ? "idle" : isDeployed ? "live" : "idle"}" title="${diag ? "Paused" : isDeployed ? "Deployed" : "Not deployed"}"></span>
+                    <span class="app-name" title="${safeId}">${safeName}</span>
+                    ${healthBadge}
+                    ${stackBadge}
+                  </div>
+                  ${subIdHtml}
+                  ${healthNote}
+                  ${diagHtml}
+                </div>
+              </td>
+              <td>${domainsCell}</td>
+              <td>${shaCell}</td>
+              <td>
+                <div class="pkg-cell-readonly">
+                  <span class="pkg-pill ${pkg.muted ? "pkg-pill-muted" : ""}">${escapeHtml(pkg.label)}</span>
+                  <span class="row-chevron" aria-hidden="true">›</span>
+                </div>
+              </td>
+            </tr>`;
           })
           .join("");
-        const pendingDomains = (a.pending_domains || [])
-          .map(
-            (d) =>
-              `<div class="domain-pending"><span class="domain-link-text">${escapeHtml(d)}</span><span class="badge badge-pending">Pending DCV</span></div>`
-          )
-          .join("");
-        const domainsCell =
-          activeDomains || pendingDomains
-            ? `<div class="domain-list">${activeDomains}${pendingDomains}</div>`
-            : `<span class="cell-empty">—</span>`;
-        const shaCell = isDeployed
-          ? `<button class="sha-btn" type="button" data-copy-val="${escapeHtml(a.active_release_sha256)}" data-copy-label="release SHA-256" title="Click to copy ${escapeHtml(a.active_release_sha256)}">${escapeHtml(a.active_release_sha256.slice(0, 8))}</button>`
-          : `<span class="release-idle">Not deployed</span>`;
-        const mounts = a.storage_mounts || [];
-        const mountsCell = mounts.length
-          ? `<div class="mount-list">${mounts
-              .map((m) => {
-                const target = m.prefix ? `${m.bucket}/${m.prefix}` : m.bucket;
-                return `<div class="mount-item" title="${escapeHtml(m.mount_path)} → ${escapeHtml(target)}"><span class="mount-path">${escapeHtml(m.mount_path)}</span><span class="mount-arrow" aria-hidden="true">→</span><span class="mount-bucket">${escapeHtml(target)}</span></div>`;
-              })
-              .join("")}</div>`
-          : `<span class="cell-empty">—</span>`;
 
-        const isTrialSlot = a.assigned_package_tier === "trial_starter";
-        const domainBtnTitle = isTrialSlot
-          ? "Custom domains require paid Starter, Pro, or Scale"
-          : "Add custom domain via Cloudflare for SaaS";
+        tbody.querySelectorAll("[data-copy-val]").forEach((btn) => {
+          btn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            copyText(btn.getAttribute("data-copy-val"), btn.getAttribute("data-copy-label") || "value");
+          });
+        });
 
-        return `<tr>
-          <td>
-            <div class="app-cell">
-              <div class="app-name-row">
-                <span class="status-dot ${diag ? "idle" : isDeployed ? "live" : "idle"}" title="${diag ? "Paused" : isDeployed ? "Deployed" : "Not deployed"}"></span>
-                <span class="app-name" title="${safeId}">${safeName}</span>
-              </div>
-              ${subIdHtml}
-              ${diagHtml}
-            </div>
-          </td>
-          <td>
-            <select class="pkg-select" data-app-pkg="${safeId}" aria-label="Package for ${safeName}" style="max-width:190px;height:32px;padding:0 8px;border-radius:8px;border:1px solid rgba(0,0,0,0.16);background:#fff;font-size:12.5px">
-              ${buildPackageOptionsHtml(a)}
-            </select>
-          </td>
-          <td>${domainsCell}</td>
-          <td>${shaCell}</td>
-          <td>${mountsCell}</td>
-          <td class="col-actions">
-            <div class="table-actions">
-              <button class="btn btn-ghost btn-xs" data-add-domain="${safeId}" title="${escapeHtml(domainBtnTitle)}" type="button">+ Domain</button>
-              <button class="btn btn-danger btn-xs" data-delete-app="${safeId}" type="button">Delete</button>
-            </div>
-          </td>
-        </tr>`;
-      })
-      .join("");
+        tbody.querySelectorAll("a.domain-link").forEach((link) => {
+          link.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+          });
+        });
 
-    tbody.querySelectorAll("[data-copy-val]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        copyText(btn.getAttribute("data-copy-val"), btn.getAttribute("data-copy-label") || "value");
+        tbody.querySelectorAll("tr[data-open-app]").forEach((row) => {
+          row.addEventListener("click", () => {
+            openAppDetail(row.getAttribute("data-open-app"), { pushUrl: true });
+          });
+          row.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              openAppDetail(row.getAttribute("data-open-app"), { pushUrl: true });
+            }
+          });
+        });
+      }
+    }
+
+    if (state.selectedAppId) {
+      renderAppDetail();
+    }
+  }
+
+  function renderAppDetail() {
+    if (!state.selectedAppId) return;
+    const app = state.apps.find((a) => a.app_id === state.selectedAppId);
+    if (!app) {
+      closeAppDetail({ pushUrl: true });
+      return;
+    }
+
+    const displayName = formatAppDisplayName(app.app_id);
+    const isDeployed = Boolean(app.active_release_sha256);
+    const diag = app.unavailability_diagnostic;
+    const pkg = formatPackageLabel(app);
+
+    $("app-detail-name").textContent = displayName;
+    const dot = $("app-detail-dot");
+    if (dot) {
+      dot.className = `status-dot ${diag ? "idle" : isDeployed ? "live" : "idle"}`;
+      dot.title = diag ? "Paused" : isDeployed ? "Deployed" : "Not deployed";
+    }
+    const idBtn = $("app-detail-id");
+    if (idBtn) {
+      idBtn.textContent = app.app_id;
+      idBtn.title = `Click to copy ${app.app_id}`;
+    }
+    const pkgPill = $("app-detail-pkg-pill");
+    if (pkgPill) {
+      pkgPill.textContent = pkg.label;
+      pkgPill.className = `pkg-pill ${pkg.muted ? "pkg-pill-muted" : ""}`;
+    }
+    const shaWrap = $("app-detail-sha-wrap");
+    if (shaWrap) {
+      shaWrap.innerHTML = isDeployed
+        ? `<button class="sha-btn" type="button" data-copy-detail-sha="${escapeHtml(app.active_release_sha256)}" title="Click to copy ${escapeHtml(app.active_release_sha256)}">release ${escapeHtml(app.active_release_sha256.slice(0, 8))}</button>`
+        : `<span class="release-idle">Not deployed yet</span>`;
+      shaWrap.querySelector("[data-copy-detail-sha]")?.addEventListener("click", (ev) => {
+        copyText(ev.currentTarget.getAttribute("data-copy-detail-sha"), "release SHA-256");
       });
-    });
+    }
 
-    tbody.querySelectorAll("[data-app-pkg]").forEach((sel) => {
-      sel.addEventListener("change", async () => {
-        const appId = sel.getAttribute("data-app-pkg");
-        const val = sel.value;
-        if (val === "current") return;
-        if (val === "buy") {
-          switchTab("billing");
-          await refreshAll();
-          return;
-        }
-        let payload = {};
-        if (val.startsWith("tier:")) {
-          payload = { tier: val.slice(5) };
-        } else if (val.startsWith("slot:")) {
-          payload = { slot_id: val.slice(5) };
-        } else if (val.startsWith("swap:")) {
-          payload = { swap_with_app_id: val.slice(5) };
-        } else if (val === "mode:payg") {
-          payload = { mode: "payg" };
+    const hBadge = $("app-detail-health-badge");
+    if (hBadge) {
+      if (app.health?.sidecar_deployed) {
+        hBadge.outerHTML = renderHealthBadgeHtml(app).replace("<span ", '<span id="app-detail-health-badge" ');
+      } else {
+        hBadge.className = "hidden";
+        hBadge.textContent = "";
+      }
+    }
+    const sBadge = $("app-detail-stack-badge");
+    if (sBadge) {
+      if (app.stack_service) {
+        sBadge.className = "badge badge-stack";
+        sBadge.textContent = `stack:${app.stack_service}`;
+        sBadge.title = `Attached to stack ${app.stack_id || ""}`;
+      } else {
+        sBadge.className = "hidden";
+        sBadge.textContent = "";
+      }
+    }
+
+    const diagEl = $("app-detail-diag");
+    if (diagEl) {
+      if (diag) {
+        diagEl.innerHTML = `<div style="font-size:13px;color:#b42318;background:#fef3f2;border:1px solid #fecdca;border-radius:10px;padding:10px 14px;line-height:1.45">
+          <strong>Paused (${escapeHtml(diag.reason || "unavailable")}):</strong> ${escapeHtml(diag.detail || diag.recommended_action || "Choose a plan or add capacity in Billing.")}
+        </div>`;
+        diagEl.classList.remove("hidden");
+      } else {
+        diagEl.innerHTML = "";
+        diagEl.classList.add("hidden");
+      }
+    }
+
+    // Deploy panel note
+    const relNote = $("app-detail-release-note");
+    if (relNote) {
+      relNote.innerHTML = app.health?.sidecar_deployed
+        ? `Uploads to S3, precompiles ARM64 <code>.csolid</code>, and verifies health via your free sidecar (up to 12 auto-backoff retries) before public cutover. Failed deployments roll back automatically.`
+        : `Uploads a <code>.solid</code> artefact or bundle to S3 and precompiles ARM64 <code>.csolid</code> immediately for sub-ms cold starts.`;
+    }
+
+    // Package selector
+    const pkgSel = $("app-detail-pkg-select");
+    if (pkgSel) {
+      pkgSel.innerHTML = buildPackageOptionsHtml(app);
+    }
+    const pkgHint = $("app-detail-pkg-hint");
+    if (pkgHint) {
+      const cadence = formatHealthInterval(app.health?.check_interval_secs);
+      pkgHint.textContent =
+        app.assigned_package_tier === "trial_starter"
+          ? "Free 40-day Starter (trial) slot uses the default *.grexie.dev subdomain. Upgrade to a paid Starter, Pro, or Scale slot to attach custom domains."
+          : `Periodic health sidecar cadence for this tier: ${cadence} (free, 10M gas/call).`;
+    }
+
+    // Domains list (default + custom active + pending DCV, with Remove buttons for custom domains)
+    const domList = $("app-detail-domains-list");
+    const activeDoms = [...(app.domains || [])].sort(
+      (x, y) => Number(isDefaultHostedDomain(x)) - Number(isDefaultHostedDomain(y))
+    );
+    const activeCustomDoms = activeDoms.filter((d) => !isDefaultHostedDomain(d));
+    const redirectTarget = app.redirect_default_domain_to || "";
+    const pendingDoms = app.pending_domains || [];
+    updateCountPill("app-detail-domains-count", activeDoms.length + pendingDoms.length);
+    if (domList) {
+      const rows = [];
+      for (const d of activeDoms) {
+        const safeD = escapeHtml(d);
+        const isDef = isDefaultHostedDomain(d);
+        const badgeHtml = isDef
+          ? redirectTarget
+            ? `<span class="badge badge-pending" title="Direct routing disabled — redirects to https://${escapeHtml(redirectTarget)}">Redirects &rarr; ${escapeHtml(redirectTarget)}</span>`
+            : `<span class="badge badge-stack">Default &middot; Direct</span>`
+          : `<span class="badge badge-public">Active HTTPS</span>`;
+        rows.push(`<div class="app-domain-row">
+          <div class="app-domain-left">
+            <a class="domain-link ${isDef ? "domain-default" : ""}" href="https://${encodeURIComponent(d)}" target="_blank" rel="noopener noreferrer">
+              <span class="domain-link-text">${safeD}</span><span class="domain-arrow" aria-hidden="true">↗</span>
+            </a>
+            ${badgeHtml}
+          </div>
+          ${isDef ? `<span style="font-size:12px;color:var(--ink-secondary)">${redirectTarget ? "308 redirect active" : "Built-in subdomain"}</span>` : `<button class="btn btn-danger btn-xs" type="button" data-remove-domain="${safeD}">Remove</button>`}
+        </div>`);
+      }
+      for (const d of pendingDoms) {
+        const safeD = escapeHtml(d);
+        rows.push(`<div class="app-domain-row">
+          <div class="app-domain-left">
+            <span style="font-size:13px;font-weight:500">${safeD}</span>
+            <span class="badge badge-pending">Pending DCV</span>
+          </div>
+          <button class="btn btn-danger btn-xs" type="button" data-remove-domain="${safeD}">Remove</button>
+        </div>`);
+      }
+      domList.innerHTML = rows.length
+        ? rows.join("")
+        : `<div class="kv-empty">No domains configured.</div>`;
+      domList.querySelectorAll("[data-remove-domain]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const hostname = btn.getAttribute("data-remove-domain");
+          if (!hostname) return;
+          try {
+            await api(`/api/apps/${encodeURIComponent(app.app_id)}/domains`, {
+              method: "DELETE",
+              body: JSON.stringify({ hostname }),
+            });
+            toast(`Removed domain ${hostname}`);
+            await refreshAll();
+          } catch (e) { toast(e.message, true); }
+        });
+      });
+    }
+
+    // Default subdomain direct routing toggle (turn off naked *.grexie.dev / *.solid.grexie.com routing -> 308 to custom domain)
+    const defToggle = $("app-detail-disable-default-routing");
+    const defDesc = $("app-detail-default-routing-desc");
+    const targetWrap = $("app-detail-redirect-target-wrap");
+    const targetSel = $("app-detail-redirect-target");
+    if (defToggle) {
+      const hasActiveCustom = activeCustomDoms.length > 0;
+      defToggle.disabled = !hasActiveCustom;
+      defToggle.checked = Boolean(redirectTarget && hasActiveCustom);
+      if (defDesc) {
+        if (!hasActiveCustom) {
+          defDesc.innerHTML =
+            "Attach and verify at least one custom domain below to turn off direct routing on <code>*.grexie.dev</code> / <code>*.solid.grexie.com</code>.";
+        } else if (redirectTarget) {
+          defDesc.innerHTML =
+            `Direct routing is <strong>off</strong> — requests to the default subdomain 308-redirect to <code>https://${escapeHtml(redirectTarget)}</code> (zero fuel).`;
         } else {
-          payload = { mode: "unassign" };
+          defDesc.innerHTML =
+            `Turn off direct routing on <code>*.grexie.dev</code> / <code>*.solid.grexie.com</code>; any requests 308-redirect to <code>https://${escapeHtml(activeCustomDoms[0])}</code>.`;
         }
-        try {
-          await api(`/api/apps/${encodeURIComponent(appId)}/package`, {
-            method: "POST",
-            body: JSON.stringify(payload),
-          });
-          toast("Updated app package assignment.");
-          await refreshAll();
-        } catch (e) {
-          toast(e.message, true);
-          await refreshAll();
+      }
+      if (targetWrap && targetSel) {
+        if (hasActiveCustom && (activeCustomDoms.length > 1 || redirectTarget)) {
+          targetSel.innerHTML = activeCustomDoms
+            .map((d) => `<option value="${escapeHtml(d)}"${d === (redirectTarget || activeCustomDoms[0]) ? " selected" : ""}>https://${escapeHtml(d)}</option>`)
+            .join("");
+          targetWrap.classList.toggle("hidden", !defToggle.checked || activeCustomDoms.length < 2);
+        } else {
+          targetWrap.classList.add("hidden");
         }
-      });
-    });
+      }
+    }
+    const hdrToggle = $("app-detail-expose-solid-header");
+    if (hdrToggle) {
+      hdrToggle.checked = Boolean(app.expose_solid_hosted_header);
+    }
 
-    tbody.querySelectorAll("[data-add-domain]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const appId = btn.getAttribute("data-add-domain");
-        const hostname = window.prompt("Enter custom hostname (e.g. app.example.com):");
-        if (!hostname) return;
-        try {
-          const ch = await api(`/api/apps/${encodeURIComponent(appId)}/domains`, {
-            method: "POST",
-            body: JSON.stringify({ hostname, validation_method: "delegated_dcv" }),
+    // Health Sidecar summary
+    const sidecarBox = $("app-detail-sidecar-summary");
+    const h = app.health || {};
+    if (sidecarBox) {
+      if (h.sidecar_deployed) {
+        const checkedAt = h.last_checked_at_epoch_s ? fmtDateTime(h.last_checked_at_epoch_s) : "Not yet checked";
+        const fuelStr = h.last_fuel_consumed ? `${Number(h.last_fuel_consumed).toLocaleString("en-US")} / 10M gas` : "0 gas (free)";
+        const rbHtml = h.last_rollback_release_sha256
+          ? `<div style="margin-top:6px;color:#b42318"><strong>Last rollback:</strong> <code>${escapeHtml(h.last_rollback_release_sha256.slice(0, 8))}</code>${h.last_rollback_reason ? ` — ${escapeHtml(h.last_rollback_reason)}` : ""}</div>`
+          : "";
+        sidecarBox.innerHTML = `
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px">
+            ${renderHealthBadgeHtml(app)}
+            <span>SHA <code>${escapeHtml((h.sidecar_sha256 || "").slice(0, 8))}</code></span>
+            <span>&middot; Cadence: <strong>${escapeHtml(formatHealthInterval(h.check_interval_secs))}</strong></span>
+          </div>
+          <div>Last check: ${escapeHtml(checkedAt)} &middot; ${escapeHtml(fuelStr)}${h.detail ? ` &middot; ${escapeHtml(h.detail)}` : ""}</div>
+          ${rbHtml}
+        `;
+      } else {
+        sidecarBox.innerHTML = `<strong>No health sidecar attached.</strong> Deploy a free <code>.solid</code> sidecar below to gate deployments and monitor live health automatically.`;
+      }
+    }
+    if ($("btn-check-health")) $("btn-check-health").disabled = !h.sidecar_deployed;
+    if ($("btn-remove-sidecar")) $("btn-remove-sidecar").disabled = !h.sidecar_deployed;
+
+    // Health Webhook summary
+    const whBox = $("app-detail-webhook-summary");
+    const wh = h.webhook;
+    if (whBox) {
+      if (wh && wh.url) {
+        const hdrs = (wh.header_names || []).length
+          ? `Headers: ${(wh.header_names || []).map((n) => `<code>${escapeHtml(n)}</code>`).join(", ")}`
+          : "No custom headers";
+        const hmacStr = wh.secret_set ? "HMAC-SHA256 enabled" : "Unsigned";
+        whBox.innerHTML = `
+          <div><strong>Active webhook:</strong> <code>${escapeHtml(wh.url)}</code></div>
+          <div style="margin-top:4px">${hdrs} &middot; ${hmacStr}</div>
+        `;
+      } else {
+        whBox.innerHTML = `No webhook configured for this app.`;
+      }
+    }
+    if (state.lastWebhookAppId !== app.app_id) {
+      state.lastWebhookAppId = app.app_id;
+      if ($("webhook-url")) $("webhook-url").value = wh?.url || "";
+      if ($("webhook-headers")) $("webhook-headers").value = "";
+      if ($("webhook-secret")) $("webhook-secret").value = "";
+    }
+
+    // Storage mounts list
+    const mountsList = $("app-detail-mounts-list");
+    const mounts = app.storage_mounts || [];
+    if (mountsList) {
+      if (!mounts.length) {
+        mountsList.innerHTML = `<div class="kv-empty">No external S3 / R2 / MinIO storage mounted yet.</div>`;
+      } else {
+        mountsList.innerHTML = mounts
+          .map((m) => {
+            const target = m.prefix ? `${m.bucket}/${m.prefix}` : m.bucket;
+            const ep = m.endpoint_url ? ` · ${m.endpoint_url}` : "";
+            return `<div class="kv-row">
+              <div class="kv-head">
+                <div class="kv-key-wrap">
+                  <code class="kv-key">${escapeHtml(m.mount_path)}</code>
+                  <span class="badge badge-public">${escapeHtml(m.readonly ? "Read-only" : "Writable VFS")}</span>
+                </div>
+                <button class="btn btn-danger btn-xs" type="button" data-unmount-path="${escapeHtml(m.mount_path)}">Unmount</button>
+              </div>
+              <div style="font-size:12.5px;color:var(--ink-secondary);word-break:break-all">
+                <code>${escapeHtml(target)}</code> (${escapeHtml(m.region || "auto")}${escapeHtml(ep)})
+              </div>
+            </div>`;
+          })
+          .join("");
+        mountsList.querySelectorAll("[data-unmount-path]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const mountPath = btn.getAttribute("data-unmount-path");
+            if (!mountPath) return;
+            try {
+              await api(`/api/apps/${encodeURIComponent(app.app_id)}/storage`, {
+                method: "DELETE",
+                body: JSON.stringify({ mount_path: mountPath }),
+              });
+              toast(`Unmounted ${mountPath}`);
+              await refreshAll();
+            } catch (e) { toast(e.message, true); }
           });
-          toast(`Added ${ch.hostname}. DCV CNAME: ${ch.dcv_delegation_cname || "configured"}`);
-          await refreshAll();
-        } catch (e) { toast(e.message, true); }
-      });
-    });
+        });
+      }
+    }
 
-    tbody.querySelectorAll("[data-delete-app]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const appId = btn.getAttribute("data-delete-app");
-        try {
-          const approval = await api(`/api/apps/${encodeURIComponent(appId)}/delete/request`, {
-            method: "POST",
-            body: "{}",
-          });
-          showDeleteApprovalPanel(approval);
-        } catch (e) { toast(e.message, true); }
-      });
+    // App Env Vars
+    renderEnvTable($("app-env-tbody"), "app-env-count", app.env_vars || [], async (key) => {
+      try {
+        await api(`/api/apps/${encodeURIComponent(app.app_id)}/env`, {
+          method: "PUT",
+          body: JSON.stringify({ key, value: null }),
+        });
+        toast(`Deleted app env var ${key}`);
+        await refreshAll();
+      } catch (e) { toast(e.message, true); }
     });
-
-    renderAppEnv();
   }
 
   function renderInventory() {
@@ -709,18 +1023,6 @@
       try {
         await api("/api/org/env", { method: "PUT", body: JSON.stringify({ key, value: null }) });
         toast(`Deleted org env var ${key}`);
-        await refreshAll();
-      } catch (e) { toast(e.message, true); }
-    });
-  }
-
-  function renderAppEnv() {
-    const appId = $("env-app-select")?.value;
-    const app = state.apps.find((a) => a.app_id === appId);
-    renderEnvTable($("app-env-tbody"), "app-env-count", app?.env_vars || [], async (key) => {
-      try {
-        await api(`/api/apps/${encodeURIComponent(appId)}/env`, { method: "PUT", body: JSON.stringify({ key, value: null }) });
-        toast(`Deleted app env var ${key}`);
         await refreshAll();
       } catch (e) { toast(e.message, true); }
     });
@@ -943,7 +1245,19 @@
     await refreshAll();
   });
 
-  // Apps & Deploy
+  // Apps & Provision Drawer
+  $("btn-toggle-new-app")?.addEventListener("click", () => {
+    const drawer = $("new-app-drawer");
+    if (!drawer) return;
+    drawer.classList.toggle("hidden");
+    if (!drawer.classList.contains("hidden")) {
+      $("new-app-name")?.focus();
+    }
+  });
+  $("btn-cancel-new-app")?.addEventListener("click", () => {
+    $("new-app-drawer")?.classList.add("hidden");
+  });
+
   $("btn-create-app")?.addEventListener("click", async () => {
     try {
       const app = await api("/api/apps", {
@@ -955,14 +1269,32 @@
       });
       toast(`Provisioned ${app.domains[0]}`);
       $("new-app-name").value = "";
+      $("new-app-drawer")?.classList.add("hidden");
       await refreshAll();
+      if (app.app_id) {
+        openAppDetail(app.app_id, { pushUrl: true });
+      }
     } catch (e) { toast(e.message, true); }
   });
 
-  $("btn-deploy-app")?.addEventListener("click", async () => {
-    const appId = $("deploy-app-select").value;
-    const file = $("deploy-file").files?.[0];
-    if (!appId || !file) return toast("Select an app and a .solid file", true);
+  // App Detail Page navigation & actions
+  $("btn-back-to-apps")?.addEventListener("click", () => closeAppDetail({ pushUrl: true }));
+  $("app-detail-id")?.addEventListener("click", () => {
+    if (state.selectedAppId) copyText(state.selectedAppId, "app ID");
+  });
+  window.addEventListener("popstate", () => {
+    const appParam = new URLSearchParams(window.location.search).get("app");
+    if (appParam && state.apps.some((a) => a.app_id === appParam)) {
+      openAppDetail(appParam, { pushUrl: false });
+    } else if (state.selectedAppId) {
+      closeAppDetail({ pushUrl: false });
+    }
+  });
+
+  $("btn-app-deploy")?.addEventListener("click", async () => {
+    const appId = state.selectedAppId;
+    const file = $("app-detail-deploy-file")?.files?.[0];
+    if (!appId || !file) return toast("Select a .solid file first", true);
     try {
       const buf = await file.arrayBuffer();
       const res = await api(`/api/apps/${encodeURIComponent(appId)}/deploy`, {
@@ -970,15 +1302,220 @@
         headers: { "content-type": "application/octet-stream" },
         body: new Uint8Array(buf),
       });
+      $("app-detail-deploy-file").value = "";
       toast(`Deployed SHA-256 ${res.sha256.slice(0, 12)}… (ARM64 .csolid cached!)`);
       await refreshAll();
     } catch (e) { toast(e.message, true); }
   });
 
-  // solid-storage (BYO S3/R2)
+  $("app-detail-pkg-select")?.addEventListener("change", async (ev) => {
+    const appId = state.selectedAppId;
+    const val = ev.target.value;
+    if (!appId || val === "current") return;
+    if (val === "buy") {
+      switchTab("billing");
+      await refreshAll();
+      return;
+    }
+    let payload = {};
+    if (val.startsWith("tier:")) {
+      payload = { tier: val.slice(5) };
+    } else if (val.startsWith("slot:")) {
+      payload = { slot_id: val.slice(5) };
+    } else if (val.startsWith("swap:")) {
+      payload = { swap_with_app_id: val.slice(5) };
+    } else if (val === "mode:payg") {
+      payload = { mode: "payg" };
+    } else {
+      payload = { mode: "unassign" };
+    }
+    try {
+      await api(`/api/apps/${encodeURIComponent(appId)}/package`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      toast("Updated app package assignment.");
+      await refreshAll();
+    } catch (e) {
+      toast(e.message, true);
+      await refreshAll();
+    }
+  });
+
+  async function submitAddDomain() {
+    const appId = state.selectedAppId;
+    const input = $("app-detail-new-domain");
+    const hostname = input?.value?.trim();
+    if (!appId || !hostname) return toast("Enter a custom hostname (e.g. app.example.com)", true);
+    try {
+      const ch = await api(`/api/apps/${encodeURIComponent(appId)}/domains`, {
+        method: "POST",
+        body: JSON.stringify({ hostname, validation_method: "delegated_dcv" }),
+      });
+      input.value = "";
+      const note = $("app-detail-domain-note");
+      if (note) {
+        const dcvInfo = ch.dcv_delegation_cname
+          ? `Point a CNAME for <code>${escapeHtml(ch.hostname)}</code> to <code>${escapeHtml(ch.cname_target || "solid.grexie.com")}</code> and add DCV delegation CNAME <code>${escapeHtml(ch.dcv_delegation_cname)}</code>.`
+          : `Added <code>${escapeHtml(ch.hostname)}</code> (Pending DCV).`;
+        note.innerHTML = `<div class="sidecar-summary-box" style="margin:0">${dcvInfo}</div>`;
+        note.classList.remove("hidden");
+      }
+      toast(`Added ${ch.hostname} (Pending DCV)`);
+      await refreshAll();
+    } catch (e) { toast(e.message, true); }
+  }
+  $("btn-app-add-domain")?.addEventListener("click", submitAddDomain);
+  $("app-detail-new-domain")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      submitAddDomain();
+    }
+  });
+
+  async function updateDefaultDomainRouting() {
+    const appId = state.selectedAppId;
+    const toggle = $("app-detail-disable-default-routing");
+    if (!appId || !toggle) return;
+    const disableDirect = Boolean(toggle.checked);
+    const target = $("app-detail-redirect-target")?.value || null;
+    try {
+      const res = await api(`/api/apps/${encodeURIComponent(appId)}/domains/default-routing`, {
+        method: "PUT",
+        body: JSON.stringify({
+          default_domain_routing_enabled: !disableDirect,
+          target_domain: disableDirect ? target : null,
+        }),
+      });
+      if (res.redirect_default_domain_to) {
+        toast(`Default subdomain now 308-redirects to https://${res.redirect_default_domain_to}`);
+      } else {
+        toast("Default subdomain direct routing re-enabled.");
+      }
+      await refreshAll();
+    } catch (e) {
+      toast(e.message, true);
+      await refreshAll();
+    }
+  }
+  $("app-detail-disable-default-routing")?.addEventListener("change", updateDefaultDomainRouting);
+  $("app-detail-redirect-target")?.addEventListener("change", () => {
+    if ($("app-detail-disable-default-routing")?.checked) {
+      updateDefaultDomainRouting();
+    }
+  });
+  $("app-detail-expose-solid-header")?.addEventListener("change", async (ev) => {
+    const appId = state.selectedAppId;
+    if (!appId) return;
+    const expose = Boolean(ev.target.checked);
+    try {
+      await api(`/api/apps/${encodeURIComponent(appId)}/settings`, {
+        method: "PUT",
+        body: JSON.stringify({ expose_solid_hosted_header: expose }),
+      });
+      toast(expose ? "Enabled X-Solid-Hosted HTTP response header." : "Disabled X-Solid-Hosted HTTP response header.");
+      await refreshAll();
+    } catch (e) {
+      toast(e.message, true);
+      await refreshAll();
+    }
+  });
+
+  // Free Health Sidecar & Webhooks (per-app)
+  $("btn-deploy-sidecar")?.addEventListener("click", async () => {
+    const appId = state.selectedAppId;
+    const file = $("app-detail-sidecar-file")?.files?.[0];
+    if (!appId || !file) return toast("Select a health sidecar .solid file", true);
+    try {
+      const buf = await file.arrayBuffer();
+      const res = await api(`/api/apps/${encodeURIComponent(appId)}/health-sidecar`, {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: new Uint8Array(buf),
+      });
+      $("app-detail-sidecar-file").value = "";
+      const st = res.health?.status ? ` (${res.health.status})` : "";
+      toast(`Deployed free health sidecar ${res.sidecar_sha256.slice(0, 12)}…${st}`);
+      await refreshAll();
+    } catch (e) { toast(e.message, true); }
+  });
+
+  $("btn-check-health")?.addEventListener("click", async () => {
+    const appId = state.selectedAppId;
+    if (!appId) return;
+    try {
+      const res = await api(`/api/apps/${encodeURIComponent(appId)}/health/check`, {
+        method: "POST",
+        body: "{}",
+      });
+      const st = res.health?.status || "unknown";
+      const detail = res.health?.detail ? ` — ${res.health.detail}` : "";
+      toast(`Health check: ${st}${detail}`, st === "issue");
+      await refreshAll();
+    } catch (e) { toast(e.message, true); }
+  });
+
+  $("btn-remove-sidecar")?.addEventListener("click", async () => {
+    const appId = state.selectedAppId;
+    if (!appId) return;
+    try {
+      await api(`/api/apps/${encodeURIComponent(appId)}/health-sidecar`, { method: "DELETE" });
+      toast("Removed health sidecar");
+      await refreshAll();
+    } catch (e) { toast(e.message, true); }
+  });
+
+  $("btn-save-webhook")?.addEventListener("click", async () => {
+    const appId = state.selectedAppId;
+    const url = $("webhook-url")?.value?.trim();
+    const rawHeaders = $("webhook-headers")?.value?.trim();
+    const secret = $("webhook-secret")?.value?.trim();
+    if (!appId || !url) return toast("Enter an HTTPS webhook URL", true);
+    let headersObj = {};
+    if (rawHeaders) {
+      try {
+        const parsed = JSON.parse(rawHeaders);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Headers must be a JSON object");
+        }
+        headersObj = parsed;
+      } catch (e) {
+        return toast(`Invalid custom headers JSON: ${e.message}`, true);
+      }
+    }
+    try {
+      await api(`/api/apps/${encodeURIComponent(appId)}/health-webhook`, {
+        method: "PUT",
+        body: JSON.stringify({
+          url,
+          headers: headersObj,
+          secret: secret || null,
+        }),
+      });
+      $("webhook-headers").value = "";
+      $("webhook-secret").value = "";
+      toast("Saved health & deployment webhook (headers & secret encrypted at rest)");
+      await refreshAll();
+    } catch (e) { toast(e.message, true); }
+  });
+
+  $("btn-clear-webhook")?.addEventListener("click", async () => {
+    const appId = state.selectedAppId;
+    if (!appId) return;
+    try {
+      await api(`/api/apps/${encodeURIComponent(appId)}/health-webhook`, { method: "DELETE" });
+      $("webhook-url").value = "";
+      $("webhook-headers").value = "";
+      $("webhook-secret").value = "";
+      toast("Cleared health webhook");
+      await refreshAll();
+    } catch (e) { toast(e.message, true); }
+  });
+
+  // solid-storage (BYO S3/R2 on App Detail Page)
   $("btn-mount-s3")?.addEventListener("click", async () => {
-    const appId = $("s3-app-select").value;
-    if (!appId) return toast("Select a target app first", true);
+    const appId = state.selectedAppId;
+    if (!appId) return;
     try {
       const r = await api(`/api/apps/${encodeURIComponent(appId)}/storage`, {
         method: "POST",
@@ -1000,7 +1537,7 @@
     } catch (e) { toast(e.message, true); }
   });
 
-  // Env Vars
+  // Env Vars (Org on main tab, App on App Detail Page)
   $("btn-set-org-env")?.addEventListener("click", async () => {
     try {
       await api("/api/org/env", {
@@ -1017,10 +1554,9 @@
       await refreshAll();
     } catch (e) { toast(e.message, true); }
   });
-  $("env-app-select")?.addEventListener("change", renderAppEnv);
   $("btn-set-app-env")?.addEventListener("click", async () => {
-    const appId = $("env-app-select").value;
-    if (!appId) return toast("Select an app first", true);
+    const appId = state.selectedAppId;
+    if (!appId) return;
     try {
       await api(`/api/apps/${encodeURIComponent(appId)}/env`, {
         method: "PUT",
@@ -1034,6 +1570,19 @@
       $("app-env-val").value = "";
       toast("Saved app env var");
       await refreshAll();
+    } catch (e) { toast(e.message, true); }
+  });
+
+  // Danger Zone Delete (App Detail Page -> Passkey confirmation)
+  $("btn-app-delete")?.addEventListener("click", async () => {
+    const appId = state.selectedAppId;
+    if (!appId) return;
+    try {
+      const approval = await api(`/api/apps/${encodeURIComponent(appId)}/delete/request`, {
+        method: "POST",
+        body: "{}",
+      });
+      showDeleteApprovalPanel(approval);
     } catch (e) { toast(e.message, true); }
   });
 
@@ -1326,7 +1875,10 @@
     });
 
     await refreshAll();
-    if (["packages", "base_apps", "credits"].includes(params.get("checkout") || "") || window.location.hash === "#billing") {
+    const initialAppId = params.get("app");
+    if (initialAppId && state.apps.some((a) => a.app_id === initialAppId)) {
+      openAppDetail(initialAppId, { pushUrl: false });
+    } else if (["packages", "base_apps", "credits"].includes(params.get("checkout") || "") || window.location.hash === "#billing") {
       switchTab("billing");
     } else if (window.location.hash === "#mcp") {
       switchTab("mcp");

@@ -323,7 +323,7 @@
             </div>
             <button class="qs-done-toggle" type="button" data-step-toggle="core-install" aria-pressed="false">Mark done</button>
           </div>
-          <p>Install the <code>solid</code> CLI and all 23 plugins (22 languages + Grexie Pages) into <code>~/.solid</code>, linked at <code>~/.local/bin/solid</code>. You can <a href="/install.sh" target="_blank" rel="noopener noreferrer">inspect <code>install.sh</code></a> before running it.</p>
+          <p>Install the <code>solid</code> CLI and all 29 plugins (22 languages, Grexie Pages, and 6 native packagers) into <code>~/.solid</code>, linked at <code>~/.local/bin/solid</code>. You can <a href="/install.sh" target="_blank" rel="noopener noreferrer">inspect <code>install.sh</code></a> before running it.</p>
 
           <div class="qs-tabs" role="tablist" aria-label="Operating system and architecture">
             <button class="qs-tab is-active" type="button" role="tab" aria-selected="true" data-platform-tab="darwin-arm64">macOS Apple silicon</button>
@@ -348,7 +348,7 @@ solid --version &amp;&amp; solid plugins</code></pre>
           <div class="qs-expected">
             <div class="qs-expected-head">Expected output</div>
             <pre><code id="qs-install-expected">solid 0.9.0
-23 plugins installed in ~/.solid (22 languages + Grexie Pages)</code></pre>
+29 plugins installed in ~/.solid (23 language/site + 6 native packagers)</code></pre>
           </div>
 
           <div class="qs-callout">
@@ -610,11 +610,12 @@ Hello from Solid!</code></pre>
                 </div>
               </div>
               <pre><code id="qs-compose-cmd">cp .env.example .env
-docker compose up --build -d
+docker compose up -d
 docker compose logs -f app</code></pre>
             </div>
 
             <ul>
+              <li><strong>Signed image preserved:</strong> <code>docker compose up -d</code> runs the signed <code>solid-quickstart-&lt;lang&gt;:local</code> image you built in step 7 (do not pass <code>--build</code> unless you configure a Compose build secret for <code>.solid-signing.key</code>, otherwise Compose rebuilds unsigned).</li>
               <li><strong>Port mapping:</strong> binds to <code>127.0.0.1:8080:8080</code> locally so it is not exposed on LAN/public interfaces by accident. On a public server, either put Caddy in front (below) or change to <code>8080:8080</code> behind your reverse proxy.</li>
               <li><strong>Environment &amp; secrets:</strong> edit <code>.env</code> (ignored by Git and <code>.dockerignore</code>) for ordinary config like <code>GREETING</code>. For sensitive credentials, uncomment the <code>secrets:</code> section in <code>docker-compose.yml</code> so Docker mounts them read-only under <code>/run/secrets/</code>.</li>
               <li id="qs-docker-volume-note">Writable storage: the named volume <code>app_data</code> mounts at <code>/data</code> via <code>SOLID_MOUNT=/data:/data</code> while the container root filesystem stays read-only.</li>
@@ -633,7 +634,7 @@ docker compose logs -f app</code></pre>
                     <button class="qs-copy-btn" type="button" data-copy-target="qs-caddy-cmd" data-copy-step="8" data-copy-block="caddy_up">Copy</button>
                   </div>
                 </div>
-                <pre><code id="qs-caddy-cmd">docker compose --profile https up --build -d
+                <pre><code id="qs-caddy-cmd">docker compose --profile https up -d
 curl -ik https://localhost/</code></pre>
               </div>
               <div id="qs-docker-caddy-files"></div>
@@ -863,7 +864,7 @@ Hello from Solid!</code></pre>
         </details>
         <details>
           <summary>Missing language plugin error during <code>solid build</code></summary>
-          <p>Run <code>solid plugins</code> to verify all 23 plugins are present in <code>$SOLID_HOME</code> (default <code>~/.solid</code>). Re-run <code>curl -fsSL https://solid.grexie.com/install.sh | sh</code> to refresh them.</p>
+          <p>Run <code>solid plugins</code> to verify all 29 plugins (22 languages, Grexie Pages, and 6 native packagers) are present in <code>$SOLID_HOME</code> (default <code>~/.solid</code>). Re-run <code>curl -fsSL https://solid.grexie.com/install.sh | sh</code> to refresh them.</p>
         </details>
         <details id="qs-closing-docker">
           <summary>Docker build fails with signing key or BuildKit error</summary>

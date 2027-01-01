@@ -23,7 +23,7 @@
   <meta name="twitter:description" content="40-day free Starter trial (no card), sub-ms .csolid cold starts, BYO S3 VFS, Lambda-model WebSockets, Passkey RBAC, and one-click MCP." />
   <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d" />
   <link rel="stylesheet" href="/styles.css?v=20270101c" />
-  <link rel="stylesheet" href="/hosted.css?v=20270101c" />
+  <link rel="stylesheet" href="/hosted.css?v=20270101f" />
   <meta name="posthog-token" content="phc_tSF2nrSdG2W2uPfxxtgde7UYxqQZSD6PSs4MvJdoETLx" />
   <meta name="posthog-host" content="https://p.grexie.com" />
   <meta name="posthog-ui-host" content="https://us.posthog.com" />
@@ -111,7 +111,8 @@
             <h3><code>solid-hosted</code> MCP Server</h3>
             <p>
               Point any OAuth-capable MCP client at <code>https://solid.grexie.com/mcp</code> to sign up with a single
-              Passkey prompt, deploy to your automatic 40-day trial, manage packages, secrets, BYO S3 buckets, and custom domains.
+              Passkey prompt, deploy apps or multi-service <strong>Solid Stacks</strong>, attach <strong>free health sidecars</strong> and webhooks,
+              and manage packages, secrets, BYO S3 buckets, and custom domains.
             </p>
             <div style="display:flex;flex-wrap:wrap;gap:8px">
               <a class="btn btn-primary btn-sm" href="cursor://anysphere.cursor-deeplink/mcp/install?name=solid-hosted&amp;config=eyJ1cmwiOiJodHRwczovL3NvbGlkLmdyZXhpZS5jb20vbWNwIn0=">Add to Cursor</a>
@@ -168,6 +169,41 @@ curl -fsS https://solid.grexie.com/llms.txt</pre>
       </div>
 
       <div class="bento-3">
+        <article class="bento-card span-2" id="stacks">
+          <span class="bento-tag">Solid Stacks · solid-stack.yml &amp; Private solid-vnet</span>
+          <h3>Multi-Service Stacks with Atomic Rollout &amp; Private Networking.</h3>
+          <p>
+            Compose APIs, workers, gateways, and shared persistent S3 volumes in a single <code>solid-stack.yml</code>
+            file — run locally with <code>solid run solid-stack.yml</code> and deploy atomically with
+            <code>solid deploy</code> or MCP <code>solid_hosted_deploy_stack</code>. Services on <code>default</code>
+            receive instant <code>*.grexie.dev</code> HTTPS, whilst named networks stay strictly private over
+            <code>solid-vnet</code>. Staged deployments activate only when <strong>every</strong> service passes health
+            checks — otherwise the <strong>entire stack rolls back atomically</strong> to the previous version.
+          </p>
+          <pre class="stack-yaml-mini">name: my-platform
+networks:
+  default: {}           # Public HTTPS (*.grexie.dev)
+  internal: { internal: true }  # Private solid-vnet only
+volumes:
+  uploads: {}           # Platform-managed S3 volume
+services:
+  web:    { solid: ./web.solid, networks: [default, internal], volumes: ["uploads:/data:ro"] }
+  worker: { solid: ./worker.solid, networks: [internal], volumes: ["uploads:/data"] }</pre>
+        </article>
+
+        <article class="bento-card" id="health-sidecars">
+          <span class="bento-tag" style="color:#1f8a3c">Free Health Sidecars &amp; Webhooks</span>
+          <h3>Zero-Cost Probes &amp; Automatic Rollback.</h3>
+          <p>
+            Attach an optional <strong>free</strong> Wasm health sidecar to any app at any time (10M gas/call; mounts
+            <strong>only</strong> the target app at <code>http://sidecar/</code>). New deployments only reach public
+            traffic once the sidecar returns healthy (up to 12 auto-backoff retries, rolling back the app or entire stack
+            on failure). Steady-state checks run automatically (<strong>Starter:</strong> 1/hr · <strong>Pro:</strong>
+            1/min · <strong>Scale:</strong> 15s) with live <strong>Healthy</strong> / <strong>Issue</strong> console
+            status and custom-header HTTPS webhooks (one aggregated webhook per stack).
+          </p>
+        </article>
+
         <article class="bento-card span-2">
           <span class="bento-tag">solid-storage · Writable VFS</span>
           <h3>Bring Your Own S3-Compatible Bucket.</h3>
@@ -290,7 +326,8 @@ curl -fsS https://solid.grexie.com/llms.txt</pre>
             <li><strong>10 MB</strong> <code>solid:db</code> DynamoDB bucket per app</li>
             <li><strong>256 MiB / mo</strong> metered zero-trust external egress</li>
             <li><strong>1 custom domain</strong> (Cloudflare for SaaS) + <code>*.grexie.dev</code></li>
-            <li>BYO S3 <code>solid-storage</code>, WebSockets, Passkey RBAC &amp; MCP</li>
+            <li><strong>Free health sidecar</strong> (1/hr live · 12 deploy retries + rollback)</li>
+            <li>BYO S3 <code>solid-storage</code>, Solid Stacks, WebSockets, RBAC &amp; MCP</li>
           </ul>
           <div class="tier-qty-row">
             <label for="qty-starter">Starter slots</label>
@@ -321,7 +358,8 @@ curl -fsS https://solid.grexie.com/llms.txt</pre>
             <li><strong>50 MB</strong> <code>solid:db</code> DynamoDB bucket per app</li>
             <li><strong>1 GiB / mo</strong> metered zero-trust external egress</li>
             <li><strong>1 custom domain</strong> (Cloudflare for SaaS) + <code>*.grexie.dev</code></li>
-            <li>Full remote <code>solid-debug</code>, BYO S3, WebSockets &amp; MCP</li>
+            <li><strong>Free health sidecar</strong> (1/min live · 12 deploy retries + rollback)</li>
+            <li>Full remote <code>solid-debug</code>, Solid Stacks, BYO S3, WebSockets &amp; MCP</li>
           </ul>
           <div class="tier-qty-row">
             <label for="qty-pro">Pro slots</label>
@@ -352,7 +390,8 @@ curl -fsS https://solid.grexie.com/llms.txt</pre>
             <li><strong>250 MB</strong> <code>solid:db</code> DynamoDB bucket per app</li>
             <li><strong>5 GiB / mo</strong> metered zero-trust external egress</li>
             <li><strong>3 custom domains</strong> (Cloudflare for SaaS) + <code>*.grexie.dev</code></li>
-            <li>Full remote <code>solid-debug</code>, BYO S3, WebSockets &amp; MCP</li>
+            <li><strong>Free health sidecar</strong> (15s live · 12 deploy retries + rollback)</li>
+            <li>Full remote <code>solid-debug</code>, Solid Stacks, BYO S3, WebSockets &amp; MCP</li>
           </ul>
           <div class="tier-qty-row">
             <label for="qty-scale">Scale slots</label>

@@ -61,9 +61,15 @@ verify_sha256() {
 # Inspects archive paths and member types BEFORE `tar -xzf` touches disk, aborting on
 # absolute paths, `..` traversal components, symlinks (l), hardlinks (h), devices (c/b),
 # FIFOs (p), or any non-regular/non-directory member.
+TAR_EXTRA_FLAGS=""
+if tar --version 2>/dev/null | grep -qi "gnu tar"; then
+  TAR_EXTRA_FLAGS="--warning=no-unknown-keyword"
+fi
+
 validate_tarball() {
   _archive="$1"
-  _bad_paths="$(tar -tzf "$_archive" | awk '
+  # shellcheck disable=SC2086
+  _bad_paths="$(tar $TAR_EXTRA_FLAGS -tzf "$_archive" | awk '
     /^\// { print "absolute path: " $0; exit }
     /(^|\/)\.\.(\/|$)/ { print "path traversal: " $0; exit }
   ')"
@@ -71,7 +77,8 @@ validate_tarball() {
     echo "error: refusing unsafe archive $_archive ($_bad_paths)" >&2
     exit 1
   fi
-  _bad_types="$(tar -tvzf "$_archive" | awk '
+  # shellcheck disable=SC2086
+  _bad_types="$(tar $TAR_EXTRA_FLAGS -tvzf "$_archive" | awk '
     NF > 0 {
       t = substr($1, 1, 1)
       if (t != "-" && t != "d") {
@@ -113,7 +120,8 @@ if [ "$HTTP_CODE" = "200" ] && [ -s "$TMP_DIR/solid.tar.gz" ]; then
   validate_tarball "$TMP_DIR/solid.tar.gz"
   EXTRACT_BIN_DIR="$TMP_DIR/extract-bin"
   mkdir -p "$EXTRACT_BIN_DIR"
-  tar -xzf "$TMP_DIR/solid.tar.gz" -C "$EXTRACT_BIN_DIR"
+  # shellcheck disable=SC2086
+  tar $TAR_EXTRA_FLAGS -xzf "$TMP_DIR/solid.tar.gz" -C "$EXTRACT_BIN_DIR"
   BIN_SRC="$(find "$EXTRACT_BIN_DIR" -maxdepth 2 -type f ! -type l -name solid | head -n 1)"
   if [ -z "$BIN_SRC" ] || [ -L "$BIN_SRC" ] || [ ! -f "$BIN_SRC" ]; then
     echo "error: solid binary missing or not a regular file in archive" >&2
@@ -148,7 +156,8 @@ if curl --proto '=https' --tlsv1.2 -fsSL "$BASE_URL/downloads/solid-plugins.tar.
   validate_tarball "$TMP_DIR/solid-plugins.tar.gz"
   EXTRACT_PLUGINS_DIR="$TMP_DIR/extract-plugins"
   mkdir -p "$EXTRACT_PLUGINS_DIR"
-  tar -xzf "$TMP_DIR/solid-plugins.tar.gz" -C "$EXTRACT_PLUGINS_DIR"
+  # shellcheck disable=SC2086
+  tar $TAR_EXTRA_FLAGS -xzf "$TMP_DIR/solid-plugins.tar.gz" -C "$EXTRACT_PLUGINS_DIR"
   for f in "$EXTRACT_PLUGINS_DIR"/*.solid-plugin; do
     [ -e "$f" ] || continue
     if [ -L "$f" ] || [ ! -f "$f" ]; then
@@ -183,4 +192,10 @@ esac
 
 VER="$("$SOLID_HOME/solid" --version 2>/dev/null || echo solid)"
 COUNT="$(ls -1 "$SOLID_HOME"/*.solid-plugin 2>/dev/null | wc -l | tr -d ' ')"
-printf 'Installed %s + %s plugins -> %s (linked %s/solid)\n' "$VER" "$COUNT" "$SOLID_HOME" "$BIN_DIR"
+PKG_COUNT="$(ls -1 "$SOLID_HOME"/pkg-*.solid-plugin 2>/dev/null | wc -l | tr -d ' ')"
+LANG_COUNT="$((COUNT - PKG_COUNT))"
+if [ "$PKG_COUNT" -gt 0 ]; then
+  printf 'Installed %s + %s plugins (%s language/site + %s native packagers) -> %s (linked %s/solid)\n' "$VER" "$COUNT" "$LANG_COUNT" "$PKG_COUNT" "$SOLID_HOME" "$BIN_DIR"
+else
+  printf 'Installed %s + %s plugins -> %s (linked %s/solid)\n' "$VER" "$COUNT" "$SOLID_HOME" "$BIN_DIR"
+fi

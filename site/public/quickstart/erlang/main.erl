@@ -2,4 +2,8 @@
 -export([handle_request/0]).
 
 handle_request() ->
-    "Hello from Solid!\n".
+    Custom = getenv("GREETING"),
+    case Custom of
+        "" -> "Hello from Solid!\n";
+        _ -> Custom ++ "\n"
+    end.

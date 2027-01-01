@@ -867,7 +867,6 @@ fn pg_json(status: u16, body: &str) -> hyper::Response<Full<Bytes>> {
         .header("x-content-type-options", "nosniff")
         .header("x-frame-options", "DENY")
         .header("referrer-policy", "no-referrer")
-        .header("x-solid-hosted", "ecs-fargate")
         .body(Full::new(Bytes::from(body.as_bytes().to_vec())))
         .unwrap()
 }

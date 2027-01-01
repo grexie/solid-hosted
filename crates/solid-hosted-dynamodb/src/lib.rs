@@ -1679,17 +1679,62 @@ impl ControlPlaneStore {
         Ok(())
     }
 
+    fn serialize_stack(&self, stack: &StackRecord) -> Result<String> {
+        if let Some(c) = &self.secrets_cipher {
+            let sealed = c.seal_stack_record(stack)?;
+            Ok(serde_json::to_string(&sealed)?)
+        } else if stack.health_webhook.is_none() || allow_unsealed_secrets_dev() {
+            Ok(serde_json::to_string(stack)?)
+        } else {
+            anyhow::bail!(
+                "refusing to persist StackRecord with webhook headers/secret without SOLID_SECRETS_ENCRYPTION_KEY"
+            )
+        }
+    }
+
+    fn deserialize_stack(&self, json: &str) -> Result<StackRecord> {
+        let rec = serde_json::from_str::<StackRecord>(json)?;
+        if let Some(c) = &self.secrets_cipher {
+            Ok(c.unseal_stack_record(&rec)?)
+        } else {
+            Ok(rec)
+        }
+    }
+
     pub async fn save_stack(&self, stack: &StackRecord) -> Result<()> {
-        self.put_meta(&format!("STACK#{}", stack.stack_id), "STACK", stack)
-            .await?;
+        let json = self.serialize_stack(stack)?;
+        self.client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(format!("STACK#{}", stack.stack_id)))
+            .item("sk", AttributeValue::S("STACK".to_string()))
+            .item("record_json", AttributeValue::S(json))
+            .send()
+            .await
+            .context("control-plane save_stack failed")?;
         self.bump_control_version_best_effort(ControlVersionBump::stacks())
             .await;
         Ok(())
     }
 
     pub async fn load_stack(&self, stack_id: &str) -> Result<Option<StackRecord>> {
-        self.load_json_item(&format!("STACK#{stack_id}"), "STACK")
+        let out = self
+            .client
+            .get_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(format!("STACK#{stack_id}")))
+            .key("sk", AttributeValue::S("STACK".to_string()))
+            .consistent_read(true)
+            .send()
             .await
+            .context("control-plane load_stack failed")?;
+        let Some(row) = out.item() else {
+            return Ok(None);
+        };
+        let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) else {
+            return Ok(None);
+        };
+        Ok(Some(self.deserialize_stack(json)?))
     }
 
     pub async fn delete_stack(&self, stack_id: &str) -> Result<()> {
@@ -1713,7 +1758,7 @@ impl ControlPlaneStore {
         let mut list = Vec::with_capacity(rows.len());
         for row in rows {
             if let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) {
-                if let Ok(rec) = serde_json::from_str::<StackRecord>(json) {
+                if let Ok(rec) = self.deserialize_stack(json) {
                     list.push(rec);
                 }
             }
@@ -1800,7 +1845,7 @@ impl ControlPlaneStore {
             stack_item.insert("sk".into(), AttributeValue::S("STACK".to_string()));
             stack_item.insert(
                 "record_json".into(),
-                AttributeValue::S(serde_json::to_string(stack)?),
+                AttributeValue::S(self.serialize_stack(stack)?),
             );
             tx_items.push(
                 TransactWriteItem::builder()
@@ -2564,6 +2609,18 @@ impl ControlPlaneStore {
     pub async fn save_custom_hostname(&self, rec: &CustomHostnameRecord) -> Result<()> {
         let clean = rec.hostname.trim().trim_end_matches('.').to_ascii_lowercase();
         self.put_meta(&format!("CUSTOM_HOST#{clean}"), "CUSTOM_HOST", rec)
+            .await?;
+        self.bump_control_version_best_effort(ControlVersionBump::custom_hostnames())
+            .await;
+        Ok(())
+    }
+
+    pub async fn delete_custom_hostname(&self, hostname: &str) -> Result<()> {
+        let clean = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        self.delete_json_item(&format!("CUSTOM_HOST#{clean}"), "CUSTOM_HOST")
             .await?;
         self.bump_control_version_best_effort(ControlVersionBump::custom_hostnames())
             .await;

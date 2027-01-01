@@ -102,6 +102,10 @@ pub struct StackRecord {
     pub version: u64,
     pub created_at_epoch_s: u64,
     pub updated_at_epoch_s: u64,
+    /// Optional HTTPS webhook receiving one aggregated event for the entire stack on new
+    /// stack activations and post-deployment live health transitions.
+    #[serde(default)]
+    pub health_webhook: Option<crate::HealthWebhookConfig>,
 }
 
 impl StackRecord {

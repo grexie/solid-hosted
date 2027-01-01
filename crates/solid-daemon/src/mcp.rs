@@ -289,22 +289,28 @@ fn required_scope_for_tool(tool: &str, args: &serde_json::Value) -> Option<&'sta
         "solid_hosted_account_status"
         | "solid_hosted_list_apps"
         | "solid_hosted_list_packages"
-        | "solid_hosted_list_stacks" => Some("apps:read"),
+        | "solid_hosted_list_stacks"
+        | "solid_hosted_get_app_health" => Some("apps:read"),
         "solid_hosted_debug_metrics" => Some("debug:read"),
         "solid_hosted_create_app"
         | "solid_hosted_assign_package"
         | "solid_hosted_unassign_package"
+        | "solid_hosted_set_health_webhook"
         | "solid_hosted_delete_app"
         | "solid_hosted_delete_stack" => Some("apps:write"),
         "solid_hosted_create_deploy_upload"
         | "solid_hosted_deploy_solid"
+        | "solid_hosted_deploy_health_sidecar"
+        | "solid_hosted_delete_health_sidecar"
         | "solid_hosted_deploy_stack"
         | "solid_hosted_commit_stack_deploy"
         | "solid_hosted_abort_stack_deploy" => Some("apps:deploy"),
         "solid_hosted_set_app_env" => Some("env:app"),
         "solid_hosted_set_org_env" => Some("env:org"),
         "solid_hosted_mount_storage" => Some("storage:write"),
-        "solid_hosted_add_custom_domain" => Some("domains:write"),
+        "solid_hosted_add_custom_domain" | "solid_hosted_set_default_domain_routing" => {
+            Some("domains:write")
+        }
         "solid_hosted_manage_users" => {
             if args["action"].as_str().unwrap_or("list") == "list" {
                 Some("apps:read")
@@ -837,6 +843,78 @@ async fn execute_tool(
             Ok(serde_json::to_value(ch).unwrap())
         }
 
+        "solid_hosted_set_default_domain_routing" => {
+            if ctx.trial_scoped {
+                return Err(
+                    "Trial-scoped agent credentials cannot modify default-domain routing settings."
+                        .into(),
+                );
+            }
+            if !ctx.user.role.can_deploy_and_edit_apps() {
+                return Err("forbidden: Developer, Manager, or Owner role required".into());
+            }
+            let app_id = args["app_id"].as_str().ok_or("missing 'app_id'")?;
+            let mut rec = ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
+            let enabled = args["default_domain_routing_enabled"].as_bool();
+            let expose_hdr = args["expose_solid_hosted_header"].as_bool();
+            let target_raw = args["target_domain"]
+                .as_str()
+                .or_else(|| args["redirect_to"].as_str())
+                .map(str::trim);
+            if enabled.is_some() || target_raw.is_some() {
+                let disable_direct = match (enabled, target_raw) {
+                    (Some(true), _) => false,
+                    (Some(false), _) => true,
+                    (None, Some("")) => false,
+                    (None, Some(_)) => true,
+                    (None, None) => false,
+                };
+                if !disable_direct {
+                    rec.redirect_default_domain_to = None;
+                } else {
+                    let active_custom = rec.active_custom_domains();
+                    if active_custom.is_empty() {
+                        return Err(
+                            "Attach and verify at least one active custom domain before disabling direct default-subdomain routing."
+                                .into(),
+                        );
+                    }
+                    let chosen = match target_raw
+                        .map(solid_hosted_common::normalize_domain_key)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(dom) => {
+                            if !active_custom.iter().any(|d| d == &dom) {
+                                return Err(format!(
+                                    "Target redirect domain '{dom}' must be an active, verified custom domain on this app."
+                                ));
+                            }
+                            dom
+                        }
+                        None => active_custom[0].clone(),
+                    };
+                    rec.redirect_default_domain_to = Some(chosen);
+                }
+            }
+            if let Some(v) = expose_hdr {
+                rec.expose_solid_hosted_header = v;
+            }
+            if let Some(store) = &daemon.control_store {
+                store
+                    .save_tenant(&rec)
+                    .await
+                    .map_err(|e| format!("failed to persist default-domain routing: {e}"))?;
+            }
+            daemon.registry.upsert_tenant(rec.clone());
+            let target = rec.active_default_domain_redirect_target();
+            Ok(serde_json::json!({
+                "app_id": rec.tenant_id,
+                "default_domain_routing_enabled": target.is_none(),
+                "redirect_default_domain_to": target,
+                "expose_solid_hosted_header": rec.expose_solid_hosted_header
+            }))
+        }
+
         "solid_hosted_manage_users" => {
             if ctx.trial_scoped {
                 return Err(
@@ -1103,6 +1181,296 @@ async fn execute_tool(
                 );
             }
             Ok(out)
+        }
+
+        "solid_hosted_deploy_health_sidecar" => {
+            if !ctx.user.role.can_deploy_and_edit_apps() {
+                return Err("forbidden: Developer, Manager, or Owner role required".into());
+            }
+            let app_id = args["app_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("missing required parameter 'app_id'")?;
+            ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
+
+            if args["create_upload_url"].as_bool().unwrap_or(false) {
+                let ttl = args["ttl_seconds"].as_u64().unwrap_or(300);
+                let scope = format!("sidecar:{app_id}");
+                let (ticket, exp, ttl_eff) = daemon.mint_deploy_upload_ticket(&scope, ttl);
+                let base = crate::oauth::public_base_url();
+                let upload_url =
+                    format!("{base}/api/apps/{app_id}/health-sidecar/upload/{ticket}");
+                return Ok(serde_json::json!({
+                    "app_id": app_id,
+                    "upload_url": upload_url,
+                    "method": "POST",
+                    "content_type": "application/octet-stream",
+                    "expires_at_epoch_s": exp,
+                    "expires_in_seconds": ttl_eff,
+                    "max_bytes": 16 * 1024 * 1024,
+                    "single_use": true,
+                    "free": true,
+                    "curl_example": format!("curl -fsS -X POST -H 'Content-Type: application/octet-stream' --data-binary @sidecar.solid '{upload_url}'")
+                }));
+            }
+
+            let solid_bytes: Vec<u8> = if let Some(url) = args["solid_url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                fetch_solid_https_url(url).await?
+            } else if let Some(b64) = args["solid_base64"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("invalid base64 solid_base64: {e}"))?
+            } else {
+                return Err(
+                    "provide 'solid_base64', 'solid_url', or 'create_upload_url: true'".into(),
+                );
+            };
+
+            let (sha, _) = crate::health_sidecar::deploy_health_sidecar(
+                daemon,
+                app_id,
+                bytes::Bytes::from(solid_bytes),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let health = daemon
+                .registry
+                .get_tenant(app_id)
+                .map(|r| crate::health_sidecar::health_state_json(daemon, &r))
+                .unwrap_or(serde_json::Value::Null);
+            Ok(serde_json::json!({
+                "status": "deployed",
+                "app_id": app_id,
+                "health_sidecar_sha256": sha,
+                "free": true,
+                "health": health
+            }))
+        }
+
+        "solid_hosted_delete_health_sidecar" => {
+            if !ctx.user.role.can_deploy_and_edit_apps() {
+                return Err("forbidden: Developer, Manager, or Owner role required".into());
+            }
+            let app_id = args["app_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("missing required parameter 'app_id'")?;
+            ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
+            let removed = crate::health_sidecar::delete_health_sidecar(daemon, app_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({
+                "app_id": app_id,
+                "removed": removed
+            }))
+        }
+
+        "solid_hosted_get_app_health" => {
+            let run_check = args["run_check"].as_bool().unwrap_or(false);
+            if run_check && !ctx.user.role.can_deploy_and_edit_apps() {
+                return Err("forbidden: Developer, Manager, or Owner role required for run_check".into());
+            }
+
+            if let Some(app_id) = args["app_id"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            {
+                ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
+                let outcome = if run_check {
+                    let (_, out) = crate::health_sidecar::run_manual_health_check(daemon, app_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Some(out)
+                } else {
+                    None
+                };
+                let rec = daemon
+                    .registry
+                    .get_tenant(app_id)
+                    .ok_or_else(|| format!("app '{app_id}' not found"))?;
+                return Ok(serde_json::json!({
+                    "app_id": app_id,
+                    "release_sha256": rec.active_release_sha256,
+                    "health": crate::health_sidecar::health_state_json(daemon, &rec),
+                    "check_outcome": outcome,
+                }));
+            }
+
+            if let Some(stack_ref) = args["stack_id"]
+                .as_str()
+                .or_else(|| args["stack_name"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let stack = daemon
+                    .stacks
+                    .get_stack(stack_ref)
+                    .filter(|s| s.org_id == ctx.org.account_id)
+                    .or_else(|| daemon.stacks.find_by_org_and_name(&ctx.org.account_id, stack_ref))
+                    .ok_or_else(|| format!("stack '{stack_ref}' not found"))?;
+                let mut services = serde_json::Map::new();
+                let mut any_issue = false;
+                let mut any_sidecar = false;
+                for (svc_name, svc) in &stack.services {
+                    if run_check {
+                        if let Some(t) = daemon.registry.get_tenant(&svc.tenant_id) {
+                            if t.health_sidecar_sha256.is_some()
+                                && t.active_release_sha256.is_some()
+                            {
+                                let _ = crate::health_sidecar::run_manual_health_check(
+                                    daemon,
+                                    &svc.tenant_id,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    if let Some(t) = daemon.registry.get_tenant(&svc.tenant_id) {
+                        if t.health_sidecar_sha256.is_some() {
+                            any_sidecar = true;
+                            if t.health_state.status == solid_hosted_common::AppHealthStatus::Issue
+                            {
+                                any_issue = true;
+                            }
+                        }
+                        services.insert(
+                            svc_name.clone(),
+                            serde_json::json!({
+                                "app_id": svc.tenant_id,
+                                "release_sha256": t.active_release_sha256,
+                                "health": crate::health_sidecar::health_state_json(daemon, &t),
+                            }),
+                        );
+                    }
+                }
+                let overall = if !any_sidecar {
+                    "none"
+                } else if any_issue {
+                    "issue"
+                } else {
+                    "healthy"
+                };
+                return Ok(serde_json::json!({
+                    "stack_id": stack.stack_id,
+                    "stack_name": stack.name,
+                    "version": stack.version,
+                    "status": overall,
+                    "health_webhook": stack.health_webhook.as_ref().map(|w| w.public_view()),
+                    "services": services,
+                }));
+            }
+
+            // Org-wide health summary across all visible apps
+            let apps: Vec<serde_json::Value> = daemon
+                .registry
+                .list_tenants()
+                .into_iter()
+                .filter(|t| {
+                    t.owner_account_id.as_deref() == Some(ctx.org.account_id.as_str())
+                        && ctx.can_access_app(&t.tenant_id).is_ok()
+                })
+                .map(|t| {
+                    serde_json::json!({
+                        "app_id": t.tenant_id,
+                        "domains": t.domains,
+                        "stack_id": t.stack_id,
+                        "stack_service": t.stack_service,
+                        "release_sha256": t.active_release_sha256,
+                        "health": crate::health_sidecar::health_state_json(daemon, &t),
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "org_id": ctx.org.account_id,
+                "apps": apps,
+            }))
+        }
+
+        "solid_hosted_set_health_webhook" => {
+            if !ctx.user.role.can_deploy_and_edit_apps() {
+                return Err("forbidden: Developer, Manager, or Owner role required".into());
+            }
+            let clear = args["clear"].as_bool().unwrap_or(false);
+            let raw_url = args["url"].as_str().map(str::trim).unwrap_or("");
+            let mut headers_map = BTreeMap::new();
+            if let Some(obj) = args["headers"].as_object() {
+                for (k, v) in obj {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| format!("webhook header '{k}' value must be a string"))?;
+                    headers_map.insert(k.clone(), s.to_string());
+                }
+            }
+            let secret = args["secret"].as_str();
+            let allow_lb = daemon
+                .allow_loopback_health_webhooks
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let new_cfg = if clear || raw_url.is_empty() {
+                None
+            } else {
+                Some(
+                    crate::health_sidecar::validate_health_webhook_config(
+                        raw_url,
+                        &headers_map,
+                        secret,
+                        allow_lb,
+                    )
+                    .await?,
+                )
+            };
+
+            if let Some(stack_ref) = args["stack_id"]
+                .as_str()
+                .or_else(|| args["stack_name"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mut stack = daemon
+                    .stacks
+                    .get_stack(stack_ref)
+                    .filter(|s| s.org_id == ctx.org.account_id)
+                    .or_else(|| daemon.stacks.find_by_org_and_name(&ctx.org.account_id, stack_ref))
+                    .ok_or_else(|| format!("stack '{stack_ref}' not found"))?;
+                stack.health_webhook = new_cfg;
+                stack.updated_at_epoch_s = now_epoch_s();
+                daemon.stacks.upsert_stack(stack.clone());
+                if let Some(store) = &daemon.control_store {
+                    store.save_stack(&stack).await.map_err(|e| e.to_string())?;
+                }
+                return Ok(serde_json::json!({
+                    "stack_id": stack.stack_id,
+                    "stack_name": stack.name,
+                    "webhook": stack.health_webhook.as_ref().map(|w| w.public_view()),
+                }));
+            }
+
+            let app_id = args["app_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("provide either 'app_id' or 'stack_id'/'stack_name'")?;
+            ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
+            let mut rec = daemon
+                .registry
+                .get_tenant(app_id)
+                .ok_or_else(|| format!("app '{app_id}' not found"))?;
+            rec.health_webhook = new_cfg;
+            daemon.registry.upsert_tenant(rec.clone());
+            if let Some(store) = &daemon.control_store {
+                store.save_tenant(&rec).await.map_err(|e| e.to_string())?;
+            }
+            Ok(serde_json::json!({
+                "app_id": app_id,
+                "webhook": rec.health_webhook.as_ref().map(|w| w.public_view()),
+            }))
         }
 
         "solid_hosted_delete_stack" => {
@@ -1384,6 +1752,20 @@ fn tool_definitions() -> serde_json::Value {
             }
         },
         {
+            "name": "solid_hosted_set_default_domain_routing",
+            "description": "Configure app HTTP routing & response header settings: disable/re-enable direct routing on the default *.grexie.dev / *.solid.grexie.com subdomain (308-redirecting to an active custom domain with zero fuel) and/or toggle the optional X-Solid-Hosted HTTP response header (disabled by default).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["app_id"],
+                "properties": {
+                    "app_id": { "type": "string" },
+                    "default_domain_routing_enabled": { "type": "boolean", "description": "Set false to turn off direct default-subdomain routing and 308-redirect requests to an active custom domain; set true to serve directly on the default subdomain again." },
+                    "target_domain": { "type": "string", "description": "Optional active custom domain to redirect to (defaults to the first active custom domain on the app)." },
+                    "expose_solid_hosted_header": { "type": "boolean", "description": "Optional: set true to include X-Solid-Hosted: ecs-fargate on HTTP responses (false/disabled by default)." }
+                }
+            }
+        },
+        {
             "name": "solid_hosted_manage_users",
             "description": "List org users or (Owner/Manager) invite a user with username + role to get a unique Passkey signup link, reset a user's Passkey, or enable/disable users.",
             "inputSchema": {
@@ -1481,6 +1863,65 @@ fn tool_definitions() -> serde_json::Value {
                 "properties": {
                     "app_id": { "type": "string" },
                     "approval_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "solid_hosted_deploy_health_sidecar",
+            "description": "Deploy or update a FREE health sidecar (.solid WASI Preview 2 component) for any app. The sidecar mounts only the target app at http://sidecar/, is capped at 10M gas per call (free, zero billing), gates deployments (up to 12 retries with auto-backoff before public activation, rolling back the app or entire stack on failure), and runs periodically by tier (Starter: 1/hr, Pro: 1/min, Scale: 15s).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app_id": { "type": "string" },
+                    "solid_base64": { "type": "string", "description": "Base64-encoded .solid health sidecar component (for small artifacts)" },
+                    "solid_url": { "type": "string", "description": "HTTPS URL returning the .solid health sidecar artifact" },
+                    "create_upload_url": { "type": "boolean", "description": "Mint a single-use direct binary upload URL instead of base64-encoding" },
+                    "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 900 }
+                },
+                "required": ["app_id"]
+            }
+        },
+        {
+            "name": "solid_hosted_delete_health_sidecar",
+            "description": "Remove the optional health sidecar from an app.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app_id": { "type": "string" }
+                },
+                "required": ["app_id"]
+            }
+        },
+        {
+            "name": "solid_hosted_get_app_health",
+            "description": "Query live health sidecar status (healthy / issue / unknown / none), cadence, last probe detail, rollback info, and webhook config for an app_id, stack_id/stack_name, or all org apps. Pass run_check: true (Developer+) to execute an immediate free health check.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app_id": { "type": "string" },
+                    "stack_id": { "type": "string" },
+                    "stack_name": { "type": "string" },
+                    "run_check": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "solid_hosted_set_health_webhook",
+            "description": "Configure or clear an HTTPS webhook (with arbitrary custom headers such as Authorization / X-API-Key and optional HMAC signing secret) for an app or stack. Webhooks fire ONLY when a new version activates live or when a live app transitions into/out of an unhealthy state after deployment — never for unhealthy candidates during deployment. Stack apps deliver one aggregated webhook for the entire stack.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app_id": { "type": "string", "description": "Standalone app ID (omit if targeting a stack)" },
+                    "stack_id": { "type": "string", "description": "Stack ID for a single stack-wide webhook" },
+                    "stack_name": { "type": "string", "description": "Stack name for a single stack-wide webhook" },
+                    "url": { "type": "string", "description": "Target HTTPS webhook URL (omit or pass clear: true to remove)" },
+                    "headers": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Custom HTTP headers to send with every webhook POST (stored write-only and encrypted at rest)"
+                    },
+                    "secret": { "type": "string", "description": "Optional HMAC-SHA256 signing secret for X-Solid-Health-Signature" },
+                    "clear": { "type": "boolean", "default": false }
                 }
             }
         },

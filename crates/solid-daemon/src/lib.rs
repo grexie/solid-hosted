@@ -12,6 +12,7 @@
 
 pub mod api;
 pub mod error_page;
+pub mod health_sidecar;
 pub mod mcp;
 pub mod oauth;
 pub mod passkey;
@@ -481,6 +482,8 @@ pub struct SolidDaemon {
     control_sync_state: Arc<tokio::sync::Mutex<ControlSyncState>>,
     pub(crate) stack_txs: Arc<Mutex<HashMap<String, stacks::StackDeployTx>>>,
     pub(crate) stack_commit_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) health_deploy_backoff_override: Arc<RwLock<Option<Vec<Duration>>>>,
+    pub(crate) allow_loopback_health_webhooks: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     in_flight: Arc<AtomicU64>,
     pub(crate) jit_compilations: Arc<AtomicU64>,
@@ -557,6 +560,8 @@ impl SolidDaemon {
             control_sync_state: Arc::new(tokio::sync::Mutex::new(ControlSyncState::default())),
             stack_txs: Arc::new(Mutex::new(HashMap::new())),
             stack_commit_lock: Arc::new(tokio::sync::Mutex::new(())),
+            health_deploy_backoff_override: Arc::new(RwLock::new(None)),
+            allow_loopback_health_webhooks: Arc::new(AtomicBool::new(false)),
             draining: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(AtomicU64::new(0)),
             jit_compilations: Arc::new(AtomicU64::new(0)),
@@ -1552,6 +1557,7 @@ impl SolidDaemon {
                     let _ = store.release_domain_lock(dom, app_id).await;
                 }
             }
+            rec.reconcile_default_domain_redirect();
         }
 
         // Also check swapped app's custom-domain compatibility if swapping!
@@ -3050,27 +3056,103 @@ impl SolidDaemon {
             }
         };
 
-        // 3. Build supervisor VFS mounts (S3-backed in prod, excluding `.cwasm`) & warm local LRU
-        //    keyed by `(tenant_id, sha256)` so sibling tenants never collide (SOLID-019).
+        // 3. Build supervisor VFS mounts (S3-backed in prod, excluding `.cwasm`) & candidate release.
         let mounts = self
             .build_release_vfs_mounts(tenant_id, &sha256, &manifest.mounts)
             .await?;
 
-        self.release_cache.lock().unwrap().put(
-            (tenant_id.to_string(), sha256.clone()),
-            CachedRelease {
-                component: compiled,
-                mounts,
-                exports_http,
-                playground,
-            },
-        );
+        let candidate_release = CachedRelease {
+            component: compiled,
+            mounts,
+            exports_http,
+            playground,
+        };
+
+        // 3b. Pre-activation Health Sidecar Gate:
+        //     If a health sidecar is assigned to this app, the candidate release MUST pass
+        //     health checks (initial probe + up to 12 auto-backoff retries) BEFORE becoming public.
+        //     If all retries fail, roll back cleanly to `old_sha` without firing any webhook!
+        if let Some(sidecar_sha) = rec.health_sidecar_sha256.clone() {
+            let gate = health_sidecar::run_deployment_health_gate(
+                self,
+                &rec,
+                &sha256,
+                &candidate_release,
+                &sidecar_sha,
+                None,
+            )
+            .await?;
+
+            if !gate.passed {
+                if old_sha.as_deref() != Some(sha256.as_str()) {
+                    let _ = self.artifacts.delete_release_dir(tenant_id, &sha256).await;
+                }
+                rec.health_state.last_rollback_release_sha256 = Some(sha256.clone());
+                rec.health_state.last_rollback_at_epoch_s = Some(now_epoch_s());
+                rec.health_state.last_rollback_reason = Some(gate.final_outcome.detail.clone());
+                self.registry.upsert_tenant(rec.clone());
+                if let Some(store) = &self.control_store {
+                    let _ = store.save_tenant(&rec).await;
+                }
+                tracing::warn!(
+                    tenant = %tenant_id,
+                    failed_sha256 = %sha256,
+                    previous_sha256 = ?old_sha,
+                    attempts = gate.attempts,
+                    detail = %gate.final_outcome.detail,
+                    "deployment failed health sidecar checks; rolled back to previous release"
+                );
+                anyhow::bail!(
+                    "deployment rolled back to previous release: health sidecar failed after {} attempts ({})",
+                    gate.attempts,
+                    gate.final_outcome.detail
+                );
+            }
+
+            health_sidecar::apply_outcome_to_state(
+                &mut rec.health_state,
+                &sha256,
+                &gate.final_outcome,
+                now_epoch_s(),
+            );
+        }
+
+        // Warm local LRU keyed by `(tenant_id, sha256)` so sibling tenants never collide (SOLID-019).
+        self.release_cache
+            .lock()
+            .unwrap()
+            .put((tenant_id.to_string(), sha256.clone()), candidate_release);
 
         // 4. Atomic cutover to the new release.
         rec.active_release_sha256 = Some(sha256.clone());
         self.registry.upsert_tenant(rec.clone());
         if let Some(store) = &self.control_store {
             store.save_tenant(&rec).await?;
+        }
+
+        // 4b. Notify deployment-activated webhook (standalone app -> app webhook;
+        //     stack-attached app -> one aggregated stack webhook).
+        if let Some(stack_id) = rec.stack_id.as_deref() {
+            if let Some(mut stack) = self.stacks.get_stack(stack_id) {
+                let prev_ver = stack.version;
+                if let Some(svc_name) = rec.stack_service.as_deref() {
+                    if let Some(svc) = stack.services.get_mut(svc_name) {
+                        svc.release_sha256 = Some(sha256.clone());
+                    }
+                }
+                stack.updated_at_epoch_s = now_epoch_s();
+                self.stacks.upsert_stack(stack.clone());
+                let stack_tenants: Vec<TenantRecord> = stack
+                    .services
+                    .values()
+                    .filter_map(|s| self.registry.get_tenant(&s.tenant_id))
+                    .collect();
+                health_sidecar::notify_stack_deployed(self, &stack, &stack_tenants, Some(prev_ver))
+                    .await;
+            }
+        } else {
+            health_sidecar::notify_standalone_app_deployed(self, &rec, old_sha.as_deref(), &sha256)
+                .await;
         }
 
         // 5. Evict old release for THIS tenant only from local LRU and delete its S3 directory after in-flight drain.
@@ -3337,8 +3419,10 @@ impl SolidDaemon {
                     .header("content-type", guest_resp.content_type)
                     .header("x-content-type-options", "nosniff")
                     .header("x-frame-options", "DENY")
-                    .header("referrer-policy", "no-referrer")
-                    .header("x-solid-hosted", "ecs-fargate");
+                    .header("referrer-policy", "no-referrer");
+                if rec.expose_solid_hosted_header {
+                    builder = builder.header("x-solid-hosted", "ecs-fargate");
+                }
 
                 let default_csp = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; frame-src 'self' data:; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
                 let guest_csp_idx = guest_resp
@@ -3399,7 +3483,220 @@ impl SolidDaemon {
     /// bounded `spawn_blocking` thread and backfills S3 automatically.
     ///
     /// Legacy pre-v0.3.0 releases without `manifest.json` seamlessly fall back to `{sha256}.solid`.
-    async fn load_cached_release(&self, rec: &TenantRecord) -> Result<CachedRelease> {
+    /// Overrides deployment health-gate retry backoff schedule in unit/integration tests.
+    pub fn set_health_deploy_backoff_for_tests(&self, delays: Vec<Duration>) {
+        *self.health_deploy_backoff_override.write().unwrap() = Some(delays);
+    }
+
+    /// Enables local loopback webhook delivery (`http://127.0.0.1:...`) in unit/integration tests.
+    pub fn set_allow_loopback_health_webhooks_for_tests(&self, allow: bool) {
+        self.allow_loopback_health_webhooks
+            .store(allow, Ordering::Relaxed);
+    }
+
+    /// Executes an in-process HTTP probe against `target_release` (staged candidate or active live)
+    /// on behalf of `target_rec`'s free health sidecar (`http://sidecar/...`).
+    /// Completely free: zero fuel/egress/DB billing deduction.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn invoke_app_for_health_probe(
+        &self,
+        rec: &TenantRecord,
+        release: &CachedRelease,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        staged_overlay: Option<&health_sidecar::StagedStackOverlay>,
+    ) -> Result<solid_core::TunnelHttpResponse> {
+        self.invoke_app_for_health_probe_with_hops(
+            rec,
+            release,
+            method,
+            path_and_query,
+            headers,
+            body,
+            staged_overlay,
+            0,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_app_for_health_probe_with_hops(
+        &self,
+        rec: &TenantRecord,
+        release: &CachedRelease,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        staged_overlay: Option<&health_sidecar::StagedStackOverlay>,
+        vnet_hops: u8,
+    ) -> Result<solid_core::TunnelHttpResponse> {
+        if vnet_hops > 4 {
+            bail!("health probe stack vnet hop limit exceeded");
+        }
+        let rt = self.get_or_init_tenant_runtime(rec);
+        let quotas = rec.tier.quotas();
+        let probe_timeout_ms = quotas.max_timeout_ms.min(4_000);
+        let ceiling = CapabilityCeiling {
+            allow_host_fs: false,
+            allow_raw_net: false,
+            allowed_net_rules: None,
+            max_fuel: Some(quotas.max_fuel_per_request),
+            max_memory_bytes: Some(quotas.max_memory_bytes),
+            max_timeout: Some(Duration::from_millis(probe_timeout_ms)),
+            zero_ambient_authority: false,
+        };
+
+        let sup = Supervisor::new_with_ceiling(self.engine.clone(), ceiling)
+            .with_supervisor_control(false);
+        sup.add_extension(Arc::new(solid_crypto::CryptoExtension::default()));
+        sup.add_extension(Arc::new(DbExtension::new(rt.db.clone())));
+        sup.add_extension(Arc::new(build_sandboxed_ui_extension()));
+
+        // Wire stack vnet if this app belongs to a stack (resolving against staged candidates
+        // when probing a pre-activation stack deployment!).
+        let inner_tunnel: Option<Arc<dyn solid_core::NetworkTunnel>> = if let (
+            Some(stack_id),
+            Some(svc_name),
+        ) = (&rec.stack_id, &rec.stack_service)
+        {
+            let stack_opt = staged_overlay
+                .and_then(|ov| ov.stack.clone())
+                .filter(|s| s.stack_id == *stack_id)
+                .or_else(|| self.stacks.get_stack(stack_id));
+            if let Some(stack) = stack_opt {
+                let backend = if let Some(ov) = staged_overlay {
+                    StackVnetBackend::Embedded(Arc::new(StagedOverlayVnetDispatcher {
+                        daemon: self.clone(),
+                        overlay: Arc::new(ov.clone()),
+                    }))
+                } else {
+                    StackVnetBackend::Embedded(Arc::new(DaemonVnetDispatcher(self.clone())))
+                };
+                Some(Arc::new(StackVnetTunnel::new(
+                    stack,
+                    svc_name.clone(),
+                    vnet_hops,
+                    backend,
+                    None,
+                )) as Arc<dyn solid_core::NetworkTunnel>)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let net_policy = match inner_tunnel {
+            Some(t) => NetPolicy::Tunnel(t),
+            None => NetPolicy::Deny,
+        };
+
+        let mut all_mounts = release.mounts.clone();
+        let vol_bucket = self.stack_volumes_bucket();
+        for svol in &rec.stack_volumes {
+            if let Some((s3_client, default_bucket)) = self.artifacts.s3_client_and_bucket() {
+                let bucket = vol_bucket.as_deref().unwrap_or(&default_bucket);
+                all_mounts.push(solid_storage::build_iam_s3_volume_mount_entry(
+                    s3_client,
+                    bucket.to_string(),
+                    svol.s3_prefix.clone(),
+                    svol.mount_path.clone(),
+                    svol.readonly,
+                ));
+            } else {
+                all_mounts.push(self.stack_volumes.mount_entry(
+                    &svol.s3_prefix,
+                    &svol.mount_path,
+                    svol.readonly,
+                ));
+            }
+        }
+        let fs_policy = if all_mounts.is_empty() {
+            FsPolicy::Deny
+        } else {
+            FsPolicy::MountTable(all_mounts)
+        };
+
+        let mut merged_env: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        if let Some(org_id) = &rec.owner_account_id {
+            if let Some(org) = self.accounts.get_account(org_id) {
+                for (k, entry) in &org.env_vars {
+                    merged_env.insert(k.clone(), entry.value.clone());
+                }
+            }
+        }
+        for (k, entry) in &rec.env_vars {
+            merged_env.insert(k.clone(), entry.value.clone());
+        }
+        let worker_env: Vec<(String, String)> = merged_env.into_iter().collect();
+
+        let db_for_worker = rt.db.clone();
+        let spec = WorkerSpec::from_component(release.component.clone())
+            .with_env(worker_env)
+            .with_fs_policy(fs_policy)
+            .with_net_policy(net_policy)
+            .with_fuel(quotas.max_fuel_per_request)
+            .with_timeout(Duration::from_millis(probe_timeout_ms))
+            .with_max_memory_bytes(quotas.max_memory_bytes)
+            .with_capture_stdio(true)
+            .with_state_init(move |st| st.insert_extension(WorkerDbState::new(db_for_worker.clone())));
+
+        if release.exports_http {
+            let mut guest_headers: Vec<(String, String)> = headers
+                .iter()
+                .filter(|(k, _)| !k.to_ascii_lowercase().starts_with("x-solid-"))
+                .cloned()
+                .collect();
+            if !guest_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("host"))
+            {
+                let host = rec
+                    .domains
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "sidecar".to_string());
+                guest_headers.push(("host".to_string(), host));
+            }
+            guest_headers.push(("x-solid-health-probe".to_string(), "1".to_string()));
+            let resp = invoke_http_component(
+                &sup,
+                spec,
+                method,
+                path_and_query,
+                &guest_headers,
+                body,
+                Duration::from_millis(probe_timeout_ms + 1_000),
+            )
+            .await?;
+            let mut resp_headers = Vec::with_capacity(resp.forwarded_headers.len() + 1);
+            resp_headers.push(("content-type".to_string(), resp.content_type));
+            resp_headers.extend(resp.forwarded_headers);
+            Ok(solid_core::TunnelHttpResponse {
+                status: resp.status,
+                headers: resp_headers,
+                body: Bytes::from(resp.body),
+            })
+        } else {
+            let report = sup.run_component(spec).await?;
+            let status = if report.outcome == solid_core::WorkerOutcome::Completed {
+                200
+            } else {
+                500
+            };
+            Ok(solid_core::TunnelHttpResponse {
+                status,
+                headers: vec![("content-type".to_string(), "text/plain; charset=utf-8".to_string())],
+                body: Bytes::from(report.stdout),
+            })
+        }
+    }
+
+    pub(crate) async fn load_cached_release(&self, rec: &TenantRecord) -> Result<CachedRelease> {
         let sha = rec
             .active_release_sha256
             .as_deref()
@@ -4504,6 +4801,32 @@ impl SolidDaemon {
         })
     }
 
+    fn maybe_default_domain_redirect(
+        rec: &TenantRecord,
+        host: &str,
+        path_and_query: &str,
+    ) -> Option<hyper::Response<Full<Bytes>>> {
+        let clean_host = solid_hosted_common::normalize_domain_key(host);
+        if clean_host.is_empty() || solid_hosted_common::is_custom_domain_hostname(&clean_host) {
+            return None;
+        }
+        let target = rec.active_default_domain_redirect_target()?;
+        let safe_pq = if path_and_query.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", path_and_query.trim_start_matches('/'))
+        };
+        let location = format!("https://{target}{safe_pq}");
+        let mut builder = hyper::Response::builder()
+            .status(308)
+            .header("location", location)
+            .header("cache-control", "public, max-age=300");
+        if rec.expose_solid_hosted_header {
+            builder = builder.header("x-solid-hosted", "ecs-fargate");
+        }
+        Some(builder.body(Full::new(Bytes::new())).unwrap())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_tenant_record(
         &self,
@@ -4520,6 +4843,18 @@ impl SolidDaemon {
         // SOLID-003: Defense-in-depth — NEVER allow External or Vnet requests to hit `/_solid/*`!
         if origin != InvocationOrigin::InternalWs && is_reserved_internal_path(path_and_query) {
             return json_resp(404, r#"{"error":"not found"}"#);
+        }
+
+        // When direct default-subdomain routing (`*.grexie.dev` / `*.solid.grexie.com`) is
+        // disabled for an app, redirect external/WS traffic straight to the configured active
+        // custom domain without executing Wasm or consuming fuel.
+        if matches!(
+            origin,
+            InvocationOrigin::External | InvocationOrigin::InternalWs
+        ) {
+            if let Some(resp) = Self::maybe_default_domain_redirect(&rec, host, path_and_query) {
+                return resp;
+            }
         }
 
         // Check app availability BEFORE calling `load_cached_release` or instantiating Wasm
@@ -4831,7 +5166,14 @@ impl SolidDaemon {
                         "elapsed_ms": report.elapsed.as_secs_f64() * 1000.0,
                         "stdout": String::from_utf8_lossy(&report.stdout),
                     });
-                    json_resp(200, &body.to_string())
+                    let mut resp = json_resp(200, &body.to_string());
+                    if rec.expose_solid_hosted_header {
+                        resp.headers_mut().insert(
+                            hyper::header::HeaderName::from_static("x-solid-hosted"),
+                            hyper::header::HeaderValue::from_static("ecs-fargate"),
+                        );
+                    }
+                    resp
                 }
                 Err(e) => json_resp(500, &serde_json::json!({"error": e.to_string()}).to_string()),
             }
@@ -4902,6 +5244,27 @@ impl SolidDaemon {
                         removed_inactive_oauth_clients = rep.removed_inactive_oauth_clients,
                         "completed trial, package & inactivity expiry sweep"
                     );
+                }
+            }
+        });
+
+        // Background periodic health sidecar monitor (ticks every 15s; honours per-tier cadences:
+        // Scale=15s, Pro=60s, Starter/Trial=3600s; free & zero billing impact).
+        let daemon_health = self.clone();
+        tokio::spawn(async move {
+            let period = Duration::from_secs(15);
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            loop {
+                interval.tick().await;
+                if daemon_health.is_draining() {
+                    break;
+                }
+                let checked =
+                    health_sidecar::run_periodic_health_checks_once(&daemon_health, now_epoch_s())
+                        .await;
+                if checked > 0 {
+                    tracing::debug!(checked, "completed periodic health sidecar sweep");
                 }
             }
         });
@@ -5433,6 +5796,11 @@ impl SolidDaemon {
         // Lambda-model WebSocket upgrade (`$connect`, `$message`, `$disconnect`):
         // Host holds the idle TCP socket; Wasm runs ONLY on discrete events!
         if ws::is_websocket_upgrade(req.headers()) {
+            if let Some(rec) = self.registry.resolve_domain(&host) {
+                if let Some(resp) = Self::maybe_default_domain_redirect(&rec, &host, &pq) {
+                    return resp;
+                }
+            }
             return ws::handle_websocket_upgrade(self.clone(), req, host, pq, client_ip).await;
         }
 
@@ -5468,7 +5836,9 @@ impl SolidDaemon {
         if is_platform_host_for_request(&host, is_proxied_from_edge) && is_platform_api_path(&path) {
             let headers = req.headers().clone();
             let max_bytes = if path.ends_with("/deploy")
+                || path.ends_with("/health-sidecar")
                 || path.contains("/deploy-upload/")
+                || path.contains("/health-sidecar/upload/")
                 || path.contains("/upload/")
                 || path == "/mcp"
             {
@@ -5511,7 +5881,13 @@ impl SolidDaemon {
             let clean_host = host.split(':').next().unwrap_or(&host).trim();
             // SOLIDHOSTED-005: Only issue a 308 HTTPS redirect for registered tenant domains;
             // unregistered Host headers fall through to 404 (prevents open redirect).
-            if !clean_host.is_empty() && self.registry.resolve_domain(clean_host).is_some() {
+            if let Some(rec) = (!clean_host.is_empty())
+                .then(|| self.registry.resolve_domain(clean_host))
+                .flatten()
+            {
+                if let Some(resp) = Self::maybe_default_domain_redirect(&rec, clean_host, &pq) {
+                    return resp;
+                }
                 let location = format!("https://{clean_host}{pq}");
                 return hyper::Response::builder()
                     .status(308)
@@ -5551,6 +5927,43 @@ impl SolidDaemon {
             &req_body,
         )
         .await
+    }
+}
+
+struct StagedOverlayVnetDispatcher {
+    daemon: SolidDaemon,
+    overlay: Arc<health_sidecar::StagedStackOverlay>,
+}
+
+#[async_trait::async_trait]
+impl LocalVnetDispatcher for StagedOverlayVnetDispatcher {
+    async fn dispatch_to_tenant(
+        &self,
+        tenant_id: &str,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        hops: u8,
+    ) -> Result<solid_core::TunnelHttpResponse> {
+        if let Some((cand_rec, cand_rel)) = self.overlay.candidates.get(tenant_id) {
+            return self
+                .daemon
+                .invoke_app_for_health_probe_with_hops(
+                    cand_rec,
+                    cand_rel,
+                    method,
+                    path_and_query,
+                    headers,
+                    body,
+                    Some(self.overlay.as_ref()),
+                    hops,
+                )
+                .await;
+        }
+        DaemonVnetDispatcher(self.daemon.clone())
+            .dispatch_to_tenant(tenant_id, method, path_and_query, headers, body, hops)
+            .await
     }
 }
 

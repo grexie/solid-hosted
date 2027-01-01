@@ -1,8 +1,16 @@
        IDENTIFICATION DIVISION.
        PROGRAM-ID. SOLID-QUICKSTART-COBOL.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-GREETING PIC X(64) VALUE "".
        PROCEDURE DIVISION.
        MAIN-ENTRY.
            PERFORM HANDLE-REQUEST.
            STOP RUN.
        HANDLE-REQUEST.
-           DISPLAY "Hello from Solid!".
+           MOVE FUNCTION GETENV("GREETING") TO WS-GREETING.
+           IF WS-GREETING NOT = ""
+               DISPLAY WS-GREETING
+           ELSE
+               DISPLAY "Hello from Solid!"
+           END-IF.

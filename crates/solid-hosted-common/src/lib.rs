@@ -271,6 +271,131 @@ impl S3MountConfig {
     }
 }
 
+/// Maximum Wasm fuel (gas) budget granted to each free health sidecar invocation (10M gas/call).
+pub const HEALTH_SIDECAR_MAX_FUEL_PER_CALL: u64 = 10_000_000;
+/// Maximum linear memory granted to each health sidecar invocation (16 MiB).
+pub const HEALTH_SIDECAR_MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+/// Per-call wall-clock timeout for a single health sidecar invocation (5 seconds).
+pub const HEALTH_SIDECAR_TIMEOUT_MS: u64 = 5_000;
+/// Maximum deployment health-check retries (1 initial probe + up to 12 retries with auto-backoff).
+pub const HEALTH_SIDECAR_DEPLOY_MAX_RETRIES: u32 = 12;
+/// Auto-backoff retry delays in seconds for deployment health gating (up to 12 retries, max 15s,
+/// total worst-case 80s so single-request deploys stay strictly under Cloudflare's 100s timeout).
+pub const HEALTH_SIDECAR_DEPLOY_BACKOFF_SECS: &[u64] =
+    &[1, 1, 2, 2, 4, 4, 6, 8, 10, 12, 15, 15];
+/// Steady-state periodic health check interval for Starter / Trial / unassigned apps (1 per hour).
+pub const HEALTH_SIDECAR_PERIODIC_STARTER_SECS: u64 = 3_600;
+/// Steady-state periodic health check interval for Pro / Legacy Base apps (1 per minute).
+pub const HEALTH_SIDECAR_PERIODIC_PRO_SECS: u64 = 60;
+/// Steady-state periodic health check interval for Scale apps (every 15 seconds).
+pub const HEALTH_SIDECAR_PERIODIC_SCALE_SECS: u64 = 15;
+
+/// Health status reported by an app's optional free health sidecar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppHealthStatus {
+    /// Sidecar attached, not yet probed (or no release deployed yet).
+    #[default]
+    Unknown,
+    /// Sidecar returned healthy (`2xx` and not explicitly marked unhealthy).
+    Healthy,
+    /// Sidecar returned non-`2xx`, timed out, ran out of 10M gas, or trapped.
+    Issue,
+}
+
+impl AppHealthStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Healthy => "healthy",
+            Self::Issue => "issue",
+        }
+    }
+}
+
+/// Persisted health state reported by an app's optional free health sidecar.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppHealthState {
+    #[serde(default)]
+    pub status: AppHealthStatus,
+    #[serde(default)]
+    pub last_checked_at_epoch_s: u64,
+    #[serde(default)]
+    pub last_healthy_at_epoch_s: u64,
+    #[serde(default)]
+    pub last_http_status: Option<u16>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub last_fuel_consumed: u64,
+    #[serde(default)]
+    pub last_latency_ms: u64,
+    #[serde(default)]
+    pub checked_release_sha256: Option<String>,
+    #[serde(default)]
+    pub last_rollback_release_sha256: Option<String>,
+    #[serde(default)]
+    pub last_rollback_at_epoch_s: Option<u64>,
+    #[serde(default)]
+    pub last_rollback_reason: Option<String>,
+}
+
+/// Write-only custom HTTP header attached to health & deployment webhook deliveries.
+/// Values are AES-256-GCM sealed at rest and redacted from API/MCP read responses.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthWebhookHeader {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_sealed: Option<bool>,
+}
+
+/// Configured webhook for live health state transitions (`app.health.issue` / `app.health.recovered`
+/// or `stack.health.*`) and new version activations (`deployment.activated` / `stack.deployment.activated`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HealthWebhookConfig {
+    pub url: String,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, HealthWebhookHeader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_sealed: Option<bool>,
+}
+
+/// Redacted public view of `HealthWebhookConfig` (never returns secret or header values).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthWebhookPublicView {
+    pub url: String,
+    pub header_names: Vec<String>,
+    pub secret_set: bool,
+}
+
+impl HealthWebhookConfig {
+    pub fn public_view(&self) -> HealthWebhookPublicView {
+        HealthWebhookPublicView {
+            url: self.url.clone(),
+            header_names: self.headers.keys().cloned().collect(),
+            secret_set: self.secret.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+        }
+    }
+}
+
+/// Returns the steady-state periodic health-sidecar interval in seconds for an app's package tier:
+/// - Scale: `15s`
+/// - Pro / Legacy Base: `60s` (1 per minute)
+/// - Starter / Trial Starter / unassigned: `3600s` (1 per hour)
+pub fn health_check_interval_secs_for_tier(assigned_tier: Option<PackageTier>) -> u64 {
+    match assigned_tier {
+        Some(PackageTier::Scale) => HEALTH_SIDECAR_PERIODIC_SCALE_SECS,
+        Some(PackageTier::Pro | PackageTier::BaseLegacy) => HEALTH_SIDECAR_PERIODIC_PRO_SECS,
+        Some(PackageTier::Starter | PackageTier::TrialStarter) | None => {
+            HEALTH_SIDECAR_PERIODIC_STARTER_SECS
+        }
+    }
+}
+
 /// Registered paid tenant record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantRecord {
@@ -345,6 +470,23 @@ pub struct TenantRecord {
     /// Egress bytes covered by included package allowances in the current period (anti-reset tracking across slot swaps).
     #[serde(default)]
     pub app_period_covered_egress: u64,
+    /// Optional free health sidecar `.solid` SHA-256 (stored under `releases/sidecar-<sha256>/`).
+    #[serde(default)]
+    pub health_sidecar_sha256: Option<String>,
+    /// Latest health status reported by the app's free health sidecar.
+    #[serde(default)]
+    pub health_state: AppHealthState,
+    /// Optional HTTPS webhook receiving new-version activations & post-deployment live health changes.
+    #[serde(default)]
+    pub health_webhook: Option<HealthWebhookConfig>,
+    /// When `Some(custom_domain)`, disables direct app routing on the default `*.grexie.dev` /
+    /// `*.solid.grexie.com` subdomain and redirects (HTTP 308) all requests to `https://<custom_domain><path>`.
+    #[serde(default)]
+    pub redirect_default_domain_to: Option<String>,
+    /// When `true`, includes `X-Solid-Hosted: ecs-fargate` on tenant HTTP responses.
+    /// Disabled (`false`) by default for clean white-label responses.
+    #[serde(default)]
+    pub expose_solid_hosted_header: bool,
 }
 
 impl Default for TenantRecord {
@@ -377,6 +519,11 @@ impl Default for TenantRecord {
             period_start_epoch_s: 0,
             app_period_covered_fuel: 0,
             app_period_covered_egress: 0,
+            health_sidecar_sha256: None,
+            health_state: AppHealthState::default(),
+            health_webhook: None,
+            redirect_default_domain_to: None,
+            expose_solid_hosted_header: false,
         }
     }
 }
@@ -419,6 +566,47 @@ impl TenantRecord {
 
     pub fn custom_domain_count(&self) -> u32 {
         self.custom_domains_all().len() as u32
+    }
+
+    /// Returns all active (verified & routable) custom domains attached to this app.
+    pub fn active_custom_domains(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for d in &self.domains {
+            let clean = normalize_domain_key(d);
+            if is_custom_domain_hostname(&clean) && !out.iter().any(|x| x == &clean) {
+                out.push(clean);
+            }
+        }
+        out
+    }
+
+    /// Returns the verified active custom domain to redirect default-subdomain traffic to, if enabled.
+    /// Fails safe to `None` if the configured target is no longer an active custom domain on this app.
+    pub fn active_default_domain_redirect_target(&self) -> Option<String> {
+        let target = self.redirect_default_domain_to.as_deref()?;
+        let clean = normalize_domain_key(target);
+        if clean.is_empty() || !is_custom_domain_hostname(&clean) {
+            return None;
+        }
+        self.domains
+            .iter()
+            .find(|d| normalize_domain_key(d) == clean)
+            .map(|_| clean)
+    }
+
+    /// Reconciles `redirect_default_domain_to` after removing custom domains: if the current target
+    /// was removed, falls back to another remaining active custom domain or re-enables direct default routing.
+    pub fn reconcile_default_domain_redirect(&mut self) {
+        if let Some(target) = self.redirect_default_domain_to.clone() {
+            let clean = normalize_domain_key(&target);
+            let still_active = self
+                .domains
+                .iter()
+                .any(|d| normalize_domain_key(d) == clean && is_custom_domain_hostname(&clean));
+            if !still_active {
+                self.redirect_default_domain_to = self.active_custom_domains().into_iter().next();
+            }
+        }
     }
 
     /// Advances the app's 30-day billing period anchored to `anchor_epoch_s`, resetting monthly

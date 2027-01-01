@@ -3,5 +3,7 @@ declare function fib(n: number): number;
 
 export function handleRequest(): string {
   const result: number = fib(10);
-  return "Hello from Solid! (Prolog fib(10) = " + result + ")\n";
+  const custom: string = process.env.GREETING ?? "";
+  const greeting: string = custom.length > 0 ? custom : "Hello from Solid!";
+  return greeting + " (Prolog fib(10) = " + result + ")\n";
 }

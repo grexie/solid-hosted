@@ -1,8 +1,14 @@
 program SolidQuickstart;
 
 function handle_request: string;
+var
+  custom: string;
 begin
-  handle_request := 'Hello from Solid!';
+  custom := getenv('GREETING');
+  if custom <> '' then
+    handle_request := custom
+  else
+    handle_request := 'Hello from Solid!';
 end;
 
 begin

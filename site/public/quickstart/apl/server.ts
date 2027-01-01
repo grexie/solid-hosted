@@ -3,5 +3,7 @@ declare function sum_iota(n: number): number;
 
 export function handleRequest(): string {
   const total: number = sum_iota(10);
-  return "Hello from Solid! (APL +/⍳10 = " + total + ")\n";
+  const custom: string = process.env.GREETING ?? "";
+  const greeting: string = custom.length > 0 ? custom : "Hello from Solid!";
+  return greeting + " (APL +/⍳10 = " + total + ")\n";
 }

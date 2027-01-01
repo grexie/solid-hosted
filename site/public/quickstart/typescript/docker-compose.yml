@@ -1,9 +1,11 @@
 services:
   app:
+    # Runs the signed image built in step 7 (`docker build --secret id=solid_signing_key,src=.solid-signing.key -t solid-quickstart-typescript:local .`).
+    # Start with `docker compose up -d` (omit `--build` so Compose uses your signed image rather than rebuilding unsigned).
+    image: solid-quickstart-typescript:local
     build:
       context: .
       dockerfile: Dockerfile
-    image: solid-quickstart-typescript:local
     ports:
       - "127.0.0.1:8080:8080"
     env_file:
@@ -35,7 +37,7 @@ services:
     restart: unless-stopped
 
   # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).
-  # Start with: docker compose --profile https up --build -d
+  # Start with: docker compose --profile https up -d
   caddy:
     image: caddy:2-alpine
     profiles: ["https"]

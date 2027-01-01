@@ -1195,6 +1195,23 @@ pub async fn commit_stack_tx(
                             .as_ref()
                             .map(|t| t.app_period_covered_egress)
                             .unwrap_or(0),
+                        health_sidecar_sha256: existing_tenant
+                            .as_ref()
+                            .and_then(|t| t.health_sidecar_sha256.clone()),
+                        health_state: existing_tenant
+                            .as_ref()
+                            .map(|t| t.health_state.clone())
+                            .unwrap_or_default(),
+                        health_webhook: existing_tenant
+                            .as_ref()
+                            .and_then(|t| t.health_webhook.clone()),
+                        redirect_default_domain_to: existing_tenant
+                            .as_ref()
+                            .and_then(|t| t.redirect_default_domain_to.clone()),
+                        expose_solid_hosted_header: existing_tenant
+                            .as_ref()
+                            .map(|t| t.expose_solid_hosted_header)
+                            .unwrap_or(false),
                     };
 
                     new_tenants.push(tenant);
@@ -1229,7 +1246,129 @@ pub async fn commit_stack_tx(
                     version,
                     created_at_epoch_s: created_at,
                     updated_at_epoch_s: now,
+                    health_webhook: prev_stack.as_ref().and_then(|s| s.health_webhook.clone()),
                 };
+
+                // 4b. PRE-ACTIVATION STACK HEALTH GATE:
+                //     A stack deployment is ONLY made live when ALL sidecar-equipped services
+                //     report healthy (initial probe + up to 12 auto-backoff retries each, run in
+                //     parallel against the staged candidate stack overlay).
+                //     If ANY service fails, abort before DynamoDB persistence so the ENTIRE stack
+                //     rolls back cleanly to its previous version (and NO webhook is called!).
+                let mut candidate_releases: HashMap<String, CachedRelease> = HashMap::new();
+                for (svc_name, plan) in &tx.service_plans {
+                    if let Some(staged) = &plan.staged {
+                        if let Some(cached) = staged
+                            .cached
+                            .clone()
+                            .or_else(|| local_cached.get(svc_name).cloned())
+                        {
+                            candidate_releases.insert(plan.tenant_id.clone(), cached);
+                            continue;
+                        }
+                    }
+                    if let Some(t) = new_tenants.iter().find(|t| t.tenant_id == plan.tenant_id) {
+                        if t.active_release_sha256.is_some() {
+                            if let Ok(loaded) = daemon.load_cached_release(t).await {
+                                candidate_releases.insert(plan.tenant_id.clone(), loaded);
+                            }
+                        }
+                    }
+                }
+
+                let sidecar_targets: Vec<(usize, String, String, String, CachedRelease)> = new_tenants
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, t)| {
+                        let sidecar_sha = t.health_sidecar_sha256.clone()?;
+                        let cand_sha = t.active_release_sha256.clone()?;
+                        let cand_rel = candidate_releases.get(&t.tenant_id)?.clone();
+                        let svc_name = t
+                            .stack_service
+                            .clone()
+                            .unwrap_or_else(|| t.tenant_id.clone());
+                        Some((idx, svc_name, cand_sha, sidecar_sha, cand_rel))
+                    })
+                    .collect();
+
+                if !sidecar_targets.is_empty() {
+                    let mut overlay_map = HashMap::new();
+                    for t in &new_tenants {
+                        if let Some(rel) = candidate_releases.get(&t.tenant_id) {
+                            overlay_map.insert(t.tenant_id.clone(), (t.clone(), rel.clone()));
+                        }
+                    }
+                    let overlay = std::sync::Arc::new(crate::health_sidecar::StagedStackOverlay {
+                        stack: Some(new_stack.clone()),
+                        candidates: overlay_map,
+                    });
+
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for (idx, svc_name, cand_sha, sidecar_sha, cand_rel) in sidecar_targets {
+                        let d = daemon.clone();
+                        let target_rec = new_tenants[idx].clone();
+                        let ov = overlay.clone();
+                        join_set.spawn(async move {
+                            let res = crate::health_sidecar::run_deployment_health_gate(
+                                &d,
+                                &target_rec,
+                                &cand_sha,
+                                &cand_rel,
+                                &sidecar_sha,
+                                Some(ov),
+                            )
+                            .await;
+                            (idx, svc_name, cand_sha, res)
+                        });
+                    }
+
+                    let mut failed_services: Vec<String> = Vec::new();
+                    let mut passed_results: Vec<(
+                        usize,
+                        String,
+                        crate::health_sidecar::HealthCheckOutcome,
+                    )> = Vec::new();
+
+                    while let Some(joined) = join_set.join_next().await {
+                        match joined {
+                            Ok((idx, svc_name, cand_sha, Ok(gate))) => {
+                                if gate.passed {
+                                    passed_results.push((idx, cand_sha, gate.final_outcome));
+                                } else {
+                                    failed_services.push(format!(
+                                        "{svc_name}: failed after {} attempts ({})",
+                                        gate.attempts, gate.final_outcome.detail
+                                    ));
+                                }
+                            }
+                            Ok((_, svc_name, _, Err(e))) => {
+                                failed_services.push(format!("{svc_name}: {e}"));
+                            }
+                            Err(e) => {
+                                failed_services.push(format!("health check task panicked: {e}"));
+                            }
+                        }
+                    }
+
+                    if !failed_services.is_empty() {
+                        failed_services.sort();
+                        bail!(
+                            "health sidecar check failed for stack '{}': {}",
+                            tx.stack_name,
+                            failed_services.join("; ")
+                        );
+                    }
+
+                    let checked_at = solid_hosted_common::now_epoch_s();
+                    for (idx, cand_sha, outcome) in passed_results {
+                        crate::health_sidecar::apply_outcome_to_state(
+                            &mut new_tenants[idx].health_state,
+                            &cand_sha,
+                            &outcome,
+                            checked_at,
+                        );
+                    }
+                }
 
                 // 5. ATOMIC PERSISTENCE FIRST (DynamoDB TransactWriteItems):
                 //    If this fails, in-memory live state has NOT been modified at all!
@@ -1316,6 +1455,14 @@ pub async fn commit_stack_tx(
     }
     daemon.accounts.upsert_account(new_account);
     daemon.stacks.upsert_stack(new_stack.clone());
+
+    // 6b. Deliver ONE single aggregated webhook for the entire stack now that all services are live.
+    let prev_ver = if new_stack.version > 1 {
+        Some(new_stack.version - 1)
+    } else {
+        None
+    };
+    crate::health_sidecar::notify_stack_deployed(daemon, &new_stack, &new_tenants, prev_ver).await;
 
     // 7. Push-notify central `solid-vnet` router if configured.
     if let Some(vnet_url) = &daemon.config.vnet_router_url {
@@ -1558,6 +1705,7 @@ pub fn stack_detail_json(stack: &StackRecord, daemon: &SolidDaemon) -> serde_jso
                     "env_vars": render_env_views(&t.env_vars),
                     "db_storage_bytes": t.db_storage_bytes,
                     "db_storage_mb": format!("{:.4}", t.db_storage_mb()),
+                    "health": crate::health_sidecar::health_state_json(daemon, &t),
                 }),
             );
         }
@@ -1572,6 +1720,7 @@ pub fn stack_detail_json(stack: &StackRecord, daemon: &SolidDaemon) -> serde_jso
         "volumes": summary.volumes,
         "services": summary.services,
         "service_runtime": svc_envs,
+        "health_webhook": stack.health_webhook.as_ref().map(|w| w.public_view()),
         "created_at_epoch_s": stack.created_at_epoch_s,
         "updated_at_epoch_s": stack.updated_at_epoch_s,
     })

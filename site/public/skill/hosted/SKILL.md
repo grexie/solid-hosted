@@ -75,11 +75,16 @@ Every new account automatically includes **one free Starter slot for 40 days fro
 | `solid_hosted_create_app` | `developer` | Provision an app on `https://<slug>.grexie.dev` (auto-binds to an available paid slot or the automatic 40-day Starter trial slot; omit `name` or pass `"auto"` for a 3-word alias). |
 | `solid_hosted_delete_app` | `developer` | Request deletion of a standalone `.solid` app (always returns a 15-minute Passkey `approval_url` requiring explicit human Passkey confirmation). |
 | `solid_hosted_create_deploy_upload` | `developer` | Mint a short-lived single-use direct binary upload URL (`POST`/`PUT` up to 32 MiB via `curl --data-binary @app.solid`) — **recommended for all `.solid` artefacts > 64 KB**. |
-| `solid_hosted_deploy_solid` | `developer` | Deploy a `.solid` artefact via inline `solid_base64`, `solid_url`, or `create_upload_url: true`. |
+| `solid_hosted_deploy_solid` | `developer` | Deploy a `.solid` artefact via inline `solid_base64`, `solid_url`, or `create_upload_url: true`. Gated by the app's health sidecar (if attached) with automatic rollback on failure. |
+| `solid_hosted_deploy_health_sidecar` | `developer` | Deploy or update a **free** health sidecar (`.solid` component, 10M gas/call, mounts target app at `http://sidecar/`) via `solid_base64`, `solid_url`, or `create_upload_url: true`. |
+| `solid_hosted_delete_health_sidecar` | `developer` | Remove the optional health sidecar from an app. |
+| `solid_hosted_get_app_health` | `viewer` | Query live health sidecar status (`healthy` / `issue` / `unknown` / `none`), cadence, last probe detail, rollback info, and webhook config for an `app_id`, `stack_id`, or the whole org (pass `run_check: true` as Developer+ for an immediate free probe). |
+| `solid_hosted_set_health_webhook` | `developer` | Configure or clear an HTTPS webhook (including arbitrary custom headers such as `Authorization` / `X-API-Key` and optional HMAC secret) on an `app_id` or `stack_id`. |
 | `solid_hosted_set_app_env` | `developer` | Set/delete **public** (`secret: false`) or **write-only secret** (`secret: true`) app env vars (overrides org env vars). |
 | `solid_hosted_set_org_env` | `manager` | Set/delete **public** or **write-only secret** org-level env vars inherited by all org apps. |
 | `solid_hosted_mount_storage` | `developer` | Mount a **Bring-Your-Own S3-compatible bucket** (AWS S3, R2, MinIO, B2, Spaces) as a writable VFS (`solid-storage`). |
 | `solid_hosted_add_custom_domain` | `developer` | Attach a custom domain via **Cloudflare for SaaS** (`delegated_dcv`, `http`, or `txt`). Blocked for trial apps; unlocked on paid Starter (1), Pro (1), or Scale (3). |
+| `solid_hosted_set_default_domain_routing` | `developer` | Disable or re-enable direct routing on the app's default `*.grexie.dev` / `*.solid.grexie.com` subdomain; when disabled, requests 308-redirect straight to an active custom domain (zero fuel). |
 | `solid_hosted_manage_users` | `manager` | `list`, `invite`, `reset`, `set_enabled`, `set_role`. |
 | `solid_hosted_debug_metrics` | `viewer` | Fetch live remote `solid-debug` metrics and recent trace events for an app. |
 | `solid_hosted_create_checkout` | `manager` | Generate a Stripe Checkout URL for mixed Starter/Pro/Scale slot quantities (annual 1+ or monthly $5/mo min combined) or prepaid/overage credit packs. **Never call or purchase without explicit user approval.** |
@@ -91,7 +96,58 @@ Every new account automatically includes **one free Starter slot for 40 days fro
 
 ---
 
-## 4. End-to-End Agent Deployment Workflow (Trial-First)
+## 4. Solid Stacks (`solid-stack.yml` — Atomic Multi-Service Deployments & Private `solid-vnet`)
+
+Solid Stacks let you compose multiple `.solid` services, private internal virtual networks, and persistent shared S3 volumes in a single `solid-stack.yml` (or `solid-stack.yaml`) manifest — identical locally (`solid run solid-stack.yml`) and in the cloud (`solid deploy` or MCP `solid_hosted_deploy_stack`).
+
+```yaml
+name: my-platform
+networks:
+  default: {}                    # Public HTTPS via *.grexie.dev (port 80 routes to TLS)
+  internal:
+    internal: true               # Private solid-vnet only (never exposed publicly)
+volumes:
+  shared_data: {}                # Platform-managed S3 volume mounted into services
+services:
+  gateway:
+    solid: ./gateway.solid
+    networks: [default, internal]
+    volumes: ["shared_data:/data:ro"]
+    secrets: ["SESSION_KEY"]
+  worker:
+    solid: ./worker.solid
+    networks: [internal]
+    volumes: ["shared_data:/data"]
+```
+
+### Key Stack Guarantees
+- **Private virtual networking (`solid-vnet`):** Services sharing a named network call each other directly by service name or `hostname` (e.g. `http://worker/jobs`) over `solid-vnet`, with YAML network order defining precedence (first = least precedence). Services attached only to `internal: true` networks are never exposed publicly.
+- **Platform-managed S3 stack volumes:** Top-level `volumes:` are provisioned under `solid-hosted-stack-volumes/<user>/<stack-id>/<volume>` and mounted as standard WASI Preview 2 filesystems (`:ro` supported).
+- **Two-phase atomic staging & rollback:** Call `solid_hosted_deploy_stack` with `create_upload_urls: true` to open a transaction (`tx_id`) and mint per-service upload tickets, upload each `.solid` binary, then call `solid_hosted_commit_stack_deploy` (or `solid_hosted_abort_stack_deploy`). **A stack deployment is only made live when all sidecar-equipped services pass health checks** — if any service fails, the **entire stack rolls back atomically** to its previous version.
+
+---
+
+## 5. Free Health Sidecars & Live Health / Deployment Webhooks
+
+Any standalone app or stack service can be assigned an optional **free** health sidecar at any time via Console, REST (`/api/apps/:id/health-sidecar`), or MCP (`solid_hosted_deploy_health_sidecar`).
+
+- **100% Free & Strictly Isolated:** Zero subscription cost and zero fuel/egress/DB billing deductions (both the sidecar and its probe calls to the app are free). Each sidecar invocation is capped at **10M gas (fuel)**, **16 MiB memory**, and **5s timeout**, and mounts **only** the target app at **`http://sidecar/`** (all other hosts, HTTPS, raw TCP, and metadata IPs are strictly denied).
+- **Sidecar Contract:** Solid invokes HTTP sidecars with `GET /health` (headers `X-Solid-Health-Trigger`, `X-Solid-App-Id`, `X-Solid-Release-Sha256`, `X-Solid-Attempt`; env `SOLID_SIDECAR_URL=http://sidecar/`). Return HTTP `2xx` for **Healthy** (or non-`2xx` / JSON `{"healthy":false,"detail":"..."}` for **Issue**). CLI sidecars are also supported (exit 0 = Healthy).
+- **Deployment Gating & Atomic Rollback:** When a sidecar is deployed for an app, new releases never reach public traffic until the sidecar returns healthy. Solid probes the staged candidate release immediately and retries up to **12 times with automatic backoff** (capped at 15s). If all retries fail, the deployment — including the **entire stack** if the app belongs to a stack — is **rolled back automatically** to the previous version.
+- **Steady-State Monitoring Cadence by Tier:**
+  - **Starter / Trial Starter:** once per hour (`3600s`)
+  - **Pro / Base (legacy):** once per minute (`60s`)
+  - **Scale:** every `15s`
+- **Webhooks (with Custom Headers & Optional HMAC Signing):** Configure via Console, REST (`/api/apps/:id/health-webhook` or `/api/stacks/:id/health-webhook`), or MCP `solid_hosted_set_health_webhook` (supports arbitrary write-only custom HTTP headers such as `Authorization` or `X-API-Key`, encrypted at rest with AES-256-GCM, plus optional `X-Solid-Health-Signature`).
+  - Webhooks are **never** called for unhealthy candidates during deployment.
+  - Webhooks fire **only** when:
+    1. A new version activates live (`deployment.activated` / `stack.deployment.activated`), or
+    2. A live app transitions into or recovers from an unhealthy state after deployment (`app.health.issue` / `app.health.recovered` / `stack.health.issue` / `stack.health.recovered`).
+  - **Stack aggregation:** Apps inside a stack always deliver **one single webhook for the entire stack**.
+
+---
+
+## 6. End-to-End Agent Deployment Workflow (Trial-First)
 
 1. **Connect via MCP OAuth 2.1:** Point your client to `https://solid.grexie.com/mcp`. If unauthenticated, let the OAuth 2.1 flow open the single-step Passkey sign-up/sign-in page (or call `solid_hosted_start_signup` if your client lacks OAuth).
 2. **Inspect slots before creating an app:** Call `solid_hosted_account_status` and `solid_hosted_list_packages`. New accounts automatically have **1 free Starter (trial) slot** expiring 40 days after sign-up — do **not** send the user to checkout when a trial slot or free paid slot is available, and **never** purchase packages or credits without explicit user approval.

@@ -9,7 +9,7 @@
 //! - Legacy unencrypted records without the `"enc:v1:"` prefix remain readable for zero-downtime
 //!   rolling migration and are transparently encrypted on next write.
 
-use crate::{AccountRecord, TenantRecord};
+use crate::{AccountRecord, HealthWebhookConfig, StackRecord, TenantRecord};
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
@@ -230,10 +230,13 @@ impl SecretsCipher {
                 m.secret_access_key_sealed = Some(true);
             }
         }
+        if let Some(ref mut wh) = out.health_webhook {
+            self.seal_health_webhook(&format!("tenant:{}:health_webhook", out.tenant_id), wh)?;
+        }
         Ok(out)
     }
 
-    /// Unseals all secret env vars and BYO S3 `secret_access_key`s on a loaded `TenantRecord`.
+    /// Unseals all secret env vars, BYO S3 `secret_access_key`s, and health webhook headers/secret on a loaded `TenantRecord`.
     pub fn unseal_tenant_record(
         &self,
         rec: &TenantRecord,
@@ -257,6 +260,74 @@ impl SecretsCipher {
                 m.secret_access_key = self.unseal_secret(&ctx, &sv)?;
                 m.secret_access_key_sealed = Some(false);
             }
+        }
+        if let Some(ref mut wh) = out.health_webhook {
+            self.unseal_health_webhook(&format!("tenant:{}:health_webhook", out.tenant_id), wh)?;
+        }
+        Ok(out)
+    }
+
+    fn seal_health_webhook(
+        &self,
+        prefix: &str,
+        wh: &mut HealthWebhookConfig,
+    ) -> Result<(), SecretsCipherError> {
+        for (k, hdr) in wh.headers.iter_mut() {
+            if !hdr.value.is_empty() {
+                let ctx = format!("{prefix}:hdr:{}", k.to_ascii_lowercase());
+                let sv = SecretValue::from_stored(hdr.value.clone(), hdr.value_sealed);
+                hdr.value = self.seal_secret(&ctx, &sv)?;
+                hdr.value_sealed = Some(true);
+            }
+        }
+        if let Some(sec) = wh.secret.as_ref().filter(|s| !s.is_empty()) {
+            let ctx = format!("{prefix}:secret");
+            let sv = SecretValue::from_stored(sec.clone(), wh.secret_sealed);
+            wh.secret = Some(self.seal_secret(&ctx, &sv)?);
+            wh.secret_sealed = Some(true);
+        }
+        Ok(())
+    }
+
+    fn unseal_health_webhook(
+        &self,
+        prefix: &str,
+        wh: &mut HealthWebhookConfig,
+    ) -> Result<(), SecretsCipherError> {
+        for (k, hdr) in wh.headers.iter_mut() {
+            if !hdr.value.is_empty() {
+                let ctx = format!("{prefix}:hdr:{}", k.to_ascii_lowercase());
+                let sv = SecretValue::from_stored(hdr.value.clone(), hdr.value_sealed);
+                hdr.value = self.unseal_secret(&ctx, &sv)?;
+                hdr.value_sealed = Some(false);
+            }
+        }
+        if let Some(sec) = wh.secret.as_ref().filter(|s| !s.is_empty()) {
+            let ctx = format!("{prefix}:secret");
+            let sv = SecretValue::from_stored(sec.clone(), wh.secret_sealed);
+            wh.secret = Some(self.unseal_secret(&ctx, &sv)?);
+            wh.secret_sealed = Some(false);
+        }
+        Ok(())
+    }
+
+    /// Seals sensitive health webhook headers/secret on a `StackRecord`.
+    pub fn seal_stack_record(&self, stack: &StackRecord) -> Result<StackRecord, SecretsCipherError> {
+        let mut out = stack.clone();
+        if let Some(ref mut wh) = out.health_webhook {
+            self.seal_health_webhook(&format!("stack:{}:health_webhook", out.stack_id), wh)?;
+        }
+        Ok(out)
+    }
+
+    /// Unseals sensitive health webhook headers/secret on a loaded `StackRecord`.
+    pub fn unseal_stack_record(
+        &self,
+        stack: &StackRecord,
+    ) -> Result<StackRecord, SecretsCipherError> {
+        let mut out = stack.clone();
+        if let Some(ref mut wh) = out.health_webhook {
+            self.unseal_health_webhook(&format!("stack:{}:health_webhook", out.stack_id), wh)?;
         }
         Ok(out)
     }
