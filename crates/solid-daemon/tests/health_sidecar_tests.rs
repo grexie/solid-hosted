@@ -2390,3 +2390,243 @@ async fn health_internal_ws_stream_delivers_live_events_snapshot_and_allows_exte
     assert_eq!(ext_json["external_service"], true);
     assert_eq!(ext_json["status"], "operational");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_put_rejects_without_deleting_webhooks_and_self_revoke_routes_over_http() {
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use solid_hosted_common::StackRecord;
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (hook_url, _cap) = spawn_webhook_receiver().await;
+    let daemon = new_test_daemon();
+
+    let ctx = seed_org_and_owner(&daemon, "org_guard", vec![(PackageTier::Pro, "slot_guard_1")]);
+    daemon.registry.upsert_tenant(TenantRecord {
+        tenant_id: "app_guard-svc_11112222".into(),
+        tier: SubscriptionTier::Pro,
+        subscription_active: true,
+        domains: vec!["guard-svc.grexie.dev".into()],
+        owner_account_id: Some(ctx.org.account_id.clone()),
+        assigned_slot_id: Some("slot_guard_1".into()),
+        assigned_package_tier: Some(PackageTier::Pro),
+        ..TenantRecord::default()
+    });
+    daemon.stacks.upsert_stack(StackRecord {
+        stack_id: "stk_guard_1".into(),
+        name: "guard-stack".into(),
+        org_id: ctx.org.account_id.clone(),
+        owner_username: ctx.user.username.clone(),
+        networks: vec!["default".into()],
+        public_networks: vec!["default".into()],
+        volumes: vec![],
+        services: BTreeMap::new(),
+        topology: Default::default(),
+        version: 1,
+        created_at_epoch_s: 1_700_000_000,
+        updated_at_epoch_s: 1_700_000_000,
+        health_webhook: None,
+        health_webhooks: vec![],
+    });
+
+    // Start a REAL HTTP listener forwarding through `daemon.handle_http_with_peer(...)` so
+    // `is_platform_api_path` and full request dispatch are exercised end-to-end (catching 405s!).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let d_srv = daemon.clone();
+    let srv_handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else {
+                break;
+            };
+            let d = d_srv.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req| {
+                    let d = d.clone();
+                    async move {
+                        Ok::<_, std::convert::Infallible>(
+                            d.handle_http_with_peer(req, peer.ip()).await,
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    async fn send_raw_http(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        bearer: &str,
+        body: &str,
+    ) -> (u16, String) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\n\
+             Host: solid.grexie.com\r\n\
+             Authorization: Bearer {bearer}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (status, resp_body.to_string())
+    }
+
+    // Mint an ephemeral `webhooks:write` key via MCP
+    let (st, mint_resp) = call_mcp(
+        &daemon,
+        &ctx,
+        "solid_hosted_create_webhook_token",
+        serde_json::json!({ "ttl_seconds": 300 }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let raw_key = parse_mcp_tool_json(&mint_resp)["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Configure org, app, and stack webhooks via real HTTP
+    let valid_payload = serde_json::json!({
+        "name": "grok-bot-solid-outreach",
+        "url": hook_url,
+        "headers": { "Authorization": "Bearer live-secret-123" }
+    })
+    .to_string();
+    for path in [
+        "/api/org/health-webhook",
+        "/api/apps/app_guard-svc_11112222/health-webhook",
+        "/api/stacks/stk_guard_1/health-webhook",
+    ] {
+        let (code, body) = send_raw_http(addr, "PUT", path, &raw_key, &valid_payload).await;
+        assert_eq!(code, 200, "PUT {path} failed: {body}");
+    }
+    assert_eq!(
+        daemon
+            .accounts
+            .get_account("org_guard")
+            .unwrap()
+            .all_health_webhooks()
+            .len(),
+        1
+    );
+    assert_eq!(
+        daemon
+            .registry
+            .get_tenant("app_guard-svc_11112222")
+            .unwrap()
+            .all_health_webhooks()
+            .len(),
+        1
+    );
+    assert_eq!(
+        daemon
+            .stacks
+            .get_stack("stk_guard_1")
+            .unwrap()
+            .all_health_webhooks()
+            .len(),
+        1
+    );
+
+    // 2. Empty body, whitespace, `{}`, `{"url":""}`, and `{"clear":true}` (without selector or `all:true`)
+    //    MUST return 400 and MUST NOT delete any configured webhook on org, app, or stack!
+    for path in [
+        "/api/org/health-webhook",
+        "/api/org/health-webhooks",
+        "/api/apps/app_guard-svc_11112222/health-webhook",
+        "/api/stacks/stk_guard_1/health-webhook",
+    ] {
+        for bad_body in ["", "   ", "{}", r#"{"url":""}"#, r#"{"clear":true}"#] {
+            let (code, body) = send_raw_http(addr, "PUT", path, &raw_key, bad_body).await;
+            assert_eq!(
+                code, 400,
+                "PUT {path} with body {bad_body:?} must return 400, got {code}: {body}"
+            );
+        }
+    }
+    assert_eq!(
+        daemon
+            .accounts
+            .get_account("org_guard")
+            .unwrap()
+            .all_health_webhooks()
+            .len(),
+        1,
+        "org webhook MUST survive rejected empty/malformed PUT requests"
+    );
+    assert_eq!(
+        daemon
+            .registry
+            .get_tenant("app_guard-svc_11112222")
+            .unwrap()
+            .all_health_webhooks()
+            .len(),
+        1,
+        "app webhook MUST survive rejected empty/malformed PUT requests"
+    );
+    assert_eq!(
+        daemon
+            .stacks
+            .get_stack("stk_guard_1")
+            .unwrap()
+            .all_health_webhooks()
+            .len(),
+        1,
+        "stack webhook MUST survive rejected empty/malformed PUT requests"
+    );
+
+    // Also verify MCP `solid_hosted_set_health_webhook` with omitted/empty `url` rejects instead of wiping!
+    let (_st, err_mcp) = call_mcp(
+        &daemon,
+        &ctx,
+        "solid_hosted_set_health_webhook",
+        serde_json::json!({ "org": true }),
+    )
+    .await;
+    assert_eq!(err_mcp["result"]["isError"], true);
+    assert_eq!(
+        daemon
+            .accounts
+            .get_account("org_guard")
+            .unwrap()
+            .all_health_webhooks()
+            .len(),
+        1
+    );
+
+    // 3. `POST /api/webhooks/tokens/revoke` over the REAL HTTP server MUST return 200 (NEVER 405!)
+    //    and immediately revoke the ephemeral key!
+    let (rev_code, rev_body) =
+        send_raw_http(addr, "POST", "/api/webhooks/tokens/revoke", &raw_key, "").await;
+    assert_eq!(
+        rev_code, 200,
+        "POST /api/webhooks/tokens/revoke over HTTP must return 200 (not 405), got {rev_code}: {rev_body}"
+    );
+    let rev_json: serde_json::Value = serde_json::from_str(&rev_body).unwrap();
+    assert_eq!(rev_json["revoked"], true);
+
+    // Calling revoke again or configuring a webhook with the revoked token MUST return 401!
+    let (after_code, _) =
+        send_raw_http(addr, "PUT", "/api/org/health-webhook", &raw_key, &valid_payload).await;
+    assert_eq!(after_code, 401);
+
+    srv_handle.abort();
+}

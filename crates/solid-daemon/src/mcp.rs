@@ -1471,18 +1471,23 @@ async fn execute_tool(
                 Remove(Option<String>),
             }
 
-            let op = if action_delete || raw_url.is_empty() {
+            let op = if action_delete {
                 let selector = req_webhook_id
                     .or_else(|| (!raw_url.is_empty()).then_some(raw_url))
                     .or(req_name)
                     .map(str::to_string);
-                if is_delete_tool && selector.is_none() && !delete_all {
+                if selector.is_none() && !delete_all {
                     return Err(
                         "provide 'webhook_id', 'url', or 'name' to delete a specific webhook, or pass 'all': true to remove all webhooks on this scope"
                             .into(),
                     );
                 }
                 McpWhOp::Remove(selector)
+            } else if raw_url.is_empty() {
+                return Err(
+                    "webhook 'url' is required to add or update a webhook; use solid_hosted_delete_health_webhook to remove webhooks"
+                        .into(),
+                );
             } else {
                 let clean_name = crate::health_sidecar::validate_webhook_name(req_name)?;
                 let mut headers_map = BTreeMap::new();

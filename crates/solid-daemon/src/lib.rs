@@ -6896,6 +6896,7 @@ fn is_platform_api_path(path: &str) -> bool {
         || path == "/api/stacks"
         || path.starts_with("/api/stacks/")
         || path.starts_with("/api/billing/")
+        || path.starts_with("/api/webhooks/")
 }
 
 /// Central case-insensitive exclusion policy for request headers forwarded to guest

@@ -2336,22 +2336,40 @@ async fn maybe_handle_platform_route_with_ip_inner(
                     secret: Option<String>,
                     #[serde(default)]
                     clear: bool,
+                    #[serde(default)]
+                    all: bool,
+                }
+                if body.iter().all(|b| b.is_ascii_whitespace()) {
+                    return Some(json_resp(
+                        400,
+                        r#"{"error":"request body is required; provide {\"url\":\"https://...\"} to add or update a webhook, or use DELETE to remove webhooks"}"#,
+                    ));
                 }
                 let Ok(req) = serde_json::from_slice::<WebhookReq>(&body) else {
                     return Some(json_resp(400, r#"{"error":"invalid health webhook JSON"}"#));
                 };
-                let saved_view = if req.clear
-                    || req.url.as_deref().map(str::trim).unwrap_or("").is_empty()
-                {
+                let raw_url = req.url.as_deref().map(str::trim).unwrap_or("");
+                let saved_view = if req.clear {
                     let selector = req
                         .webhook_id
                         .as_deref()
                         .or(req.name.as_deref())
-                        .or(req.url.as_deref())
+                        .or((!raw_url.is_empty()).then_some(raw_url))
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
+                    if selector.is_none() && !req.all {
+                        return Some(json_resp(
+                            400,
+                            r#"{"error":"provide webhook_id, name, or url to remove a specific webhook, or pass \"all\": true (or use DELETE) to remove all webhooks"}"#,
+                        ));
+                    }
                     let _ = rec.remove_health_webhook(selector);
                     None
+                } else if raw_url.is_empty() {
+                    return Some(json_resp(
+                        400,
+                        r#"{"error":"webhook url is required; use DELETE /api/apps/:id/health-webhooks/:webhook_id (or DELETE /api/apps/:id/health-webhooks) to remove webhooks"}"#,
+                    ));
                 } else {
                     let clean_name = match crate::health_sidecar::validate_webhook_name(
                         req.name.as_deref(),
@@ -3490,23 +3508,43 @@ async fn maybe_handle_platform_route_with_ip_inner(
                         secret: Option<String>,
                         #[serde(default)]
                         clear: bool,
+                        #[serde(default)]
+                        all: bool,
+                    }
+                    if body.iter().all(|b| b.is_ascii_whitespace()) {
+                        return Some(json_resp(
+                            400,
+                            r#"{"error":"request body is required; provide {\"url\":\"https://...\"} to add or update a webhook, or use DELETE to remove webhooks"}"#,
+                        ));
                     }
                     let Ok(req) = serde_json::from_slice::<StackWebhookReq>(&body) else {
                         return Some(json_resp(400, r#"{"error":"invalid health webhook JSON"}"#));
                     };
-                    if req.clear || req.url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    let raw_url = req.url.as_deref().map(str::trim).unwrap_or("");
+                    if req.clear {
                         let selector = req
                             .webhook_id
                             .as_deref()
                             .or(req.name.as_deref())
-                            .or(req.url.as_deref())
+                            .or((!raw_url.is_empty()).then_some(raw_url))
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
+                        if selector.is_none() && !req.all {
+                            return Some(json_resp(
+                                400,
+                                r#"{"error":"provide webhook_id, name, or url to remove a specific webhook, or pass \"all\": true (or use DELETE) to remove all webhooks"}"#,
+                            ));
+                        }
                         removed_views = stack
                             .remove_health_webhook(selector)
                             .iter()
                             .map(|w| w.public_view())
                             .collect();
+                    } else if raw_url.is_empty() {
+                        return Some(json_resp(
+                            400,
+                            r#"{"error":"webhook url is required; use DELETE /api/stacks/:id/health-webhooks/:webhook_id (or DELETE /api/stacks/:id/health-webhooks) to remove webhooks"}"#,
+                        ));
                     } else {
                         let clean_name = match crate::health_sidecar::validate_webhook_name(
                             req.name.as_deref(),
@@ -3729,21 +3767,40 @@ async fn maybe_handle_platform_route_with_ip_inner(
                     secret: Option<String>,
                     #[serde(default)]
                     clear: bool,
+                    #[serde(default)]
+                    all: bool,
+                }
+                if body.iter().all(|b| b.is_ascii_whitespace()) {
+                    return Some(json_resp(
+                        400,
+                        r#"{"error":"request body is required; provide {\"url\":\"https://...\"} to add or update a webhook, or use DELETE to remove webhooks"}"#,
+                    ));
                 }
                 let Ok(req) = serde_json::from_slice::<OrgWebhookReq>(&body) else {
                     return Some(json_resp(400, r#"{"error":"invalid health webhook JSON"}"#));
                 };
                 let raw_url = req.url.as_deref().map(str::trim).unwrap_or("");
-                if req.clear || raw_url.is_empty() {
+                if req.clear {
                     let sel = req
                         .webhook_id
                         .as_deref()
                         .or(req.name.as_deref())
-                        .or(req.url.as_deref())
+                        .or((!raw_url.is_empty()).then_some(raw_url))
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
+                    if sel.is_none() && !req.all {
+                        return Some(json_resp(
+                            400,
+                            r#"{"error":"provide webhook_id, name, or url to remove a specific webhook, or pass \"all\": true (or use DELETE) to remove all webhooks"}"#,
+                        ));
+                    }
                     OrgWhOp::Remove(sel)
+                } else if raw_url.is_empty() {
+                    return Some(json_resp(
+                        400,
+                        r#"{"error":"webhook url is required; use DELETE /api/org/health-webhooks/:webhook_id (or DELETE /api/org/health-webhooks) to remove webhooks"}"#,
+                    ));
                 } else {
                     let clean_name = match crate::health_sidecar::validate_webhook_name(
                         req.name.as_deref(),
