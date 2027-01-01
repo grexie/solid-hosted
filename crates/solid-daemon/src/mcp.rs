@@ -216,6 +216,14 @@ pub async fn handle_mcp_jsonrpc(
     ctx: &AuthContext,
     raw_body: &[u8],
 ) -> (u16, serde_json::Value) {
+    Box::pin(handle_mcp_jsonrpc_inner(daemon, ctx, raw_body)).await
+}
+
+async fn handle_mcp_jsonrpc_inner(
+    daemon: &SolidDaemon,
+    ctx: &AuthContext,
+    raw_body: &[u8],
+) -> (u16, serde_json::Value) {
     let Ok(req) = serde_json::from_slice::<serde_json::Value>(raw_body) else {
         return (
             400,

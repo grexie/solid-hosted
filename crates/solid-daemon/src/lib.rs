@@ -2622,6 +2622,12 @@ impl SolidDaemon {
                 return rt.clone();
             }
         }
+        let mut guard = self.tenant_runtimes.write().unwrap();
+        if let Some(rt) = guard.get(&rec.tenant_id) {
+            if rt.db_storage_limit_bytes == target_limit {
+                return rt.clone();
+            }
+        }
         let quotas = rec.tier.quotas();
         let provider = self
             .db_buckets
@@ -2632,20 +2638,19 @@ impl SolidDaemon {
         policy.max_storage_bytes = target_limit;
         let db = GuardedDb::new(provider, policy);
         // Preserve existing bounded semaphores & debug hub when refreshing DB quota after a live top-up.
-        let (queue_sem, exec_sem, debug_hub) =
-            if let Some(prev) = self.tenant_runtimes.read().unwrap().get(&rec.tenant_id) {
-                (
-                    prev.queue_sem.clone(),
-                    prev.exec_sem.clone(),
-                    prev.debug_hub.clone(),
-                )
-            } else {
-                (
-                    Arc::new(Semaphore::new(quotas.max_queue_depth.max(1))),
-                    Arc::new(Semaphore::new(quotas.max_concurrent_workers.max(1))),
-                    DebugHub::new(),
-                )
-            };
+        let (queue_sem, exec_sem, debug_hub) = if let Some(prev) = guard.get(&rec.tenant_id) {
+            (
+                prev.queue_sem.clone(),
+                prev.exec_sem.clone(),
+                prev.debug_hub.clone(),
+            )
+        } else {
+            (
+                Arc::new(Semaphore::new(quotas.max_queue_depth.max(1))),
+                Arc::new(Semaphore::new(quotas.max_concurrent_workers.max(1))),
+                DebugHub::new(),
+            )
+        };
         let rt = Arc::new(TenantRuntime {
             queue_sem,
             exec_sem,
@@ -2653,10 +2658,7 @@ impl SolidDaemon {
             db_storage_limit_bytes: target_limit,
             debug_hub,
         });
-        self.tenant_runtimes
-            .write()
-            .unwrap()
-            .insert(rec.tenant_id.clone(), rt.clone());
+        guard.insert(rec.tenant_id.clone(), rt.clone());
         rt
     }
 
@@ -4829,6 +4831,33 @@ impl SolidDaemon {
 
     #[allow(clippy::too_many_arguments)]
     async fn execute_tenant_record(
+        &self,
+        rec: TenantRecord,
+        host: &str,
+        method: &str,
+        path_and_query: &str,
+        client_ip: IpAddr,
+        incoming_headers: &hyper::HeaderMap,
+        body: &[u8],
+        vnet_hops: u8,
+        origin: InvocationOrigin,
+    ) -> hyper::Response<Full<Bytes>> {
+        Box::pin(self.execute_tenant_record_inner(
+            rec,
+            host,
+            method,
+            path_and_query,
+            client_ip,
+            incoming_headers,
+            body,
+            vnet_hops,
+            origin,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_tenant_record_inner(
         &self,
         rec: TenantRecord,
         host: &str,

@@ -49,7 +49,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/typescript/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -106,7 +106,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/rust/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -168,7 +168,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/go/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -218,7 +218,7 @@
         {
           "path": "main.c",
           "url": "/quickstart/c/main.c",
-          "content": "const char* handle_request() {\n    const char* custom = getenv(\"GREETING\");\n    if (custom != \"\") {\n        return custom;\n    }\n    return \"Hello from Solid!\\n\";\n}\n"
+          "content": "const char* handle_request() {\n    const char* custom = getenv(\"GREETING\");\n    if (custom != \"\") {\n        return custom + \"\\n\";\n    }\n    return \"Hello from Solid!\\n\";\n}\n"
         },
         {
           "path": "solid.toml",
@@ -230,7 +230,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/c/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -292,7 +292,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/cpp/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -359,7 +359,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/java/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -416,7 +416,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/python/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -480,7 +480,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/fortran/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -544,7 +544,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/haskell/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -606,7 +606,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/ruby/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -668,7 +668,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/swift/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -732,7 +732,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/cs/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -796,7 +796,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/vb/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -860,7 +860,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/apl/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -919,7 +919,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/cobol/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -983,7 +983,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/kotlin/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -1033,7 +1033,7 @@
         {
           "path": "main.zig",
           "url": "/quickstart/zig/main.zig",
-          "content": "pub fn handle_request() []const u8 {\n    const custom = getenv(\"GREETING\");\n    if (custom != \"\") {\n        return custom;\n    }\n    return \"Hello from Solid!\\n\";\n}\n"
+          "content": "pub fn handle_request() []const u8 {\n    const custom = getenv(\"GREETING\");\n    if (custom != \"\") {\n        return custom + \"\\n\";\n    }\n    return \"Hello from Solid!\\n\";\n}\n"
         },
         {
           "path": "solid.toml",
@@ -1045,7 +1045,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/zig/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -1109,7 +1109,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/erlang/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -1166,7 +1166,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/lua/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -1225,7 +1225,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/pascal/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -1282,7 +1282,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/ada/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -1348,7 +1348,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/prolog/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",
@@ -1405,7 +1405,7 @@
         {
           "path": ".dockerignore",
           "url": "/quickstart/pages/.dockerignore",
-          "content": ".git\n.env\n*.key\n*.solid\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
+          "content": ".git\n.env\n*.key\n*.solid\nsolid-app\ndist/\ntarget/\nnode_modules/\n__pycache__/\n"
         },
         {
           "path": ".env.example",

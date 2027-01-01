@@ -1,0 +1,5 @@
+[env]
+# Debug-mode async route dispatchers in `solid-daemon` exceed Rust libtest's
+# 2 MiB default worker-thread stack; align worker stacks with the standard 8 MiB
+# OS thread stack so `cargo test --workspace` always succeeds out of the box.
+RUST_MIN_STACK = "8388608"

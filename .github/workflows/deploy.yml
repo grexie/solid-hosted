@@ -1,0 +1,51 @@
+name: Gated Site & ECS Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Deployment target (site, ecs, all, or dry-run)"
+        required: true
+        default: "dry-run"
+        type: choice
+        options:
+          - dry-run
+          - site
+          - ecs
+          - all
+      sha:
+        description: "Exact commit SHA to verify and deploy (defaults to workflow ref SHA)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  checks: read
+  actions: read
+
+jobs:
+  ci-gate:
+    name: Require Green CI for Target Commit
+    runs-on: ubuntu-24.04
+    outputs:
+      verified_sha: ${{ steps.gate.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify all required CI checks passed for exact commit SHA
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TARGET_SHA="${{ github.event.inputs.sha || github.sha }}"
+          bash scripts/ci-release-gate.sh --repo "${{ github.repository }}" --sha "$TARGET_SHA"
+          echo "sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+
+  deploy-gate-confirmed:
+    name: Deployment Authorised (${{ github.event.inputs.target }})
+    needs: [ci-gate]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Report gated deployment readiness
+        run: |
+          echo "CI gate passed for exact commit ${{ needs.ci-gate.outputs.verified_sha }} (target=${{ github.event.inputs.target }})."
+          echo "Site and ECS deployments are unblocked only because all required CI workflows completed with success."

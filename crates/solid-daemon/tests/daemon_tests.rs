@@ -166,10 +166,10 @@ async fn hosted_bounded_queue_429_and_sibling_isolation() {
     daemon.deploy_release("noisy-a", slow_loop).await.unwrap();
     daemon.deploy_release("sibling-b", fast_ok).await.unwrap();
 
-    // Fire 80 concurrent requests at tenant A (Starter queue depth = 48) via a barrier so they burst together.
-    let barrier = Arc::new(tokio::sync::Barrier::new(80));
+    // Fire 256 concurrent requests at tenant A (Starter queue depth = 48) via a barrier so they burst together.
+    let barrier = Arc::new(tokio::sync::Barrier::new(256));
     let mut handles = Vec::new();
-    for _ in 0..80 {
+    for _ in 0..256 {
         let d = daemon.clone();
         let b = barrier.clone();
         handles.push(tokio::spawn(async move {
@@ -188,14 +188,17 @@ async fn hosted_bounded_queue_429_and_sibling_isolation() {
     assert_eq!(b_resp.status().as_u16(), 200);
 
     let mut got_429 = 0usize;
+    let mut statuses = std::collections::BTreeMap::<u16, usize>::new();
     for h in handles {
-        if h.await.unwrap() == 429 {
+        let code = h.await.unwrap();
+        *statuses.entry(code).or_default() += 1;
+        if code == 429 {
             got_429 += 1;
         }
     }
     assert!(
         got_429 > 0,
-        "expected burst traffic exceeding tenant A bounded queue to receive 429"
+        "expected burst traffic exceeding tenant A bounded queue to receive 429; statuses={statuses:?}"
     );
 }
 

@@ -213,6 +213,20 @@ pub async fn maybe_handle_platform_route_with_ip(
     body: Bytes,
     client_ip: IpAddr,
 ) -> Option<hyper::Response<Full<Bytes>>> {
+    Box::pin(maybe_handle_platform_route_with_ip_inner(
+        daemon, method, path, headers, body, client_ip,
+    ))
+    .await
+}
+
+async fn maybe_handle_platform_route_with_ip_inner(
+    daemon: &SolidDaemon,
+    method: &hyper::Method,
+    path: &str,
+    headers: &hyper::HeaderMap,
+    body: Bytes,
+    client_ip: IpAddr,
+) -> Option<hyper::Response<Full<Bytes>>> {
     if matches!(
         method,
         &hyper::Method::POST

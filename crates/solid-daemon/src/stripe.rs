@@ -1134,12 +1134,12 @@ mod tests {
         assert_eq!(ord.total_cents, 3_000);
         assert_eq!(ord.assign_tenant_id.as_deref(), Some("app_trial_1"));
 
-        // 3. Monthly rejects 4 combined slots (< 5 minimum).
-        let monthly_four = CheckoutRequest {
+        // 3. Monthly rejects combined totals below $5/month minimum ($4 from 1 Starter + 1 Pro, or 4 Starter).
+        let monthly_below_min_mixed = CheckoutRequest {
             kind: "packages".into(),
             items: vec![
-                PackageCheckoutItem { tier: "starter".into(), quantity: 2 },
-                PackageCheckoutItem { tier: "pro".into(), quantity: 2 },
+                PackageCheckoutItem { tier: "starter".into(), quantity: 1 },
+                PackageCheckoutItem { tier: "pro".into(), quantity: 1 },
             ],
             tier: None,
             app_count: 1,
@@ -1147,9 +1147,37 @@ mod tests {
             amount_usd: 10,
             assign_tenant_id: None,
         };
-        assert!(validate_checkout_request(&monthly_four).is_err());
+        let err_mixed = validate_checkout_request(&monthly_below_min_mixed).unwrap_err();
+        assert!(err_mixed.contains("$5/month"), "unexpected err: {err_mixed}");
 
-        // 4. Monthly accepts 3 Starter + 2 Pro = 5 slots combined ($3 + $6 = $9/month)!
+        let monthly_below_min_starter = CheckoutRequest {
+            kind: "packages".into(),
+            items: vec![PackageCheckoutItem { tier: "starter".into(), quantity: 4 }],
+            tier: None,
+            app_count: 1,
+            interval: "month".into(),
+            amount_usd: 10,
+            assign_tenant_id: None,
+        };
+        assert!(validate_checkout_request(&monthly_below_min_starter).is_err());
+
+        // 4. Monthly accepts exact $5/month minimum (1 Pro + 2 Starter = $5) and mixed totals >= $5!
+        let monthly_exact_min = CheckoutRequest {
+            kind: "packages".into(),
+            items: vec![
+                PackageCheckoutItem { tier: "starter".into(), quantity: 2 },
+                PackageCheckoutItem { tier: "pro".into(), quantity: 1 },
+            ],
+            tier: None,
+            app_count: 1,
+            interval: "month".into(),
+            amount_usd: 10,
+            assign_tenant_id: None,
+        };
+        let ord_min = validate_checkout_request(&monthly_exact_min).unwrap().unwrap();
+        assert_eq!(ord_min.total_slots, 3);
+        assert_eq!(ord_min.total_cents, 500); // 2 * $1 + 1 * $3 = $5
+
         let monthly_five = CheckoutRequest {
             kind: "packages".into(),
             items: vec![
