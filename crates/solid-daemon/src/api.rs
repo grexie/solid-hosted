@@ -398,7 +398,8 @@ async fn maybe_handle_platform_route_with_ip_inner(
                                         t.subscription_active = true;
                                         t.assigned_slot_id = Some(slot.slot_id.clone());
                                         t.assigned_package_tier = Some(slot.tier);
-                                        daemon.registry.upsert_tenant(t);
+                                        daemon.registry.upsert_tenant(t.clone());
+                                        daemon.refresh_tenant_runtime_quotas(&t);
                                     }
                                 }
                             }
@@ -437,7 +438,8 @@ async fn maybe_handle_platform_route_with_ip_inner(
                                 t.subscription_active = true;
                                 t.assigned_slot_id = Some(slot.slot_id.clone());
                                 t.assigned_package_tier = Some(slot.tier);
-                                daemon.registry.upsert_tenant(t);
+                                daemon.registry.upsert_tenant(t.clone());
+                                daemon.refresh_tenant_runtime_quotas(&t);
                             }
                         }
                     }
@@ -478,7 +480,20 @@ async fn maybe_handle_platform_route_with_ip_inner(
                         .await
                     {
                         Ok(solid_hosted_dynamodb::StripeApplyOutcome::Applied(updated)) => {
-                            daemon.accounts.upsert_account(updated);
+                            daemon.accounts.upsert_account(updated.clone());
+                            // Synchronize any tenants whose assigned slot tier rolled over on renewal (scheduled downgrade).
+                            for slot in &updated.package_slots {
+                                if let Some(tid) = slot.assigned_tenant_id.as_deref() {
+                                    if let Some(mut t) = daemon.registry.get_tenant(tid) {
+                                        if t.assigned_package_tier != Some(slot.tier) {
+                                            t.assigned_package_tier = Some(slot.tier);
+                                            let _ = store.save_tenant(&t).await;
+                                            daemon.registry.upsert_tenant(t.clone());
+                                        }
+                                        daemon.refresh_tenant_runtime_quotas(&t);
+                                    }
+                                }
+                            }
                             return Some(json_resp(200, r#"{"received":true}"#));
                         }
                         Ok(solid_hosted_dynamodb::StripeApplyOutcome::Duplicate) => {
@@ -522,7 +537,18 @@ async fn maybe_handle_platform_route_with_ip_inner(
                         };
                     }
                     org.sync_paid_app_slots_counter(now_s);
-                    daemon.accounts.upsert_account(org);
+                    daemon.accounts.upsert_account(org.clone());
+                    for slot in &org.package_slots {
+                        if let Some(tid) = slot.assigned_tenant_id.as_deref() {
+                            if let Some(mut t) = daemon.registry.get_tenant(tid) {
+                                if t.assigned_package_tier != Some(slot.tier) {
+                                    t.assigned_package_tier = Some(slot.tier);
+                                    daemon.registry.upsert_tenant(t.clone());
+                                }
+                                daemon.refresh_tenant_runtime_quotas(&t);
+                            }
+                        }
+                    }
                 }
                 json_resp(200, r#"{"received":true}"#)
             }
@@ -699,7 +725,20 @@ async fn maybe_handle_platform_route_with_ip_inner(
                         .await
                     {
                         Ok(solid_hosted_dynamodb::StripeApplyOutcome::Applied(updated)) => {
-                            daemon.accounts.upsert_account(updated);
+                            daemon.accounts.upsert_account(updated.clone());
+                            // Synchronize any tenants whose assigned slot tier rolled over on renewal (scheduled downgrade).
+                            for slot in &updated.package_slots {
+                                if let Some(tid) = slot.assigned_tenant_id.as_deref() {
+                                    if let Some(mut t) = daemon.registry.get_tenant(tid) {
+                                        if t.assigned_package_tier != Some(slot.tier) {
+                                            t.assigned_package_tier = Some(slot.tier);
+                                            let _ = store.save_tenant(&t).await;
+                                            daemon.registry.upsert_tenant(t.clone());
+                                        }
+                                        daemon.refresh_tenant_runtime_quotas(&t);
+                                    }
+                                }
+                            }
                             return Some(json_resp(200, r#"{"received":true}"#));
                         }
                         Ok(solid_hosted_dynamodb::StripeApplyOutcome::Duplicate) => {
@@ -3051,9 +3090,13 @@ async fn maybe_handle_platform_route_with_ip_inner(
             }
             ("debug/metrics", &hyper::Method::GET) => {
                 let rt = daemon.get_or_init_tenant_runtime(&rec);
+                let quotas = daemon.effective_quotas_for_tenant(&rec);
+                let effective_pkg = daemon.effective_package_tier_for_tenant(&rec);
                 return Some(json_resp(
                     200,
                     &serde_json::json!({
+                        "effective_package_tier": effective_pkg,
+                        "runtime_quotas": quotas,
                         "metrics": rt.debug_hub.metrics(),
                         "recent_events": rt.debug_hub.recent_events(0, 50)
                     })
@@ -4327,6 +4370,7 @@ pub(crate) fn safe_app_json_with_status(
         "tier": t.tier,
         "assigned_slot_id": slot.map(|s| s.slot_id.as_str()).or(t.assigned_slot_id.as_deref()),
         "assigned_package_tier": slot.map(|s| s.tier).or(t.assigned_package_tier),
+        "runtime_quotas": t.effective_quotas_with_account(Some(org), now_s),
         "package_slot": slot.map(|s| slot_view_json(s, now_s)),
         "subscription_active": t.subscription_active,
         "availability": avail_str,

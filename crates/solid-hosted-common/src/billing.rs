@@ -336,6 +336,105 @@ impl PackageTier {
             },
         }
     }
+
+    /// Runtime execution, concurrency, and `solid:db` throughput/ceiling quotas for this package tier.
+    ///
+    /// Note: `TenantRecord.tier` stays fixed to the tenant's original DynamoDB storage bucket table
+    /// (`solid-bucket-starter` / `builder` / `pro`) so upgrading, downgrading, or swapping slots
+    /// never relocates or orphans existing `solid:db` data.
+    pub fn runtime_quotas(self) -> crate::TierQuotas {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let a = self.allowance();
+        match self {
+            Self::TrialStarter => crate::TierQuotas {
+                max_fuel_per_request: 10_000_000,
+                max_timeout_ms: 2_000,
+                max_memory_bytes: 32 * 1024 * 1024,
+                max_queue_depth: 48,
+                max_concurrent_workers: 12,
+                db_max_storage_bytes: a.included_db_storage_bytes, // strict 10 MB trial cap
+                included_db_storage_bytes: a.included_db_storage_bytes,
+                db_max_rcu_per_sec: 10.0,
+                db_max_wcu_per_sec: 5.0,
+                included_egress_bytes: a.included_egress_bytes_per_month,
+                microcents_per_1m_fuel: a.microcents_per_1m_fuel,
+                microcents_per_mib_egress: a.microcents_per_mib_egress,
+                microcents_per_rcu: a.microcents_per_rcu,
+                microcents_per_wcu: a.microcents_per_wcu,
+                microcents_per_mb_db_month: a.microcents_per_mb_db_month,
+            },
+            Self::Starter => crate::TierQuotas {
+                max_fuel_per_request: 10_000_000,
+                max_timeout_ms: 2_000,
+                max_memory_bytes: 32 * 1024 * 1024,
+                max_queue_depth: 48,
+                max_concurrent_workers: 12,
+                db_max_storage_bytes: 512 * MIB,
+                included_db_storage_bytes: a.included_db_storage_bytes,
+                db_max_rcu_per_sec: 10.0,
+                db_max_wcu_per_sec: 5.0,
+                included_egress_bytes: a.included_egress_bytes_per_month,
+                microcents_per_1m_fuel: a.microcents_per_1m_fuel,
+                microcents_per_mib_egress: a.microcents_per_mib_egress,
+                microcents_per_rcu: a.microcents_per_rcu,
+                microcents_per_wcu: a.microcents_per_wcu,
+                microcents_per_mb_db_month: a.microcents_per_mb_db_month,
+            },
+            Self::Pro => crate::TierQuotas {
+                max_fuel_per_request: 50_000_000,
+                max_timeout_ms: 10_000,
+                max_memory_bytes: 64 * 1024 * 1024,
+                max_queue_depth: 256,
+                max_concurrent_workers: 64,
+                db_max_storage_bytes: 20 * GIB,
+                included_db_storage_bytes: a.included_db_storage_bytes,
+                db_max_rcu_per_sec: 250.0,
+                db_max_wcu_per_sec: 125.0,
+                included_egress_bytes: a.included_egress_bytes_per_month,
+                microcents_per_1m_fuel: a.microcents_per_1m_fuel,
+                microcents_per_mib_egress: a.microcents_per_mib_egress,
+                microcents_per_rcu: a.microcents_per_rcu,
+                microcents_per_wcu: a.microcents_per_wcu,
+                microcents_per_mb_db_month: a.microcents_per_mb_db_month,
+            },
+            Self::Scale => crate::TierQuotas {
+                max_fuel_per_request: 100_000_000,
+                max_timeout_ms: 15_000,
+                // Capped at 64 MiB to stay within `build_pooling_engine`'s linear memory pool ceiling.
+                max_memory_bytes: 64 * 1024 * 1024,
+                max_queue_depth: 512,
+                max_concurrent_workers: 128,
+                db_max_storage_bytes: 50 * GIB,
+                included_db_storage_bytes: a.included_db_storage_bytes,
+                db_max_rcu_per_sec: 500.0,
+                db_max_wcu_per_sec: 250.0,
+                included_egress_bytes: a.included_egress_bytes_per_month,
+                microcents_per_1m_fuel: a.microcents_per_1m_fuel,
+                microcents_per_mib_egress: a.microcents_per_mib_egress,
+                microcents_per_rcu: a.microcents_per_rcu,
+                microcents_per_wcu: a.microcents_per_wcu,
+                microcents_per_mb_db_month: a.microcents_per_mb_db_month,
+            },
+            Self::BaseLegacy => crate::TierQuotas {
+                max_fuel_per_request: 50_000_000,
+                max_timeout_ms: 10_000,
+                max_memory_bytes: 64 * 1024 * 1024,
+                max_queue_depth: 96,
+                max_concurrent_workers: 24,
+                db_max_storage_bytes: 4 * GIB,
+                included_db_storage_bytes: a.included_db_storage_bytes,
+                db_max_rcu_per_sec: 50.0,
+                db_max_wcu_per_sec: 25.0,
+                included_egress_bytes: a.included_egress_bytes_per_month,
+                microcents_per_1m_fuel: a.microcents_per_1m_fuel,
+                microcents_per_mib_egress: a.microcents_per_mib_egress,
+                microcents_per_rcu: a.microcents_per_rcu,
+                microcents_per_wcu: a.microcents_per_wcu,
+                microcents_per_mb_db_month: a.microcents_per_mb_db_month,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

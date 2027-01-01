@@ -14,7 +14,7 @@ use bytes::Bytes;
 use solid_hosted_common::{
     generate_unique_public_hostname, now_epoch_s, public_app_base_domain, render_env_views,
     AppsWithoutPackagePolicy, AuthContext, DcvValidationMethod, EnvVarEntry, OrgRole, PackageTier,
-    S3MountConfig, SubscriptionTier, TenantRecord, DEFAULT_INCLUDED_DB_STORAGE_MB,
+    S3MountConfig, SubscriptionTier, TenantRecord,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
@@ -1102,6 +1102,8 @@ async fn execute_tool(
             let app_id = args["app_id"].as_str().ok_or("missing 'app_id'")?;
             let rec = ensure_owns_app_for_ctx(daemon, ctx, app_id)?;
             let rt = daemon.get_or_init_tenant_runtime(&rec);
+            let quotas = daemon.effective_quotas_for_tenant(&rec);
+            let effective_pkg = daemon.effective_package_tier_for_tenant(&rec);
             let db_usage = rt.db.usage().await;
             let availability = match daemon.evaluate_app_availability(&rec, None, now_s) {
                 AppAvailability::Available => serde_json::json!({ "available": true }),
@@ -1112,6 +1114,8 @@ async fn execute_tool(
             Ok(serde_json::json!({
                 "app_id": app_id,
                 "availability": availability,
+                "effective_package_tier": effective_pkg,
+                "runtime_quotas": quotas,
                 "metrics": rt.debug_hub.metrics(),
                 "recent_events": rt.debug_hub.recent_events(0, 50),
                 "db_usage": {
@@ -1119,7 +1123,7 @@ async fn execute_tool(
                     "wcu_consumed": db_usage.wcu_consumed,
                     "storage_bytes": db_usage.storage_bytes,
                     "storage_mb": format!("{:.4}", db_usage.storage_mb()),
-                    "included_mb": DEFAULT_INCLUDED_DB_STORAGE_MB,
+                    "included_mb": quotas.included_db_storage_bytes / (1024 * 1024),
                     "overage_mb_billed": rec.db_storage_mb_billed
                 }
             }))

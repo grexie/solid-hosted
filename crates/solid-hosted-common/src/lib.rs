@@ -821,6 +821,44 @@ impl TenantRecord {
         false
     }
 
+    /// Resolves the app's authoritative active `PackageTier` by consulting the owning
+    /// organisation's live slot assignment first, falling back to `self.assigned_package_tier`
+    /// only when no organisation record is provided.
+    pub fn effective_package_tier_with_account(
+        &self,
+        org: Option<&AccountRecord>,
+        now_s: u64,
+    ) -> Option<PackageTier> {
+        if let Some(acc) = org {
+            if let Some(slot) = acc.slot_for_tenant(&self.tenant_id) {
+                if slot.is_usable_for_traffic(now_s) {
+                    return Some(slot.tier);
+                }
+            }
+            if acc.is_tenant_covered_by_legacy_base(&self.tenant_id, now_s) {
+                return Some(PackageTier::BaseLegacy);
+            }
+            return None;
+        }
+        self.assigned_package_tier
+    }
+
+    /// Resolves the effective runtime `TierQuotas` (per-request fuel, timeout, linear memory,
+    /// concurrency, `solid:db` RCU/WCU, and DB storage ceiling) for this tenant.
+    ///
+    /// Note: `self.tier` remains the tenant's DynamoDB storage bucket table selector so slot
+    /// upgrades, downgrades, and swaps never relocate or orphan existing `solid:db` data.
+    pub fn effective_quotas_with_account(
+        &self,
+        org: Option<&AccountRecord>,
+        now_s: u64,
+    ) -> TierQuotas {
+        if let Some(pkg) = self.effective_package_tier_with_account(org, now_s) {
+            return pkg.runtime_quotas();
+        }
+        self.tier.quotas()
+    }
+
     /// Returns the effective hard storage byte cap for `solid:db` taking into account the app's
     /// assigned package slot (Starter 10 MB, Pro 50 MB, Scale 250 MB, TrialStarter 10 MB hard cap)
     /// PLUS whatever additional overage MB can be covered by the organisation's shared prepaid
@@ -830,7 +868,7 @@ impl TenantRecord {
         org: Option<&AccountRecord>,
         now_s: u64,
     ) -> u64 {
-        let q = self.tier.quotas();
+        let q = self.effective_quotas_with_account(org, now_s);
         if let Some(acc) = org {
             if let Some(slot) = acc.slot_for_tenant(&self.tenant_id) {
                 if !slot.is_usable_for_traffic(now_s) {
@@ -1160,7 +1198,7 @@ impl TenantRegistry {
             return Err(BillingError::PaymentRequired(tenant_id.to_string()));
         }
 
-        let quotas = rec.tier.quotas();
+        let quotas = rec.effective_quotas_with_account(None, now_s);
         let mut charged = 0u64;
 
         if let (Some(acc_store), Some(org_id)) = (accounts, rec.owner_account_id.clone()) {
@@ -1314,7 +1352,7 @@ impl TenantRegistry {
         if !rec.subscription_active {
             return Err(BillingError::PaymentRequired(tenant_id.to_string()));
         }
-        let quotas = rec.tier.quotas();
+        let quotas = rec.effective_quotas_with_account(None, now_s);
         let cost: u64;
 
         if let (Some(acc_store), Some(org_id)) = (accounts, rec.owner_account_id.clone()) {
@@ -1506,7 +1544,7 @@ impl TenantRegistry {
             rec.db_storage_billing_month = current_month;
             rec.db_storage_mb_billed = 0;
         }
-        let quotas = rec.tier.quotas();
+        let quotas = rec.effective_quotas_with_account(None, now_s);
         rec.db_storage_bytes = storage_bytes;
 
         let (included, allows_overage, rate_per_mb) =

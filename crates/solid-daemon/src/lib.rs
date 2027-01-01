@@ -361,12 +361,37 @@ pub(crate) struct ReleaseMountSpec {
     pub(crate) readonly: bool,
 }
 
+/// Fingerprint of the runtime quotas currently bound into a cached `TenantRuntime`.
+/// When an app's effective package tier or DB storage limit changes (slot assign/swap/upgrade/
+/// downgrade or credit top-up), the daemon refreshes `GuardedDb` and concurrency semaphores
+/// in place without touching the tenant's underlying DynamoDB storage bucket table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuntimeQuotaKey {
+    db_storage_limit_bytes: u64,
+    db_max_rcu_bits: u64,
+    db_max_wcu_bits: u64,
+    max_queue_depth: usize,
+    max_concurrent_workers: usize,
+}
+
+impl RuntimeQuotaKey {
+    fn from_quotas(quotas: &TierQuotas, db_storage_limit_bytes: u64) -> Self {
+        Self {
+            db_storage_limit_bytes,
+            db_max_rcu_bits: quotas.db_max_rcu_per_sec.to_bits(),
+            db_max_wcu_bits: quotas.db_max_wcu_per_sec.to_bits(),
+            max_queue_depth: quotas.max_queue_depth,
+            max_concurrent_workers: quotas.max_concurrent_workers,
+        }
+    }
+}
+
 /// Per-tenant runtime isolation context: bounded queue semaphore, `GuardedDb`, and `DebugHub`.
 struct TenantRuntime {
     queue_sem: Arc<Semaphore>,
     exec_sem: Arc<Semaphore>,
     db: GuardedDb,
-    db_storage_limit_bytes: u64,
+    quota_key: RuntimeQuotaKey,
     debug_hub: DebugHub,
 }
 
@@ -1736,6 +1761,7 @@ impl SolidDaemon {
         }
         self.accounts.upsert_account(updated_org.clone());
         self.registry.upsert_tenant(rec.clone());
+        self.refresh_tenant_runtime_quotas(&rec);
         health_sidecar::notify_app_lifecycle(
             self,
             &rec,
@@ -1765,7 +1791,8 @@ impl SolidDaemon {
             if let Some(store) = &self.control_store {
                 let _ = store.save_tenant(&other_t).await;
             }
-            self.registry.upsert_tenant(other_t);
+            self.registry.upsert_tenant(other_t.clone());
+            self.refresh_tenant_runtime_quotas(&other_t);
         }
 
         Ok(serde_json::json!({
@@ -1853,6 +1880,7 @@ impl SolidDaemon {
         }
         self.accounts.upsert_account(updated_org.clone());
         self.registry.upsert_tenant(rec.clone());
+        self.refresh_tenant_runtime_quotas(&rec);
         health_sidecar::notify_app_lifecycle(
             self,
             &rec,
@@ -2049,7 +2077,8 @@ impl SolidDaemon {
                 if let Some(store) = &self.control_store {
                     let _ = store.save_tenant(&t).await;
                 }
-                self.registry.upsert_tenant(t);
+                self.registry.upsert_tenant(t.clone());
+                self.refresh_tenant_runtime_quotas(&t);
             }
         }
 
@@ -2684,6 +2713,39 @@ impl SolidDaemon {
         Ok(count)
     }
 
+    /// Resolves the active `PackageTier` for `rec` from the owning organisation's live slot
+    /// assignment (falling back to `rec.assigned_package_tier` when no org record is present).
+    pub fn effective_package_tier_for_tenant(&self, rec: &TenantRecord) -> Option<PackageTier> {
+        let org = rec
+            .owner_account_id
+            .as_deref()
+            .and_then(|oid| self.accounts.get_account(oid));
+        rec.effective_package_tier_with_account(org.as_ref(), now_epoch_s())
+    }
+
+    /// Resolves the effective runtime `TierQuotas` (fuel/req, timeout, memory, concurrency,
+    /// DB RCU/WCU, DB storage ceiling) for `rec` from its active package tier.
+    pub fn effective_quotas_for_tenant(&self, rec: &TenantRecord) -> TierQuotas {
+        let org = rec
+            .owner_account_id
+            .as_deref()
+            .and_then(|oid| self.accounts.get_account(oid));
+        rec.effective_quotas_with_account(org.as_ref(), now_epoch_s())
+    }
+
+    /// Refreshes the cached `TenantRuntime` immediately after a package slot assignment, swap,
+    /// upgrade, downgrade, or unassignment (only if a runtime entry already exists).
+    pub(crate) fn refresh_tenant_runtime_quotas(&self, rec: &TenantRecord) {
+        if self
+            .tenant_runtimes
+            .read()
+            .unwrap()
+            .contains_key(&rec.tenant_id)
+        {
+            let _ = self.get_or_init_tenant_runtime(rec);
+        }
+    }
+
     /// Computes the effective DB storage limit for `rec`, consulting the owning organisation's
     /// assigned package slot (TrialStarter 10 MB hard cap, Starter 10 MB, Pro 50 MB, Scale 250 MB)
     /// and shared `AccountRecord.prepaid_microcents` (SOLID-013).
@@ -2696,19 +2758,22 @@ impl SolidDaemon {
     }
 
     pub(crate) fn get_or_init_tenant_runtime(&self, rec: &TenantRecord) -> Arc<TenantRuntime> {
+        let quotas = self.effective_quotas_for_tenant(rec);
         let target_limit = self.effective_db_storage_limit_for_tenant(rec);
+        let target_key = RuntimeQuotaKey::from_quotas(&quotas, target_limit);
         if let Some(rt) = self.tenant_runtimes.read().unwrap().get(&rec.tenant_id) {
-            if rt.db_storage_limit_bytes == target_limit {
+            if rt.quota_key == target_key {
                 return rt.clone();
             }
         }
         let mut guard = self.tenant_runtimes.write().unwrap();
         if let Some(rt) = guard.get(&rec.tenant_id) {
-            if rt.db_storage_limit_bytes == target_limit {
+            if rt.quota_key == target_key {
                 return rt.clone();
             }
         }
-        let quotas = rec.tier.quotas();
+        // Keep `db_buckets` keyed by `rec.tier` (storage bucket affinity) so upgrading,
+        // downgrading, or swapping package slots never relocates or orphans existing `solid:db` data.
         let provider = self
             .db_buckets
             .get(&rec.tier)
@@ -2717,13 +2782,25 @@ impl SolidDaemon {
         let mut policy = quotas.db_policy(&rec.tenant_id);
         policy.max_storage_bytes = target_limit;
         let db = GuardedDb::new(provider, policy);
-        // Preserve existing bounded semaphores & debug hub when refreshing DB quota after a live top-up.
+        // Preserve existing `DebugHub` always, and preserve bounded semaphores when only the DB
+        // storage limit changed (e.g. credit top-up). When queue/concurrency limits change (e.g.
+        // Starter <-> Pro <-> Scale), construct fresh semaphores matching the new package tier.
         let (queue_sem, exec_sem, debug_hub) = if let Some(prev) = guard.get(&rec.tenant_id) {
-            (
-                prev.queue_sem.clone(),
-                prev.exec_sem.clone(),
-                prev.debug_hub.clone(),
-            )
+            let same_concurrency = prev.quota_key.max_queue_depth == target_key.max_queue_depth
+                && prev.quota_key.max_concurrent_workers == target_key.max_concurrent_workers;
+            if same_concurrency {
+                (
+                    prev.queue_sem.clone(),
+                    prev.exec_sem.clone(),
+                    prev.debug_hub.clone(),
+                )
+            } else {
+                (
+                    Arc::new(Semaphore::new(quotas.max_queue_depth.max(1))),
+                    Arc::new(Semaphore::new(quotas.max_concurrent_workers.max(1))),
+                    prev.debug_hub.clone(),
+                )
+            }
         } else {
             (
                 Arc::new(Semaphore::new(quotas.max_queue_depth.max(1))),
@@ -2735,7 +2812,7 @@ impl SolidDaemon {
             queue_sem,
             exec_sem,
             db,
-            db_storage_limit_bytes: target_limit,
+            quota_key: target_key,
             debug_hub,
         });
         guard.insert(rec.tenant_id.clone(), rt.clone());
@@ -3010,7 +3087,7 @@ impl SolidDaemon {
 
         let sha256 = hex::encode(Sha256::digest(&solid_bytes));
         let old_sha = rec.active_release_sha256.clone();
-        let quotas = rec.tier.quotas();
+        let quotas = self.effective_quotas_for_tenant(&rec);
 
         // 1. Validate & compile BEFORE touching S3 or disrupting the active release!
         //    SOLID-004: validate VFS paths & <= 2,048 file count;
@@ -3627,7 +3704,7 @@ impl SolidDaemon {
             bail!("health probe stack vnet hop limit exceeded");
         }
         let rt = self.get_or_init_tenant_runtime(rec);
-        let quotas = rec.tier.quotas();
+        let quotas = self.effective_quotas_for_tenant(rec);
         let probe_timeout_ms = quotas.max_timeout_ms.min(4_000);
         let ceiling = CapabilityCeiling {
             allow_host_fs: false,
@@ -3792,7 +3869,7 @@ impl SolidDaemon {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("tenant '{}' has no deployed release", rec.tenant_id))?;
         let cache_key = (rec.tenant_id.clone(), sha.to_string());
-        let quotas = rec.tier.quotas();
+        let quotas = self.effective_quotas_for_tenant(rec);
 
         if let Some(hit) = self.release_cache.lock().unwrap().get(&cache_key).cloned() {
             self.csolid_cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -5081,7 +5158,7 @@ impl SolidDaemon {
             }
         }
 
-        let quotas = rec.tier.quotas();
+        let quotas = self.effective_quotas_for_tenant(&rec);
         let ceiling = CapabilityCeiling {
             allow_host_fs: false,
             allow_raw_net: false,

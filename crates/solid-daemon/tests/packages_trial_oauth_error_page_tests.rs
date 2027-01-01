@@ -1993,3 +1993,318 @@ async fn inactive_mcp_and_api_connections_terminated_and_removed_after_90_days()
     );
     assert_eq!(tok_view["inactivity_ttl_days"], 90);
 }
+
+#[tokio::test]
+async fn assigned_package_tier_enforces_pro_and_scale_runtime_quotas_without_moving_db_bucket() {
+    use solid_db::{Item, KeyValue};
+
+    let daemon = new_test_daemon(None, TrialConfig::default());
+    let now_s = now_epoch_s();
+
+    let org = AccountRecord {
+        account_id: "org_quota_sync".into(),
+        handle: "Quota Sync Org".into(),
+        billing_mode: BillingMode::BaseApps,
+        paid_app_slots: 3,
+        prepaid_microcents: 500_000_000, // $5.00 prepaid credits
+        owned_tenants: vec!["app_quota_heavy".into(), "app_quota_swap".into()],
+        package_slots: vec![
+            PackageSlotRecord::new_paid(
+                "org_quota_sync",
+                "slot_q_starter".into(),
+                PackageTier::Starter,
+                SlotInterval::Year,
+                None,
+                None,
+                now_s - 60,
+                now_s + 365 * SECONDS_PER_DAY,
+                7,
+            ),
+            PackageSlotRecord::new_paid(
+                "org_quota_sync",
+                "slot_q_pro".into(),
+                PackageTier::Pro,
+                SlotInterval::Year,
+                None,
+                None,
+                now_s - 60,
+                now_s + 365 * SECONDS_PER_DAY,
+                7,
+            ),
+            PackageSlotRecord::new_paid(
+                "org_quota_sync",
+                "slot_q_scale".into(),
+                PackageTier::Scale,
+                SlotInterval::Year,
+                None,
+                None,
+                now_s - 60,
+                now_s + 365 * SECONDS_PER_DAY,
+                7,
+            ),
+        ],
+        created_at_epoch_s: now_s - 60,
+        signup_at_epoch_s: now_s - 60,
+        ..AccountRecord::default()
+    };
+    let owner = OrgUser {
+        user_id: "usr_quota_owner".into(),
+        org_id: "org_quota_sync".into(),
+        username: "tim".into(),
+        role: OrgRole::Owner,
+        enabled: true,
+        created_at_epoch_s: now_s - 60,
+        auth_epoch: 1,
+    };
+    daemon.accounts.upsert_account(org);
+    daemon.accounts.upsert_user(owner);
+
+    // Seed two apps created with default storage bucket `tier: SubscriptionTier::Starter` (matching
+    // every real production app created via Console / MCP / Stacks).
+    let app_a = "app_quota_heavy";
+    let app_b = "app_quota_swap";
+    for (tid, dom) in [(app_a, "heavy.grexie.dev"), (app_b, "swap.grexie.dev")] {
+        daemon.registry.upsert_tenant(TenantRecord {
+            tenant_id: tid.into(),
+            tier: SubscriptionTier::Starter,
+            subscription_active: true,
+            owner_account_id: Some("org_quota_sync".into()),
+            domains: vec![dom.into()],
+            ..TenantRecord::default()
+        });
+    }
+
+    // 1. Assign app_a to Starter slot and write a real `solid:db` item into its storage bucket.
+    daemon
+        .assign_app_package(
+            "org_quota_sync",
+            app_a,
+            Some("slot_q_starter"),
+            None,
+            None,
+            false,
+            None,
+            now_s,
+        )
+        .await
+        .unwrap();
+    let rec_starter = daemon.registry.get_tenant(app_a).unwrap();
+    assert_eq!(rec_starter.tier, SubscriptionTier::Starter);
+    assert_eq!(
+        daemon.effective_package_tier_for_tenant(&rec_starter),
+        Some(PackageTier::Starter)
+    );
+    let q_starter = daemon.effective_quotas_for_tenant(&rec_starter);
+    assert_eq!(q_starter.max_fuel_per_request, 10_000_000);
+    assert_eq!(q_starter.db_max_rcu_per_sec, 10.0);
+    assert_eq!(q_starter.db_max_wcu_per_sec, 5.0);
+
+    // Persist a `solid:db` item while on Starter.
+    let starter_provider = daemon
+        .db_buckets
+        .get(&SubscriptionTier::Starter)
+        .unwrap()
+        .clone();
+    let scoped_table = format!("{app_a}__keys");
+    starter_provider
+        .put_item(
+            &scoped_table,
+            &Item {
+                pk: "pq".into(),
+                sk: Some("v1".into()),
+                attributes_json: r#"{"ok":true}"#.into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Deploy a Wasm app whose loop consumes ~20M fuel (exceeds Starter's 10M, fits well inside Pro's 50M).
+    let heavy_wat = r#"
+        (module
+            (memory 1)
+            (func (export "run")
+                (local $i i32)
+                (local.set $i (i32.const 3500000))
+                (loop $l
+                    (i32.store (i32.const 0) (local.get $i))
+                    (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+                    (br_if $l (local.get $i))
+                )
+            )
+        )
+    "#;
+    let heavy_solid = build_test_solid(heavy_wat, "heavy-pq");
+    daemon.deploy_release(app_a, heavy_solid).await.unwrap();
+
+    // On Starter (10M fuel/req), the ~20M fuel request MUST hit `OutOfFuel`!
+    let r_starter = daemon
+        .execute_tenant_http("heavy.grexie.dev", "GET", "/")
+        .await;
+    let j_starter = resp_json(r_starter).await;
+    assert_eq!(
+        j_starter["outcome"].as_str(),
+        Some("OutOfFuel"),
+        "Starter 10M fuel limit must halt ~20M fuel workload with OutOfFuel, got {j_starter}"
+    );
+
+    // 2. Reassign app_a to the Pro slot -> MUST enforce Pro quotas (50M fuel, 250 RCU/s, 125 WCU/s)
+    //    immediately while keeping `rec.tier == Starter` so its `solid:db` data is NOT orphaned!
+    daemon
+        .assign_app_package(
+            "org_quota_sync",
+            app_a,
+            Some("slot_q_pro"),
+            None,
+            None,
+            false,
+            None,
+            now_s,
+        )
+        .await
+        .unwrap();
+    let rec_pro = daemon.registry.get_tenant(app_a).unwrap();
+    assert_eq!(
+        rec_pro.tier,
+        SubscriptionTier::Starter,
+        "storage bucket affinity must stay fixed"
+    );
+    assert_eq!(rec_pro.assigned_package_tier, Some(PackageTier::Pro));
+    assert_eq!(
+        daemon.effective_package_tier_for_tenant(&rec_pro),
+        Some(PackageTier::Pro)
+    );
+    let q_pro = daemon.effective_quotas_for_tenant(&rec_pro);
+    assert_eq!(q_pro.max_fuel_per_request, 50_000_000);
+    assert_eq!(q_pro.max_timeout_ms, 10_000);
+    assert_eq!(q_pro.max_memory_bytes, 64 * 1024 * 1024);
+    assert_eq!(q_pro.db_max_rcu_per_sec, 250.0);
+    assert_eq!(q_pro.db_max_wcu_per_sec, 125.0);
+    assert_eq!(q_pro.max_queue_depth, 256);
+    assert_eq!(q_pro.max_concurrent_workers, 64);
+
+    // Now the exact same ~20M fuel workload MUST complete cleanly under Pro (50M fuel/req)!
+    let r_pro = daemon
+        .execute_tenant_http("heavy.grexie.dev", "GET", "/")
+        .await;
+    assert_eq!(r_pro.status().as_u16(), 200);
+    let j_pro = resp_json(r_pro).await;
+    assert_eq!(
+        j_pro["outcome"].as_str(),
+        Some("Completed"),
+        "Pro 50M fuel limit must complete ~20M fuel workload, got {j_pro}"
+    );
+    assert!(
+        j_pro["fuel_consumed"].as_u64().unwrap_or(0) > 10_000_000,
+        "expected workload to actually consume >10M fuel under Pro, got {j_pro}"
+    );
+
+    // Verify the `solid:db` item written while on Starter is STILL present on the same bucket table!
+    let got_item = daemon
+        .db_buckets
+        .get(&rec_pro.tier)
+        .unwrap()
+        .get_item(
+            &scoped_table,
+            &KeyValue {
+                pk: "pq".into(),
+                sk: Some("v1".into()),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(
+        got_item.is_some(),
+        "solid:db data must never be orphaned on package upgrade"
+    );
+
+    // 3. Assign app_b to Scale slot -> verify Scale quotas (100M fuel/req, 500 RCU/s, 250 WCU/s, 64 MiB pool cap).
+    daemon
+        .assign_app_package(
+            "org_quota_sync",
+            app_b,
+            Some("slot_q_scale"),
+            None,
+            None,
+            false,
+            None,
+            now_s,
+        )
+        .await
+        .unwrap();
+    let rec_scale = daemon.registry.get_tenant(app_b).unwrap();
+    let q_scale = daemon.effective_quotas_for_tenant(&rec_scale);
+    assert_eq!(q_scale.max_fuel_per_request, 100_000_000);
+    assert_eq!(q_scale.max_timeout_ms, 15_000);
+    assert_eq!(q_scale.max_memory_bytes, 64 * 1024 * 1024);
+    assert_eq!(q_scale.db_max_rcu_per_sec, 500.0);
+    assert_eq!(q_scale.db_max_wcu_per_sec, 250.0);
+    assert_eq!(q_scale.max_queue_depth, 512);
+    assert_eq!(q_scale.max_concurrent_workers, 128);
+
+    // 4. Swap app_a onto app_b's Scale slot -> app_a gets Scale, app_b gets Pro!
+    daemon
+        .assign_app_package(
+            "org_quota_sync",
+            app_a,
+            Some("slot_q_scale"),
+            None,
+            Some(app_b),
+            false,
+            None,
+            now_s,
+        )
+        .await
+        .unwrap();
+    let rec_a_after_swap = daemon.registry.get_tenant(app_a).unwrap();
+    let rec_b_after_swap = daemon.registry.get_tenant(app_b).unwrap();
+    assert_eq!(
+        daemon
+            .effective_quotas_for_tenant(&rec_a_after_swap)
+            .max_fuel_per_request,
+        100_000_000
+    );
+    assert_eq!(
+        daemon
+            .effective_quotas_for_tenant(&rec_b_after_swap)
+            .max_fuel_per_request,
+        50_000_000
+    );
+
+    // 5. Upgrade app_b's Pro slot in-place to Scale -> app_b immediately gets Scale quotas!
+    daemon
+        .upgrade_package_slot(
+            "org_quota_sync",
+            "slot_q_pro",
+            PackageTier::Scale,
+            false,
+            None,
+            now_s,
+        )
+        .await
+        .unwrap();
+    let rec_b_upgraded = daemon.registry.get_tenant(app_b).unwrap();
+    assert_eq!(
+        daemon
+            .effective_quotas_for_tenant(&rec_b_upgraded)
+            .max_fuel_per_request,
+        100_000_000
+    );
+
+    // 6. Unassign app_a -> reverts cleanly to Starter fallback quotas (no stale Scale quotas!).
+    daemon
+        .unassign_app_package("org_quota_sync", app_a, None, now_s)
+        .await
+        .unwrap();
+    let rec_a_unassigned = daemon.registry.get_tenant(app_a).unwrap();
+    assert_eq!(
+        daemon.effective_package_tier_for_tenant(&rec_a_unassigned),
+        None
+    );
+    assert_eq!(
+        daemon
+            .effective_quotas_for_tenant(&rec_a_unassigned)
+            .max_fuel_per_request,
+        10_000_000
+    );
+}
