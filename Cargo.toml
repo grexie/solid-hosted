@@ -19,13 +19,13 @@ repository = "https://github.com/grexie/solid-hosted"
 
 [workspace.dependencies]
 # Open-source Solid runtime crates (github.com/grexie/solid)
-solid-core = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4" }
-solid-pkg = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4" }
-solid-compiler = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4" }
-solid-db = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4", default-features = false }
-solid-crypto = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4" }
-solid-onnx = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4", default-features = false }
-solid-ui = { git = "https://github.com/grexie/solid.git", rev = "bd66a9e81345536fa7db5b7be795bdf5c35ce6f4", default-features = false, features = ["wasmtime-host"] }
+solid-core = { git = "https://github.com/grexie/solid.git", rev = "940b6d34527acfe08df7a54271620bee0c251a65" }
+solid-pkg = { git = "https://github.com/grexie/solid.git", rev = "940b6d34527acfe08df7a54271620bee0c251a65" }
+solid-compiler = { git = "https://github.com/grexie/solid.git", rev = "940b6d34527acfe08df7a54271620bee0c251a65" }
+solid-db = { git = "https://github.com/grexie/solid.git", rev = "940b6d34527acfe08df7a54271620bee0c251a65", default-features = false }
+solid-crypto = { git = "https://github.com/grexie/solid.git", rev = "940b6d34527acfe08df7a54271620bee0c251a65" }
+solid-onnx = { git = "https://github.com/grexie/solid.git", rev = "940b6d34527acfe08df7a54271620bee0c251a65", default-features = false }
+solid-ui = { git = "https://github.com/grexie/solid.git", rev = "940b6d34527acfe08df7a54271620bee0c251a65", default-features = false, features = ["wasmtime-host"] }
 
 # Wasmtime & WASI
 wasmtime = { version = "50.0.1", features = ["component-model", "cranelift", "pooling-allocator"] }

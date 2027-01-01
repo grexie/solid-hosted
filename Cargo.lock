@@ -3558,7 +3558,7 @@ dependencies = [
 [[package]]
 name = "solid-compiler"
 version = "0.1.0"
-source = "git+https://github.com/grexie/solid.git?rev=bd66a9e81345536fa7db5b7be795bdf5c35ce6f4#bd66a9e81345536fa7db5b7be795bdf5c35ce6f4"
+source = "git+https://github.com/grexie/solid.git?rev=940b6d34527acfe08df7a54271620bee0c251a65#940b6d34527acfe08df7a54271620bee0c251a65"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3586,7 +3586,7 @@ dependencies = [
 [[package]]
 name = "solid-core"
 version = "0.1.0"
-source = "git+https://github.com/grexie/solid.git?rev=bd66a9e81345536fa7db5b7be795bdf5c35ce6f4#bd66a9e81345536fa7db5b7be795bdf5c35ce6f4"
+source = "git+https://github.com/grexie/solid.git?rev=940b6d34527acfe08df7a54271620bee0c251a65#940b6d34527acfe08df7a54271620bee0c251a65"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3616,7 +3616,7 @@ dependencies = [
 [[package]]
 name = "solid-crypto"
 version = "0.1.0"
-source = "git+https://github.com/grexie/solid.git?rev=bd66a9e81345536fa7db5b7be795bdf5c35ce6f4#bd66a9e81345536fa7db5b7be795bdf5c35ce6f4"
+source = "git+https://github.com/grexie/solid.git?rev=940b6d34527acfe08df7a54271620bee0c251a65#940b6d34527acfe08df7a54271620bee0c251a65"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3681,7 +3681,7 @@ dependencies = [
 [[package]]
 name = "solid-db"
 version = "0.1.0"
-source = "git+https://github.com/grexie/solid.git?rev=bd66a9e81345536fa7db5b7be795bdf5c35ce6f4#bd66a9e81345536fa7db5b7be795bdf5c35ce6f4"
+source = "git+https://github.com/grexie/solid.git?rev=940b6d34527acfe08df7a54271620bee0c251a65#940b6d34527acfe08df7a54271620bee0c251a65"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3766,7 +3766,7 @@ dependencies = [
 [[package]]
 name = "solid-native-abi"
 version = "0.1.0"
-source = "git+https://github.com/grexie/solid.git?rev=bd66a9e81345536fa7db5b7be795bdf5c35ce6f4#bd66a9e81345536fa7db5b7be795bdf5c35ce6f4"
+source = "git+https://github.com/grexie/solid.git?rev=940b6d34527acfe08df7a54271620bee0c251a65#940b6d34527acfe08df7a54271620bee0c251a65"
 dependencies = [
  "serde",
  "serde_json",
@@ -3775,7 +3775,7 @@ dependencies = [
 [[package]]
 name = "solid-onnx"
 version = "0.1.0"
-source = "git+https://github.com/grexie/solid.git?rev=bd66a9e81345536fa7db5b7be795bdf5c35ce6f4#bd66a9e81345536fa7db5b7be795bdf5c35ce6f4"
+source = "git+https://github.com/grexie/solid.git?rev=940b6d34527acfe08df7a54271620bee0c251a65#940b6d34527acfe08df7a54271620bee0c251a65"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3794,7 +3794,7 @@ dependencies = [
 [[package]]
 name = "solid-pkg"
 version = "0.1.0"
-source = "git+https://github.com/grexie/solid.git?rev=bd66a9e81345536fa7db5b7be795bdf5c35ce6f4#bd66a9e81345536fa7db5b7be795bdf5c35ce6f4"
+source = "git+https://github.com/grexie/solid.git?rev=940b6d34527acfe08df7a54271620bee0c251a65#940b6d34527acfe08df7a54271620bee0c251a65"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3848,7 +3848,7 @@ dependencies = [
 [[package]]
 name = "solid-ui"
 version = "0.1.0"
-source = "git+https://github.com/grexie/solid.git?rev=bd66a9e81345536fa7db5b7be795bdf5c35ce6f4#bd66a9e81345536fa7db5b7be795bdf5c35ce6f4"
+source = "git+https://github.com/grexie/solid.git?rev=940b6d34527acfe08df7a54271620bee0c251a65#940b6d34527acfe08df7a54271620bee0c251a65"
 dependencies = [
  "anyhow",
  "serde",
