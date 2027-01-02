@@ -242,9 +242,31 @@ async fn maybe_handle_platform_route_with_ip_inner(
         }
     }
 
-    // 1. MCP Server (`GET /mcp` discovery + `POST /mcp` JSON-RPC 2.0 with RFC 9728 OAuth challenge
-    //    AND unauthenticated `solid_hosted_start_signup` fallback for clients without OAuth)
+    // 1. MCP Server (`OPTIONS /mcp` preflight, `GET /mcp` discovery + `POST /mcp` JSON-RPC 2.0
+    //    with RFC 9728 OAuth challenge AND unauthenticated `solid_hosted_start_signup` fallback)
     if path == "/mcp" {
+        if method == hyper::Method::OPTIONS {
+            return Some(
+                hyper::Response::builder()
+                    .status(204)
+                    .header("allow", "GET, POST, OPTIONS")
+                    .header("access-control-allow-methods", "GET, POST, OPTIONS")
+                    .header(
+                        "access-control-allow-headers",
+                        "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+                    )
+                    .header("access-control-max-age", "600")
+                    .header("cache-control", "no-store")
+                    .header("content-security-policy", crate::API_DEFAULT_CSP)
+                    .header("x-content-type-options", "nosniff")
+                    .header("x-frame-options", "DENY")
+                    .header("referrer-policy", "no-referrer")
+                    .header("permissions-policy", crate::DEFAULT_PERMISSIONS_POLICY)
+                    .header("strict-transport-security", crate::DEFAULT_HSTS)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            );
+        }
         if method == hyper::Method::GET {
             let wants_sse = headers
                 .get("accept")
@@ -297,7 +319,13 @@ async fn maybe_handle_platform_route_with_ip_inner(
                             let mut builder = hyper::Response::builder()
                                 .status(status)
                                 .header("content-type", "application/json; charset=utf-8")
-                                .header("cache-control", "no-store");
+                                .header("cache-control", "no-store")
+                                .header("content-security-policy", crate::API_DEFAULT_CSP)
+                                .header("x-content-type-options", "nosniff")
+                                .header("x-frame-options", "DENY")
+                                .header("referrer-policy", "no-referrer")
+                                .header("permissions-policy", crate::DEFAULT_PERMISSIONS_POLICY)
+                                .header("strict-transport-security", crate::DEFAULT_HSTS);
                             if let Some(sid) = maybe_sid {
                                 builder = builder.header("mcp-session-id", sid);
                             }
@@ -329,10 +357,7 @@ async fn maybe_handle_platform_route_with_ip_inner(
             Err(r) => return Some(r),
         };
         let now_s = now_epoch_s();
-        let org = daemon
-            .accounts
-            .get_account(&ctx.org.account_id)
-            .unwrap_or(ctx.org);
+        let org = daemon.fresh_org_with_live_balance(&ctx.org).await;
         return Some(json_resp(
             200,
             &packages_overview_json(daemon, &org, now_s).to_string(),
@@ -1308,6 +1333,13 @@ async fn maybe_handle_platform_route_with_ip_inner(
             hyper::Response::builder()
                 .status(200)
                 .header("content-type", "application/json; charset=utf-8")
+                .header("cache-control", "no-store")
+                .header("content-security-policy", crate::API_DEFAULT_CSP)
+                .header("x-content-type-options", "nosniff")
+                .header("x-frame-options", "DENY")
+                .header("referrer-policy", "no-referrer")
+                .header("permissions-policy", crate::DEFAULT_PERMISSIONS_POLICY)
+                .header("strict-transport-security", crate::DEFAULT_HSTS)
                 .header(
                     "set-cookie",
                     "solid_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0",
@@ -1322,6 +1354,7 @@ async fn maybe_handle_platform_route_with_ip_inner(
             Ok(c) => c,
             Err(r) => return Some(r),
         };
+        let live_org = daemon.fresh_org_with_live_balance(&ctx.org).await;
         let tokens: Vec<serde_json::Value> = daemon
             .accounts
             .list_mcp_tokens_for_user(&ctx.user.user_id)
@@ -1336,7 +1369,7 @@ async fn maybe_handle_platform_route_with_ip_inner(
             200,
             &serde_json::json!({
                 "authenticated": true,
-                "org": safe_org_json(&ctx.org),
+                "org": safe_org_json(&live_org),
                 "user": ctx.user,
                 "passkey_count": passkey_count,
                 "mcp_tokens": tokens,
@@ -4087,13 +4120,21 @@ async fn maybe_handle_platform_route_with_ip_inner(
             return Some(json_resp(400, r#"{"error":"token_id is required"}"#));
         };
 
-        let Some(revoked_rec) = daemon
+        // CLOUD-009: Enforce RBAC (`prepare_revoke_mcp_token_checked`) AND strict
+        // `["webhooks:write"]` scope on the target token before mutating DynamoDB or RAM!
+        let revoked_rec = match daemon
             .accounts
-            .revoke_mcp_token(&ctx.org.account_id, &target_token_id)
-        else {
-            return Some(json_resp(404, r#"{"error":"webhook token not found"}"#));
+            .prepare_revoke_webhook_token_checked(&ctx, &target_token_id)
+        {
+            Ok(Some(rec)) => rec,
+            Ok(None) => return Some(json_resp(404, r#"{"error":"webhook token not found"}"#)),
+            Err(msg) => {
+                return Some(json_resp(
+                    403,
+                    &serde_json::json!({ "error": msg }).to_string(),
+                ));
+            }
         };
-        daemon.accounts.remove_mcp_token(&revoked_rec.token_sha256);
         if let Some(store) = &daemon.control_store {
             if let Err(e) = store.delete_mcp_token(&revoked_rec.token_sha256).await {
                 tracing::error!("delete_mcp_token during webhook token revoke failed: {e:#}");
@@ -4103,6 +4144,10 @@ async fn maybe_handle_platform_route_with_ip_inner(
                 ));
             }
         }
+        daemon
+            .oauth
+            .unbind_mcp_session_by_token_sha256(&revoked_rec.token_sha256);
+        daemon.accounts.remove_mcp_token(&revoked_rec.token_sha256);
         return Some(json_resp(
             200,
             &serde_json::json!({
@@ -4288,11 +4333,12 @@ pub async fn resolve_caller_detailed_at(
         }
     }
     // 3. Fallback MCP session header (`Mcp-Session-Id`) bound via `solid_hosted_start_signup`
+    //    (CLOUD-002: strictly server-minted `mcpsess_<hex>` only, bound after single-use poll_token exchange)
     if let Some(sid) = headers
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .filter(|s| crate::oauth::is_valid_server_mcp_session_id(s))
     {
         if let Some(hash) = crate::oauth::resolve_mcp_session_token_sha256(daemon, sid).await {
             return validate_mcp_token_hash_at(daemon, &hash, now_s).await;
@@ -4483,6 +4529,12 @@ fn set_session_cookie_resp(session_token: &str, json_body: &str) -> hyper::Respo
         .status(200)
         .header("content-type", "application/json; charset=utf-8")
         .header("cache-control", "no-store")
+        .header("content-security-policy", crate::API_DEFAULT_CSP)
+        .header("x-content-type-options", "nosniff")
+        .header("x-frame-options", "DENY")
+        .header("referrer-policy", "no-referrer")
+        .header("permissions-policy", crate::DEFAULT_PERMISSIONS_POLICY)
+        .header("strict-transport-security", crate::DEFAULT_HSTS)
         .header(
             "set-cookie",
             format!(

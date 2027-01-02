@@ -69,6 +69,9 @@ use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConf
 pub const WASMTIME_CACHE_TAG: &str = "wasmtime-50";
 pub const MAX_TENANT_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024; // 8 MiB inbound cap (SOLID-010)
 pub const MAX_GUEST_RESPONSE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB outbound guest cap (supports 17-32+ MiB CLI tarballs)
+pub const DEFAULT_PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), payment=()";
+pub const API_DEFAULT_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
+pub const DEFAULT_HSTS: &str = "max-age=31536000; includeSubDomains";
 const CWASM_HMAC_MAGIC: &[u8; 4] = b"SCW1";
 const AUTH_MISS_CACHE_TTL: Duration = Duration::from_secs(5);
 const AUTH_MISS_CACHE_MAX: usize = 4096;
@@ -261,6 +264,9 @@ pub struct DaemonConfig {
     pub vnet_router_url: Option<String>,
     /// Shared secret authenticating internal `solid-daemon` <-> `solid-vnet` calls.
     pub vnet_shared_secret: String,
+    /// Optional dedicated HMAC-SHA256 secret authenticating precompiled `.cwasm` cache entries
+    /// (MUST be explicitly configured and distinct from `admin_token` in production — `CLOUD-009`).
+    pub cwasm_hmac_secret: Option<String>,
     /// Optional dedicated S3 bucket for stack volumes (defaults to `SOLID_S3_BUCKET`).
     pub stack_volumes_bucket: Option<String>,
     pub pooling_max_instances: u32,
@@ -281,6 +287,7 @@ impl Default for DaemonConfig {
             bastion_egress_secret: String::new(),
             vnet_router_url: None,
             vnet_shared_secret: "dev-vnet-shared-secret".to_string(),
+            cwasm_hmac_secret: None,
             stack_volumes_bucket: None,
             pooling_max_instances: 64,
             csolid_lru_capacity: 64,
@@ -311,21 +318,25 @@ pub struct SweepReport {
     pub removed_inactive_oauth_clients: usize,
 }
 
+/// Re-export canonical weak/placeholder secret checker shared across `solid-daemon`,
+/// `solid-bastion`, and `solid-vnet` (`CLOUD-009`).
+pub use solid_hosted_common::is_weak_or_placeholder_secret;
+
 /// Resolves `ADMIN_API_TOKEN`, failing closed in production (`has_prod_store == true`)
-/// whenever the token is missing, blank, or left at a known development placeholder (`SOLIDHOSTED-001`).
+/// whenever the token is missing, blank, weak, or left at a known placeholder/`UNSET` (`SOLIDHOSTED-001` / `CLOUD-009`).
 pub fn resolve_admin_token(raw: Option<&str>, has_prod_store: bool) -> Result<String> {
     let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
     match trimmed {
-        Some(tok)
-            if has_prod_store
-                && (tok.eq_ignore_ascii_case("dev-admin-token")
-                    || tok.eq_ignore_ascii_case("change-me-admin-token")
-                    || tok.eq_ignore_ascii_case("UNSET")
-                    || tok.len() < 16) =>
-        {
+        Some(tok) if has_prod_store && is_weak_or_placeholder_secret(tok, 32) => {
             bail!(
-                "fatal: ADMIN_API_TOKEN must be a strong (>=16 char) non-default secret in production"
+                "fatal: ADMIN_API_TOKEN must be a strong (>=32 char) non-placeholder secret in production"
             );
+        }
+        Some(tok) if !has_prod_store && tok.eq_ignore_ascii_case("UNSET") => {
+            let mut rnd = [0u8; 24];
+            getrandom::getrandom(&mut rnd)
+                .map_err(|e| anyhow::anyhow!("failed generating ephemeral dev admin token: {e}"))?;
+            Ok(format!("ephemeral-dev-{}", hex::encode(rnd)))
         }
         Some(tok) => Ok(tok.to_string()),
         None if has_prod_store => {
@@ -338,6 +349,178 @@ pub fn resolve_admin_token(raw: Option<&str>, has_prod_store: bool) -> Result<St
             Ok(format!("ephemeral-dev-{}", hex::encode(rnd)))
         }
     }
+}
+
+/// Resolves `EGRESS_SHARED_SECRET`, failing closed whenever running in production
+/// (`has_prod_store == true`) OR when `BASTION_EGRESS_URL` is configured, and rejecting
+/// reuse of `ADMIN_API_TOKEN` (`CLOUD-009`).
+pub fn resolve_egress_shared_secret(
+    raw: Option<&str>,
+    admin_token: &str,
+    has_prod_store: bool,
+    has_egress_url: bool,
+) -> Result<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
+    let must_enforce = has_prod_store || has_egress_url;
+    match trimmed {
+        Some(sec) if must_enforce && is_weak_or_placeholder_secret(sec, 32) => {
+            bail!(
+                "fatal: EGRESS_SHARED_SECRET must be a strong (>=32 char) non-placeholder secret in production or when BASTION_EGRESS_URL is set"
+            );
+        }
+        Some(sec)
+            if must_enforce
+                && !admin_token.trim().is_empty()
+                && constant_time_eq(sec.as_bytes(), admin_token.trim().as_bytes()) =>
+        {
+            bail!(
+                "fatal: EGRESS_SHARED_SECRET must be distinct from ADMIN_API_TOKEN in production"
+            );
+        }
+        Some(sec) if !must_enforce && sec.eq_ignore_ascii_case("UNSET") => Ok(String::new()),
+        Some(sec) => Ok(sec.to_string()),
+        None if must_enforce => {
+            bail!(
+                "fatal: EGRESS_SHARED_SECRET must be explicitly set in production or when BASTION_EGRESS_URL is set"
+            );
+        }
+        None => Ok(String::new()),
+    }
+}
+
+/// Resolves `VNET_SHARED_SECRET`, failing closed in production (`has_prod_store == true`)
+/// and enforcing strict separation from `ADMIN_API_TOKEN` and `EGRESS_SHARED_SECRET` (`SOLID-019` / `CLOUD-009`).
+pub fn resolve_vnet_shared_secret(
+    raw: Option<&str>,
+    admin_token: &str,
+    egress_secret: &str,
+    has_prod_store: bool,
+) -> Result<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        Some(sec) if has_prod_store && is_weak_or_placeholder_secret(sec, 32) => {
+            bail!(
+                "fatal: VNET_SHARED_SECRET must be a strong (>=32 char) non-placeholder secret in production"
+            );
+        }
+        Some(sec)
+            if has_prod_store
+                && !admin_token.trim().is_empty()
+                && constant_time_eq(sec.as_bytes(), admin_token.trim().as_bytes()) =>
+        {
+            bail!("fatal: VNET_SHARED_SECRET must be distinct from ADMIN_API_TOKEN in production");
+        }
+        Some(sec)
+            if has_prod_store
+                && !egress_secret.trim().is_empty()
+                && constant_time_eq(sec.as_bytes(), egress_secret.trim().as_bytes()) =>
+        {
+            bail!(
+                "fatal: VNET_SHARED_SECRET must be distinct from EGRESS_SHARED_SECRET in production"
+            );
+        }
+        Some(sec) if !has_prod_store && sec.eq_ignore_ascii_case("UNSET") => {
+            Ok("dev-vnet-shared-secret".to_string())
+        }
+        Some(sec) => Ok(sec.to_string()),
+        None if has_prod_store => {
+            bail!("fatal: VNET_SHARED_SECRET must be explicitly set as a distinct secret in production");
+        }
+        None => Ok("dev-vnet-shared-secret".to_string()),
+    }
+}
+
+/// Resolves `CWASM_HMAC_SECRET`, failing closed in production (`has_prod_store == true`) when
+/// missing, weak, `"UNSET"`, or equal to `ADMIN_API_TOKEN`, `EGRESS_SHARED_SECRET`, or
+/// `VNET_SHARED_SECRET` (`CLOUD-009`).
+///
+/// In non-production dev/test mode, returns `Ok(None)` when unset or `"UNSET"` so `SolidDaemon`
+/// uses its process-local CSPRNG `ephemeral_cwasm_hmac_key` (NEVER falling back to `admin_token`).
+pub fn resolve_cwasm_hmac_secret(
+    raw: Option<&str>,
+    admin_token: &str,
+    egress_secret: &str,
+    vnet_secret: &str,
+    has_prod_store: bool,
+) -> Result<Option<String>> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        Some(sec) if has_prod_store && is_weak_or_placeholder_secret(sec, 32) => {
+            bail!(
+                "fatal: CWASM_HMAC_SECRET must be a strong (>=32 char) non-placeholder secret in production"
+            );
+        }
+        Some(sec)
+            if has_prod_store
+                && !admin_token.trim().is_empty()
+                && constant_time_eq(sec.as_bytes(), admin_token.trim().as_bytes()) =>
+        {
+            bail!("fatal: CWASM_HMAC_SECRET must be distinct from ADMIN_API_TOKEN in production");
+        }
+        Some(sec)
+            if has_prod_store
+                && !egress_secret.trim().is_empty()
+                && constant_time_eq(sec.as_bytes(), egress_secret.trim().as_bytes()) =>
+        {
+            bail!(
+                "fatal: CWASM_HMAC_SECRET must be distinct from EGRESS_SHARED_SECRET in production"
+            );
+        }
+        Some(sec)
+            if has_prod_store
+                && !vnet_secret.trim().is_empty()
+                && constant_time_eq(sec.as_bytes(), vnet_secret.trim().as_bytes()) =>
+        {
+            bail!(
+                "fatal: CWASM_HMAC_SECRET must be distinct from VNET_SHARED_SECRET in production"
+            );
+        }
+        Some(sec) if !has_prod_store && sec.eq_ignore_ascii_case("UNSET") => Ok(None),
+        Some(sec) => Ok(Some(sec.to_string())),
+        None if has_prod_store => {
+            bail!("fatal: CWASM_HMAC_SECRET must be explicitly set in production");
+        }
+        None => Ok(None),
+    }
+}
+
+/// Defense-in-depth validator asserting all 4 production secrets (`ADMIN_API_TOKEN`,
+/// `EGRESS_SHARED_SECRET`, `VNET_SHARED_SECRET`, `CWASM_HMAC_SECRET`) are pairwise distinct
+/// (`CLOUD-009`).
+pub fn validate_distinct_prod_secrets(
+    admin_token: &str,
+    egress_secret: &str,
+    vnet_secret: &str,
+    cwasm_hmac_secret: Option<&str>,
+    has_prod_store: bool,
+) -> Result<()> {
+    if !has_prod_store {
+        return Ok(());
+    }
+    let cwasm = cwasm_hmac_secret
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("fatal: CWASM_HMAC_SECRET must be explicitly set in production"))?;
+    let named: [(&str, &str); 4] = [
+        ("ADMIN_API_TOKEN", admin_token.trim()),
+        ("EGRESS_SHARED_SECRET", egress_secret.trim()),
+        ("VNET_SHARED_SECRET", vnet_secret.trim()),
+        ("CWASM_HMAC_SECRET", cwasm),
+    ];
+    for i in 0..named.len() {
+        for j in (i + 1)..named.len() {
+            if !named[i].1.is_empty()
+                && constant_time_eq(named[i].1.as_bytes(), named[j].1.as_bytes())
+            {
+                bail!(
+                    "fatal: {} and {} must be distinct secrets in production",
+                    named[i].0,
+                    named[j].0
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Cached precompiled `.cwasm` artifact + S3/VFS mounts ready for sub-ms instantiation.
@@ -422,6 +605,9 @@ const CONTROL_SAFETY_NET_SYNC_INTERVAL: Duration = Duration::from_secs(600);
 const CONTROL_GSI_SETTLE_DELAY: Duration = Duration::from_secs(10);
 /// Per-replica ceiling on miss-triggered control-plane version checks from external unknown hosts.
 const DOMAIN_MISS_SYNC_MAX_PER_SEC: usize = 20;
+/// Minimum interval between DynamoDB `MCPTOKEN#` / `OAUTH_CLIENT#` inactivity sweeps per replica
+/// (1 hour; avoids querying `sk-pk-index` every 60s across every replica for 90-day inactivity TTLs).
+pub const INACTIVE_CONNECTION_SWEEP_INTERVAL_SECS: u64 = 3600;
 
 #[derive(Debug)]
 struct ControlSyncState {
@@ -540,6 +726,9 @@ pub struct SolidDaemon {
     /// Atomic in-memory health lease map `(lease_key -> (bucket, checked_at_epoch_s))` used when
     /// `control_store` is absent (local dev / multi-node unit tests).
     pub(crate) local_health_leases: Arc<Mutex<HashMap<String, (u64, u64)>>>,
+    /// Epoch-seconds timestamp of the last inactivity sweep executed by `sweep_expired_slots_and_trials_at`
+    /// (throttles `MCPTOKEN#` / `OAUTH_CLIENT#` GSI scans to once per hour per replica).
+    last_inactive_sweep_epoch_s: Arc<AtomicU64>,
     draining: Arc<AtomicBool>,
     in_flight: Arc<AtomicU64>,
     pub(crate) jit_compilations: Arc<AtomicU64>,
@@ -624,6 +813,7 @@ impl SolidDaemon {
             allow_loopback_health_webhooks: Arc::new(AtomicBool::new(false)),
             cluster_replicas: Arc::new(RwLock::new(vec![replica_id.clone()])),
             local_health_leases: Arc::new(Mutex::new(HashMap::new())),
+            last_inactive_sweep_epoch_s: Arc::new(AtomicU64::new(0)),
             draining: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(AtomicU64::new(0)),
             jit_compilations: Arc::new(AtomicU64::new(0)),
@@ -860,19 +1050,22 @@ impl SolidDaemon {
         }
     }
 
-    fn cwasm_hmac_secret(&self) -> String {
-        std::env::var("CWASM_HMAC_SECRET")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                let tok = self.config.admin_token.trim();
-                if tok.is_empty() {
-                    None
-                } else {
-                    Some(tok.to_string())
-                }
-            })
-            .unwrap_or_else(|| self.ephemeral_cwasm_hmac_key.clone())
+    pub fn cwasm_hmac_secret(&self) -> String {
+        if let Some(ref configured) = self.config.cwasm_hmac_secret {
+            let tok = configured.trim();
+            if !tok.is_empty() && !tok.eq_ignore_ascii_case("UNSET") {
+                return tok.to_string();
+            }
+        }
+        if let Ok(env_val) = std::env::var("CWASM_HMAC_SECRET") {
+            let tok = env_val.trim();
+            if !tok.is_empty() && !tok.eq_ignore_ascii_case("UNSET") {
+                return tok.to_string();
+            }
+        }
+        // CLOUD-009: NEVER fall back to `admin_token` or `"UNSET"`! In non-prod/test mode
+        // without an explicit secret, use the CSPRNG process-ephemeral 32-byte key.
+        self.ephemeral_cwasm_hmac_key.clone()
     }
 
     // ---- SOLID-001: Globally unique domain locks & DCV-gated custom domain activation ----
@@ -2335,11 +2528,13 @@ impl SolidDaemon {
                 continue;
             }
 
+            let mut recorded_audit_events = Vec::new();
             for (action, details) in new_audit_events {
                 let ev = org.record_audit(None, None, action, details, now_s);
                 if let Some(store) = &self.control_store {
                     let _ = store.save_audit_event(&ev).await;
                 }
+                recorded_audit_events.push(ev);
             }
             org.sync_paid_app_slots_counter(now_s);
 
@@ -2405,16 +2600,79 @@ impl SolidDaemon {
             }
 
             if let Some(store) = &self.control_store {
-                let _ = store.save_account(&org).await;
+                let slot_updates: HashMap<String, (SlotStatus, Option<String>)> = org
+                    .package_slots
+                    .iter()
+                    .map(|s| (s.slot_id.clone(), (s.status, s.assigned_tenant_id.clone())))
+                    .collect();
+                let purged_ids = trial_apps_to_purge.clone();
+                let audits = recorded_audit_events;
+                if let Ok(Some(fresh_org)) = store
+                    .update_account_cas(&org.account_id, |acc| {
+                        for slot in &mut acc.package_slots {
+                            if let Some((status, assigned)) = slot_updates.get(&slot.slot_id) {
+                                slot.status = *status;
+                                slot.assigned_tenant_id = assigned.clone();
+                            }
+                        }
+                        for tid in &purged_ids {
+                            acc.owned_tenants.retain(|x| x != tid);
+                        }
+                        for ev in &audits {
+                            if !acc.audit_log.iter().any(|x| x.event_id == ev.event_id) {
+                                acc.audit_log.push(ev.clone());
+                            }
+                        }
+                        acc.sync_paid_app_slots_counter(now_s);
+                        Ok(())
+                    })
+                    .await
+                {
+                    org = fresh_org;
+                }
             }
             self.accounts.upsert_account(org);
         }
 
-        let (removed_tokens, removed_clients) = self.sweep_inactive_connections_at(now_s).await;
-        report.removed_inactive_tokens = removed_tokens;
-        report.removed_inactive_oauth_clients = removed_clients;
+        // Throttle DynamoDB `MCPTOKEN#` / `OAUTH_CLIENT#` inactivity queries to once per hour
+        // per replica (90-day inactivity TTL does not need 60-second polling across every replica).
+        let should_sweep_inactive = {
+            let prev = self.last_inactive_sweep_epoch_s.load(Ordering::Relaxed);
+            if prev == 0 || now_s.saturating_sub(prev) >= INACTIVE_CONNECTION_SWEEP_INTERVAL_SECS {
+                self.last_inactive_sweep_epoch_s
+                    .compare_exchange(prev, now_s.max(1), Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            } else {
+                false
+            }
+        };
+        if should_sweep_inactive {
+            let (removed_tokens, removed_clients) = self.sweep_inactive_connections_at(now_s).await;
+            report.removed_inactive_tokens = removed_tokens;
+            report.removed_inactive_oauth_clients = removed_clients;
+        }
 
         report
+    }
+
+    /// Returns the org's `AccountRecord` with the latest durable `BALANCE#<account_id>` overlaid
+    /// via a single tiny (0.5 RCU) eventually-consistent `GetItem` when DynamoDB is configured,
+    /// ensuring Console UI & MCP status views always show exact live credits across replicas.
+    pub(crate) async fn fresh_org_with_live_balance(
+        &self,
+        fallback: &AccountRecord,
+    ) -> AccountRecord {
+        let mut org = self
+            .accounts
+            .get_account(&fallback.account_id)
+            .unwrap_or_else(|| fallback.clone());
+        if let Some(store) = &self.control_store {
+            if let Ok(Some(bal)) = store.load_balance_item(&org.account_id, false).await {
+                org.prepaid_microcents = bal;
+                self.accounts.set_org_prepaid_balance(&org.account_id, bal);
+            }
+        }
+        org
     }
 
     /// Background cleanup pass terminating and removing any MCP/API token, OAuth token,
@@ -3289,8 +3547,8 @@ impl SolidDaemon {
                         .debit_account_overage_atomic(org_id, compute_cost)
                         .await
                     {
-                        Ok(Some(updated_org)) => {
-                            self.accounts.upsert_account(updated_org);
+                        Ok(Some(new_balance)) => {
+                            self.accounts.set_org_prepaid_balance(org_id, new_balance);
                         }
                         Ok(None) => {
                             self.accounts.refund_org_overage(org_id, compute_cost);
@@ -3305,9 +3563,10 @@ impl SolidDaemon {
                             self.accounts.refund_org_overage(org_id, compute_cost);
                             let msg = e.to_string();
                             if msg.contains("insufficient") {
-                                if let Ok(Some(fresh)) = store.load_account_consistent(org_id).await
+                                if let Ok(Some(fresh_bal)) =
+                                    store.load_account_balance_consistent(org_id).await
                                 {
-                                    self.accounts.upsert_account(fresh);
+                                    self.accounts.set_org_prepaid_balance(org_id, fresh_bal);
                                 }
                                 return Err((402, format!("payment required: {msg}")));
                             }
@@ -3385,13 +3644,13 @@ impl SolidDaemon {
         if storage_cost > 0 {
             if let Some(store) = &self.control_store {
                 if let Some(org_id) = &rec.owner_account_id {
-                    // SOLID-005: Debit DB storage overage atomically via CAS (never non-CAS `save_account`).
+                    // SOLID-005: Debit DB storage overage atomically on `BALANCE#<org_id>`.
                     match store
                         .debit_account_overage_atomic(org_id, storage_cost)
                         .await
                     {
-                        Ok(Some(updated_org)) => {
-                            self.accounts.upsert_account(updated_org);
+                        Ok(Some(new_balance)) => {
+                            self.accounts.set_org_prepaid_balance(org_id, new_balance);
                         }
                         Ok(None) => {
                             self.accounts.refund_org_overage(org_id, storage_cost);
@@ -3406,9 +3665,10 @@ impl SolidDaemon {
                             self.accounts.refund_org_overage(org_id, storage_cost);
                             let msg = e.to_string();
                             if msg.contains("insufficient") {
-                                if let Ok(Some(fresh)) = store.load_account_consistent(org_id).await
+                                if let Ok(Some(fresh_bal)) =
+                                    store.load_account_balance_consistent(org_id).await
                                 {
-                                    self.accounts.upsert_account(fresh);
+                                    self.accounts.set_org_prepaid_balance(org_id, fresh_bal);
                                 }
                                 return Err((402, format!("payment required: {msg}")));
                             }
@@ -4001,6 +4261,20 @@ impl SolidDaemon {
                     .header("x-content-type-options", "nosniff")
                     .header("x-frame-options", "DENY")
                     .header("referrer-policy", "no-referrer");
+                if !guest_resp
+                    .forwarded_headers
+                    .iter()
+                    .any(|(k, _)| k == "permissions-policy")
+                {
+                    builder = builder.header("permissions-policy", DEFAULT_PERMISSIONS_POLICY);
+                }
+                if !guest_resp
+                    .forwarded_headers
+                    .iter()
+                    .any(|(k, _)| k == "strict-transport-security")
+                {
+                    builder = builder.header("strict-transport-security", DEFAULT_HSTS);
+                }
                 if rec.expose_solid_hosted_header {
                     builder = builder.header("x-solid-hosted", "ecs-fargate");
                 }
@@ -7929,6 +8203,12 @@ pub(crate) fn json_resp(status: u16, body: &str) -> hyper::Response<Full<Bytes>>
         .status(status)
         .header("content-type", "application/json; charset=utf-8")
         .header("cache-control", "no-store")
+        .header("content-security-policy", API_DEFAULT_CSP)
+        .header("x-content-type-options", "nosniff")
+        .header("x-frame-options", "DENY")
+        .header("referrer-policy", "no-referrer")
+        .header("permissions-policy", DEFAULT_PERMISSIONS_POLICY)
+        .header("strict-transport-security", DEFAULT_HSTS)
         .body(Full::new(Bytes::from(body.as_bytes().to_vec())))
         .unwrap()
 }

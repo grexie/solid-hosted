@@ -30,7 +30,6 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use async_trait::async_trait;
-use base64::Engine as _;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http_body_util::Full;
@@ -1744,7 +1743,7 @@ pub async fn deliver_health_webhook(
                 method: "POST".to_string(),
                 uri: wh.url.clone(),
                 headers,
-                body_b64: base64::engine::general_purpose::STANDARD.encode(&body_bytes),
+                body_b64: solid_hosted_egress::hex_encode(&body_bytes),
             };
             let env_bytes = serde_json::to_vec(&env)?;
             let client = hyper_util::client::legacy::Client::builder(
@@ -1761,9 +1760,18 @@ pub async fn deliver_health_webhook(
             let resp = tokio::time::timeout(Duration::from_secs(5), client.request(proxy_req))
                 .await
                 .map_err(|_| anyhow::anyhow!("webhook egress delivery timed out"))??;
+            let proxy_status = resp.status();
             let raw = solid_hosted_egress::collect_body_with_limit(resp.into_body(), 256 * 1024)
                 .await
                 .map_err(|e| anyhow::anyhow!("webhook egress reply read failed: {e}"))?;
+            if !proxy_status.is_success() {
+                let err_body = String::from_utf8_lossy(&raw);
+                bail!(
+                    "webhook egress proxy returned HTTP {}: {}",
+                    proxy_status.as_u16(),
+                    err_body.trim()
+                );
+            }
             let reply: solid_hosted_egress::BastionEgressReply = serde_json::from_slice(&raw)?;
             return Ok(reply.status);
         }

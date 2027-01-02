@@ -326,22 +326,79 @@ pub struct OAuthAuthCode {
 }
 
 /// Short-lived single-use ticket created by the unauthenticated MCP fallback tool
-/// `solid_hosted_start_signup` and bound to the requesting `Mcp-Session-Id`.
+/// `solid_hosted_start_signup` (`CLOUD-002`).
+///
+/// Security invariants:
+/// - Never accepts or binds an unauthenticated client-supplied `Mcp-Session-Id`.
+/// - Stores only the SHA-256 digest of the single-use `poll_token` exchange secret.
+/// - Does NOT activate any session on `/oauth/approve` or `/oauth/signup/verify`; a fresh
+///   CSPRNG `mcpsess_*` is minted and bound ONLY when the initiating agent presents
+///   `(poll_id, poll_token)` and atomically consumes `SIGNUP_CLAIM#<poll_id>`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignupTicketRecord {
     pub ticket_id: String,
     pub poll_id: String,
+    #[serde(default)]
+    pub poll_token_sha256: String,
+    #[serde(default)]
     pub session_id: String,
     pub client_name: String,
     pub created_at_epoch_s: u64,
     pub expires_at_epoch_s: u64,
     pub completed: bool,
     #[serde(default)]
+    pub claimed: bool,
+    #[serde(default)]
     pub org_id: Option<String>,
     #[serde(default)]
     pub user_id: Option<String>,
     #[serde(default)]
     pub bound_token_sha256: Option<String>,
+    #[serde(default)]
+    pub bound_token_expires_at_epoch_s: u64,
+}
+
+/// Secondary DynamoDB lookup index (`pk = SIGNUP_POLL#<poll_id>`, `sk = SIGNUP_POLL`) so
+/// multi-replica ECS tasks can poll signup status regardless of which replica created the ticket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SignupPollIndexRecord {
+    poll_id: String,
+    ticket_id: String,
+    poll_token_sha256: String,
+    expires_at_epoch_s: u64,
+}
+
+/// Single-use claim envelope (`pk = SIGNUP_CLAIM#<poll_id>`, `sk = SIGNUP_CLAIM`) created when
+/// the user finishes Passkey sign-up/approval and consumed atomically once upon `(poll_id, poll_token)`
+/// exchange to mint a brand-new authenticated `mcpsess_*`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SignupClaimRecord {
+    ticket_id: String,
+    poll_id: String,
+    poll_token_sha256: String,
+    token_sha256: String,
+    token_expires_at_epoch_s: u64,
+    expires_at_epoch_s: u64,
+}
+
+pub(crate) enum ClaimSignupOutcome {
+    NotFoundOrExpired,
+    InvalidPollToken,
+    Pending(SignupTicketRecord),
+    Claimed { session_id: String },
+    AlreadyClaimed,
+    StorageError,
+}
+
+/// Returns `true` iff `sid` matches the server-minted `mcpsess_<hex>` format (at least 128 bits
+/// of CSPRNG hex entropy). Rejects arbitrary client-supplied session strings.
+pub fn is_valid_server_mcp_session_id(sid: &str) -> bool {
+    let Some(hex_part) = sid.strip_prefix("mcpsess_") else {
+        return false;
+    };
+    hex_part.len() >= 32
+        && hex_part.len() <= 96
+        && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,6 +413,7 @@ pub struct OAuthStore {
     clients: Arc<RwLock<HashMap<String, OAuthClient>>>,
     codes: Arc<RwLock<HashMap<String, OAuthAuthCode>>>,
     signup_tickets: Arc<RwLock<HashMap<String, SignupTicketRecord>>>,
+    signup_claims: Arc<RwLock<HashMap<String, SignupClaimRecord>>>,
     mcp_sessions: Arc<RwLock<HashMap<String, String>>>, // session_id -> token_sha256
     reg_rate_limits: Arc<Mutex<HashMap<IpAddr, VecDeque<Instant>>>>,
 }
@@ -481,6 +539,10 @@ impl OAuthStore {
             .write()
             .unwrap()
             .retain(|_, t| t.expires_at_epoch_s > now_s_val);
+        self.signup_claims
+            .write()
+            .unwrap()
+            .retain(|_, c| c.expires_at_epoch_s > now_s_val);
     }
 
     pub fn insert_code(&self, c: OAuthAuthCode) {
@@ -542,6 +604,28 @@ impl OAuthStore {
             .values()
             .find(|t| t.poll_id == poll_id && t.expires_at_epoch_s >= now)
             .cloned()
+    }
+
+    fn insert_signup_claim(&self, claim: SignupClaimRecord) -> bool {
+        let now = now_s();
+        let mut map = self.signup_claims.write().unwrap();
+        if map.len() >= MAX_SIGNUP_TICKETS {
+            map.retain(|_, v| v.expires_at_epoch_s >= now);
+        }
+        if map.contains_key(&claim.poll_id) {
+            return false;
+        }
+        map.insert(claim.poll_id.clone(), claim);
+        true
+    }
+
+    fn consume_signup_claim(&self, poll_id: &str) -> Option<SignupClaimRecord> {
+        let now = now_s();
+        self.signup_claims
+            .write()
+            .unwrap()
+            .remove(poll_id)
+            .filter(|c| c.expires_at_epoch_s >= now)
     }
 
     pub fn bind_mcp_session(&self, session_id: String, token_sha256: String) {
@@ -792,9 +876,6 @@ pub(crate) async fn load_signup_ticket(
     daemon: &SolidDaemon,
     ticket_id: &str,
 ) -> Option<SignupTicketRecord> {
-    if let Some(t) = daemon.oauth.get_signup_ticket(ticket_id) {
-        return Some(t);
-    }
     if let Some(store) = &daemon.control_store {
         if let Ok(Some(t)) = store
             .load_json_item_consistent::<SignupTicketRecord>(
@@ -808,15 +889,51 @@ pub(crate) async fn load_signup_ticket(
                 return Some(t);
             }
         }
+        return None;
     }
-    None
+    daemon.oauth.get_signup_ticket(ticket_id)
 }
 
+pub(crate) async fn load_signup_ticket_by_poll(
+    daemon: &SolidDaemon,
+    poll_id: &str,
+) -> Option<SignupTicketRecord> {
+    if let Some(store) = &daemon.control_store {
+        let idx = store
+            .load_json_item_consistent::<SignupPollIndexRecord>(
+                &format!("SIGNUP_POLL#{poll_id}"),
+                "SIGNUP_POLL",
+            )
+            .await
+            .ok()??;
+        if idx.expires_at_epoch_s < now_s() || idx.poll_id != poll_id {
+            return None;
+        }
+        let ticket = store
+            .load_json_item_consistent::<SignupTicketRecord>(
+                &format!("SIGNUP_TICKET#{}", idx.ticket_id),
+                "SIGNUP_TICKET",
+            )
+            .await
+            .ok()??;
+        if ticket.expires_at_epoch_s >= now_s() && ticket.poll_id == poll_id {
+            daemon.oauth.upsert_signup_ticket(ticket.clone());
+            return Some(ticket);
+        }
+        return None;
+    }
+    daemon.oauth.get_signup_ticket_by_poll(poll_id)
+}
+
+/// Creates a new unauthenticated signup ticket with server-generated CSPRNG `ticket_id`,
+/// `poll_id`, and single-use `poll_token` exchange secret (`CLOUD-002`).
+///
+/// Persists BOTH `SIGNUP_TICKET#<ticket_id>` and `SIGNUP_POLL#<poll_id>` to DynamoDB so
+/// multi-replica ECS tasks can poll and claim the ticket seamlessly. Returns `(ticket, raw_poll_token)`.
 pub(crate) async fn create_signup_ticket(
     daemon: &SolidDaemon,
-    session_id: String,
     client_name: String,
-) -> SignupTicketRecord {
+) -> Result<(SignupTicketRecord, String), &'static str> {
     let now = now_s();
     let clean_name: String = client_name
         .trim()
@@ -824,10 +941,13 @@ pub(crate) async fn create_signup_ticket(
         .filter(|c| !c.is_control())
         .take(96)
         .collect();
+    let poll_token = format!("spt_{}", PasskeyAuth::random_hex(24));
+    let poll_token_sha256 = PasskeyAuth::sha256_hex(&poll_token);
     let ticket = SignupTicketRecord {
         ticket_id: format!("st_{}", PasskeyAuth::random_hex(16)),
-        poll_id: format!("sp_{}", PasskeyAuth::random_hex(12)),
-        session_id,
+        poll_id: format!("sp_{}", PasskeyAuth::random_hex(16)),
+        poll_token_sha256: poll_token_sha256.clone(),
+        session_id: String::new(),
         client_name: if clean_name.is_empty() {
             "AI Agent".to_string()
         } else {
@@ -836,10 +956,202 @@ pub(crate) async fn create_signup_ticket(
         created_at_epoch_s: now,
         expires_at_epoch_s: now.saturating_add(SIGNUP_TICKET_TTL_SECS),
         completed: false,
+        claimed: false,
         org_id: None,
         user_id: None,
         bound_token_sha256: None,
+        bound_token_expires_at_epoch_s: 0,
     };
+    if let Some(store) = &daemon.control_store {
+        let ttl = ticket.expires_at_epoch_s.saturating_add(60);
+        if let Err(e) = store
+            .save_json_item_with_ttl(
+                &format!("SIGNUP_TICKET#{}", ticket.ticket_id),
+                "SIGNUP_TICKET",
+                &ticket,
+                ttl,
+            )
+            .await
+        {
+            tracing::error!("failed persisting SIGNUP_TICKET to DynamoDB: {e:#}");
+            return Err("failed to persist sign-up ticket");
+        }
+        let poll_idx = SignupPollIndexRecord {
+            poll_id: ticket.poll_id.clone(),
+            ticket_id: ticket.ticket_id.clone(),
+            poll_token_sha256,
+            expires_at_epoch_s: ticket.expires_at_epoch_s,
+        };
+        if let Err(e) = store
+            .save_json_item_with_ttl(
+                &format!("SIGNUP_POLL#{}", ticket.poll_id),
+                "SIGNUP_POLL",
+                &poll_idx,
+                ttl,
+            )
+            .await
+        {
+            tracing::error!("failed persisting SIGNUP_POLL index to DynamoDB: {e:#}");
+            let _ = store
+                .delete_json_item(&format!("SIGNUP_TICKET#{}", ticket.ticket_id), "SIGNUP_TICKET")
+                .await;
+            return Err("failed to persist sign-up poll index");
+        }
+    }
+    daemon.oauth.upsert_signup_ticket(ticket.clone());
+    Ok((ticket, poll_token))
+}
+
+/// Marks a signup ticket completed after browser Passkey sign-up or approval (`CLOUD-002`).
+///
+/// Crucially does NOT bind any pre-known `Mcp-Session-Id`; instead creates an atomic single-use
+/// `SIGNUP_CLAIM#<poll_id>` record that can only be exchanged for a brand-new server-minted
+/// `mcpsess_*` by presenting `(poll_id, poll_token)`.
+async fn complete_signup_ticket(
+    daemon: &SolidDaemon,
+    ticket: &mut SignupTicketRecord,
+    org_id: &str,
+    user_id: &str,
+    token_sha256: &str,
+    token_expires_at_epoch_s: u64,
+) -> Result<(), (u16, &'static str)> {
+    if ticket.completed || ticket.claimed {
+        return Err((400, "Sign-up ticket has already been used."));
+    }
+    if ticket.poll_token_sha256.is_empty() {
+        return Err((400, "Sign-up ticket is missing exchange secret."));
+    }
+    let claim = SignupClaimRecord {
+        ticket_id: ticket.ticket_id.clone(),
+        poll_id: ticket.poll_id.clone(),
+        poll_token_sha256: ticket.poll_token_sha256.clone(),
+        token_sha256: token_sha256.to_string(),
+        token_expires_at_epoch_s,
+        expires_at_epoch_s: ticket.expires_at_epoch_s,
+    };
+    if let Some(store) = &daemon.control_store {
+        let ttl = ticket.expires_at_epoch_s.saturating_add(60);
+        match store
+            .save_json_item_if_absent_with_ttl(
+                &format!("SIGNUP_CLAIM#{}", ticket.poll_id),
+                "SIGNUP_CLAIM",
+                &claim,
+                ttl,
+            )
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err((400, "Sign-up ticket has already been used."));
+            }
+            Err(e) => {
+                tracing::error!("failed persisting SIGNUP_CLAIM to DynamoDB: {e:#}");
+                return Err((503, "Sign-up state storage temporarily unavailable."));
+            }
+        }
+    } else if !daemon.oauth.insert_signup_claim(claim) {
+        return Err((400, "Sign-up ticket has already been used."));
+    }
+
+    ticket.completed = true;
+    ticket.org_id = Some(org_id.to_string());
+    ticket.user_id = Some(user_id.to_string());
+    ticket.bound_token_sha256 = Some(token_sha256.to_string());
+    ticket.bound_token_expires_at_epoch_s = token_expires_at_epoch_s;
+    daemon.oauth.upsert_signup_ticket(ticket.clone());
+    if let Some(store) = &daemon.control_store {
+        if let Err(e) = store
+            .save_json_item_with_ttl(
+                &format!("SIGNUP_TICKET#{}", ticket.ticket_id),
+                "SIGNUP_TICKET",
+                ticket,
+                ticket.expires_at_epoch_s.saturating_add(60),
+            )
+            .await
+        {
+            tracing::error!("failed updating completed SIGNUP_TICKET in DynamoDB: {e:#}");
+            return Err((503, "Sign-up state storage temporarily unavailable."));
+        }
+    }
+    Ok(())
+}
+
+/// Polls and (when completed) atomically claims a signup ticket using its single-use `poll_token`,
+/// minting a brand-new 192-bit CSPRNG `mcpsess_*` that was never exposed prior to claim (`CLOUD-002`).
+pub(crate) async fn claim_completed_signup_ticket(
+    daemon: &SolidDaemon,
+    poll_id: &str,
+    poll_token: &str,
+) -> ClaimSignupOutcome {
+    let Some(mut ticket) = load_signup_ticket_by_poll(daemon, poll_id).await else {
+        return ClaimSignupOutcome::NotFoundOrExpired;
+    };
+    let provided_hash = PasskeyAuth::sha256_hex(poll_token);
+    if ticket.poll_token_sha256.is_empty()
+        || !solid_hosted_egress::constant_time_eq(
+            provided_hash.as_bytes(),
+            ticket.poll_token_sha256.as_bytes(),
+        )
+    {
+        return ClaimSignupOutcome::InvalidPollToken;
+    }
+    if ticket.claimed {
+        return ClaimSignupOutcome::AlreadyClaimed;
+    }
+    if !ticket.completed {
+        return ClaimSignupOutcome::Pending(ticket);
+    }
+
+    // Atomically consume the single-use claim envelope (cross-replica safe via DynamoDB conditional DeleteItem).
+    let claim = if let Some(store) = &daemon.control_store {
+        match store
+            .consume_json_item_atomic::<SignupClaimRecord>(
+                &format!("SIGNUP_CLAIM#{poll_id}"),
+                "SIGNUP_CLAIM",
+            )
+            .await
+        {
+            Ok(Some(c)) => {
+                let _ = daemon.oauth.consume_signup_claim(poll_id);
+                c
+            }
+            Ok(None) => return ClaimSignupOutcome::AlreadyClaimed,
+            Err(e) => {
+                tracing::error!("failed consuming SIGNUP_CLAIM from DynamoDB: {e:#}");
+                return ClaimSignupOutcome::StorageError;
+            }
+        }
+    } else {
+        let Some(c) = daemon.oauth.consume_signup_claim(poll_id) else {
+            return ClaimSignupOutcome::AlreadyClaimed;
+        };
+        c
+    };
+
+    if claim.expires_at_epoch_s < now_s()
+        || !solid_hosted_egress::constant_time_eq(
+            provided_hash.as_bytes(),
+            claim.poll_token_sha256.as_bytes(),
+        )
+    {
+        return ClaimSignupOutcome::NotFoundOrExpired;
+    }
+
+    // Mint a brand-new server-side CSPRNG session ID (192 bits) ONLY at exchange time.
+    let fresh_sid = format!("mcpsess_{}", PasskeyAuth::random_hex(24));
+    if let Err(()) = bind_mcp_session_durable(
+        daemon,
+        &fresh_sid,
+        &claim.token_sha256,
+        claim.token_expires_at_epoch_s,
+    )
+    .await
+    {
+        return ClaimSignupOutcome::StorageError;
+    }
+
+    ticket.claimed = true;
+    ticket.session_id = fresh_sid.clone();
     daemon.oauth.upsert_signup_ticket(ticket.clone());
     if let Some(store) = &daemon.control_store {
         let _ = store
@@ -850,14 +1162,22 @@ pub(crate) async fn create_signup_ticket(
                 ticket.expires_at_epoch_s.saturating_add(60),
             )
             .await;
+        let _ = store
+            .delete_json_item(&format!("SIGNUP_POLL#{poll_id}"), "SIGNUP_POLL")
+            .await;
     }
-    ticket
+    ClaimSignupOutcome::Claimed {
+        session_id: fresh_sid,
+    }
 }
 
 pub(crate) async fn resolve_mcp_session_token_sha256(
     daemon: &SolidDaemon,
     session_id: &str,
 ) -> Option<String> {
+    if !is_valid_server_mcp_session_id(session_id) {
+        return None;
+    }
     if let Some(h) = daemon.oauth.get_mcp_session_token_sha256(session_id) {
         return Some(h);
     }
@@ -885,10 +1205,7 @@ async fn bind_mcp_session_durable(
     session_id: &str,
     token_sha256: &str,
     expires_at_epoch_s: u64,
-) {
-    daemon
-        .oauth
-        .bind_mcp_session(session_id.to_string(), token_sha256.to_string());
+) -> Result<(), ()> {
     if let Some(store) = &daemon.control_store {
         let binding = McpSessionBinding {
             session_id: session_id.to_string(),
@@ -900,15 +1217,23 @@ async fn bind_mcp_session_durable(
         } else {
             now_s().saturating_add(OAUTH_CLIENT_TTL_SECS)
         };
-        let _ = store
+        if let Err(e) = store
             .save_json_item_with_ttl(
                 &format!("MCP_SESSION#{session_id}"),
                 "MCP_SESSION",
                 &binding,
                 ttl,
             )
-            .await;
+            .await
+        {
+            tracing::error!("failed persisting MCP_SESSION binding to DynamoDB: {e:#}");
+            return Err(());
+        }
     }
+    daemon
+        .oauth
+        .bind_mcp_session(session_id.to_string(), token_sha256.to_string());
+    Ok(())
 }
 
 fn validate_pkce_challenge_s256(challenge: &str, method: &str) -> Result<(), &'static str> {
@@ -932,6 +1257,12 @@ pub fn unauthorized_mcp_response() -> hyper::Response<Full<Bytes>> {
         .status(401)
         .header("content-type", "application/json; charset=utf-8")
         .header("cache-control", "no-store")
+        .header("content-security-policy", crate::API_DEFAULT_CSP)
+        .header("x-content-type-options", "nosniff")
+        .header("x-frame-options", "DENY")
+        .header("referrer-policy", "no-referrer")
+        .header("permissions-policy", crate::DEFAULT_PERMISSIONS_POLICY)
+        .header("strict-transport-security", crate::DEFAULT_HSTS)
         .header(
             "www-authenticate",
             format!(
@@ -950,6 +1281,12 @@ pub fn unauthorized_inactive_mcp_response() -> hyper::Response<Full<Bytes>> {
         .status(401)
         .header("content-type", "application/json; charset=utf-8")
         .header("cache-control", "no-store")
+        .header("content-security-policy", crate::API_DEFAULT_CSP)
+        .header("x-content-type-options", "nosniff")
+        .header("x-frame-options", "DENY")
+        .header("referrer-policy", "no-referrer")
+        .header("permissions-policy", crate::DEFAULT_PERMISSIONS_POLICY)
+        .header("strict-transport-security", crate::DEFAULT_HSTS)
         .header(
             "www-authenticate",
             format!(
@@ -1000,7 +1337,12 @@ pub async fn maybe_handle_oauth_route_with_ip(
                 .status(200)
                 .header("content-type", "application/javascript; charset=utf-8")
                 .header("cache-control", "public, max-age=300")
+                .header("content-security-policy", crate::API_DEFAULT_CSP)
                 .header("x-content-type-options", "nosniff")
+                .header("x-frame-options", "DENY")
+                .header("referrer-policy", "no-referrer")
+                .header("permissions-policy", crate::DEFAULT_PERMISSIONS_POLICY)
+                .header("strict-transport-security", crate::DEFAULT_HSTS)
                 .body(Full::new(Bytes::from_static(OAUTH_AUTHORIZE_JS.as_bytes())))
                 .unwrap(),
         );
@@ -1011,7 +1353,12 @@ pub async fn maybe_handle_oauth_route_with_ip(
                 .status(200)
                 .header("content-type", "text/css; charset=utf-8")
                 .header("cache-control", "public, max-age=300")
+                .header("content-security-policy", crate::API_DEFAULT_CSP)
                 .header("x-content-type-options", "nosniff")
+                .header("x-frame-options", "DENY")
+                .header("referrer-policy", "no-referrer")
+                .header("permissions-policy", crate::DEFAULT_PERMISSIONS_POLICY)
+                .header("strict-transport-security", crate::DEFAULT_HSTS)
                 .body(Full::new(Bytes::from_static(OAUTH_AUTHORIZE_CSS.as_bytes())))
                 .unwrap(),
         );
@@ -1181,6 +1528,8 @@ pub async fn maybe_handle_oauth_route_with_ip(
                 .header("x-content-type-options", "nosniff")
                 .header("x-frame-options", "DENY")
                 .header("referrer-policy", "no-referrer")
+                .header("permissions-policy", crate::DEFAULT_PERMISSIONS_POLICY)
+                .header("strict-transport-security", crate::DEFAULT_HSTS)
                 .body(Full::new(Bytes::from(html.into_bytes())))
                 .unwrap(),
         );
@@ -1262,6 +1611,8 @@ pub async fn maybe_handle_oauth_route_with_ip(
                 .header("x-content-type-options", "nosniff")
                 .header("x-frame-options", "DENY")
                 .header("referrer-policy", "no-referrer")
+                .header("permissions-policy", crate::DEFAULT_PERMISSIONS_POLICY)
+                .header("strict-transport-security", crate::DEFAULT_HSTS)
                 .body(Full::new(Bytes::from(html.into_bytes())))
                 .unwrap(),
         );
@@ -1622,7 +1973,7 @@ pub async fn maybe_handle_oauth_route_with_ip(
                 &ok.account.account_id,
                 &ok.user,
                 ticket.client_name.clone(),
-                format!("session:{}", ticket.session_id),
+                format!("ticket:{}", ticket.ticket_id),
                 None,
                 trial_exp,
             );
@@ -1636,27 +1987,24 @@ pub async fn maybe_handle_oauth_route_with_ip(
                 }
             }
             daemon.accounts.upsert_mcp_token(tok_rec.clone());
-            bind_mcp_session_durable(
+            if let Err((code, desc)) = complete_signup_ticket(
                 daemon,
-                &ticket.session_id,
+                &mut ticket,
+                &ok.account.account_id,
+                &ok.user.user_id,
                 &tok_rec.token_sha256,
                 tok_rec.expires_at_epoch_s,
             )
-            .await;
-            ticket.completed = true;
-            ticket.org_id = Some(ok.account.account_id.clone());
-            ticket.user_id = Some(ok.user.user_id.clone());
-            ticket.bound_token_sha256 = Some(tok_rec.token_sha256.clone());
-            daemon.oauth.upsert_signup_ticket(ticket.clone());
-            if let Some(store) = &daemon.control_store {
-                let _ = store
-                    .save_json_item_with_ttl(
-                        &format!("SIGNUP_TICKET#{}", ticket.ticket_id),
-                        "SIGNUP_TICKET",
-                        &ticket,
-                        ticket.expires_at_epoch_s.saturating_add(60),
-                    )
-                    .await;
+            .await
+            {
+                return Some(json_resp(
+                    code,
+                    &serde_json::json!({
+                        "error": if code == 400 { "invalid_request" } else { "temporarily_unavailable" },
+                        "error_description": desc,
+                    })
+                    .to_string(),
+                ));
             }
             let body_json = serde_json::json!({
                 "status": "connected",
@@ -1670,8 +2018,14 @@ pub async fn maybe_handle_oauth_route_with_ip(
             return Some(
                 hyper::Response::builder()
                     .status(200)
-                    .header("content-type", "application/json")
+                    .header("content-type", "application/json; charset=utf-8")
                     .header("cache-control", "no-store")
+                    .header("content-security-policy", crate::API_DEFAULT_CSP)
+                    .header("x-content-type-options", "nosniff")
+                    .header("x-frame-options", "DENY")
+                    .header("referrer-policy", "no-referrer")
+                    .header("permissions-policy", crate::DEFAULT_PERMISSIONS_POLICY)
+                    .header("strict-transport-security", crate::DEFAULT_HSTS)
                     .header("set-cookie", cookie)
                     .body(Full::new(Bytes::from(body_json)))
                     .unwrap(),
@@ -1771,8 +2125,14 @@ pub async fn maybe_handle_oauth_route_with_ip(
         return Some(
             hyper::Response::builder()
                 .status(200)
-                .header("content-type", "application/json")
+                .header("content-type", "application/json; charset=utf-8")
                 .header("cache-control", "no-store")
+                .header("content-security-policy", crate::API_DEFAULT_CSP)
+                .header("x-content-type-options", "nosniff")
+                .header("x-frame-options", "DENY")
+                .header("referrer-policy", "no-referrer")
+                .header("permissions-policy", crate::DEFAULT_PERMISSIONS_POLICY)
+                .header("strict-transport-security", crate::DEFAULT_HSTS)
                 .header("set-cookie", cookie)
                 .body(Full::new(Bytes::from(body_json)))
                 .unwrap(),
@@ -1842,7 +2202,7 @@ pub async fn maybe_handle_oauth_route_with_ip(
                     &ctx.org.account_id,
                     &ctx.user,
                     ticket.client_name.clone(),
-                    format!("session:{}", ticket.session_id),
+                    format!("ticket:{}", ticket.ticket_id),
                     None,
                     trial_exp,
                 )
@@ -1854,7 +2214,7 @@ pub async fn maybe_handle_oauth_route_with_ip(
                     None,
                 );
                 rec.client_name = Some(ticket.client_name.clone());
-                rec.bound_client_id = Some(format!("session:{}", ticket.session_id));
+                rec.bound_client_id = Some(format!("ticket:{}", ticket.ticket_id));
                 (raw, rec)
             };
             tok_rec.last_used_at = Some(now as i64);
@@ -1868,27 +2228,24 @@ pub async fn maybe_handle_oauth_route_with_ip(
                 }
             }
             daemon.accounts.upsert_mcp_token(tok_rec.clone());
-            bind_mcp_session_durable(
+            if let Err((code, desc)) = complete_signup_ticket(
                 daemon,
-                &ticket.session_id,
+                &mut ticket,
+                &ctx.org.account_id,
+                &ctx.user.user_id,
                 &tok_rec.token_sha256,
                 tok_rec.expires_at_epoch_s,
             )
-            .await;
-            ticket.completed = true;
-            ticket.org_id = Some(ctx.org.account_id.clone());
-            ticket.user_id = Some(ctx.user.user_id.clone());
-            ticket.bound_token_sha256 = Some(tok_rec.token_sha256.clone());
-            daemon.oauth.upsert_signup_ticket(ticket.clone());
-            if let Some(store) = &daemon.control_store {
-                let _ = store
-                    .save_json_item_with_ttl(
-                        &format!("SIGNUP_TICKET#{}", ticket.ticket_id),
-                        "SIGNUP_TICKET",
-                        &ticket,
-                        ticket.expires_at_epoch_s.saturating_add(60),
-                    )
-                    .await;
+            .await
+            {
+                return Some(json_resp(
+                    code,
+                    &serde_json::json!({
+                        "error": if code == 400 { "invalid_request" } else { "temporarily_unavailable" },
+                        "error_description": desc,
+                    })
+                    .to_string(),
+                ));
             }
             return Some(json_resp(
                 200,

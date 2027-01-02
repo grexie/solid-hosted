@@ -916,9 +916,12 @@ fn pg_json(status: u16, body: &str) -> hyper::Response<Full<Bytes>> {
         .status(status)
         .header("content-type", "application/json; charset=utf-8")
         .header("cache-control", "no-store")
+        .header("content-security-policy", crate::API_DEFAULT_CSP)
         .header("x-content-type-options", "nosniff")
         .header("x-frame-options", "DENY")
         .header("referrer-policy", "no-referrer")
+        .header("permissions-policy", crate::DEFAULT_PERMISSIONS_POLICY)
+        .header("strict-transport-security", crate::DEFAULT_HSTS)
         .body(Full::new(Bytes::from(body.as_bytes().to_vec())))
         .unwrap()
 }

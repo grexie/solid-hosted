@@ -22,9 +22,12 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use solid_bastion::{
+    build_egress_outbound_request, validate_egress_shared_secret, verify_egress_auth,
+};
 use solid_hosted_egress::{
-    collect_body_with_limit, constant_time_eq, hex_decode, hex_encode, validate_external_target,
-    BastionEgressEnvelope, BastionEgressReply, PinnedEgressConnector,
+    collect_body_with_limit, hex_encode, validate_external_target, BastionEgressEnvelope,
+    BastionEgressReply, PinnedEgressConnector,
 };
 use std::collections::HashMap;
 use std::fs::File;
@@ -174,11 +177,6 @@ fn is_stripped_bastion_ingress_header(name: &str) -> bool {
         )
 }
 
-/// Constant-time verification of `x-solid-egress-auth` (fails closed if secret is empty).
-fn verify_egress_auth(provided: &str, expected: &str) -> bool {
-    !expected.is_empty() && constant_time_eq(provided.as_bytes(), expected.as_bytes())
-}
-
 fn load_certified_key(cert_path: &Path, key_path: &Path) -> Result<Arc<CertifiedKey>> {
     let mut cert_reader = BufReader::new(
         File::open(cert_path).with_context(|| format!("open cert {}", cert_path.display()))?,
@@ -204,22 +202,6 @@ fn generate_self_signed_fallback(domains: &[String]) -> Result<Arc<CertifiedKey>
     let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der)
         .map_err(|e| anyhow::anyhow!("self-signed key error: {e}"))?;
     Ok(Arc::new(CertifiedKey::new(vec![cert_der], signing_key)))
-}
-
-fn validate_egress_shared_secret(raw: Option<&str>) -> Result<String> {
-    let secret = raw
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("fatal: EGRESS_SHARED_SECRET must be set"))?;
-    if secret == "change-me-bastion-egress-secret"
-        || secret.eq_ignore_ascii_case("UNSET")
-        || secret.len() < 16
-    {
-        anyhow::bail!(
-            "fatal: EGRESS_SHARED_SECRET must be a strong non-placeholder secret (>= 16 chars)"
-        );
-    }
-    Ok(secret.to_string())
 }
 
 fn normalize_host_without_port(host: &str) -> String {
@@ -670,43 +652,14 @@ async fn handle_egress_request(
             .unwrap();
     }
 
-    let body = match hex_decode(&env.body_b64) {
-        Ok(b) => b,
-        Err(e) => {
-            return hyper::Response::builder()
-                .status(400)
-                .body(Full::new(Bytes::from(format!("invalid body encoding: {e}"))))
-                .unwrap();
-        }
-    };
-    let method = match http::Method::from_bytes(env.method.as_bytes()) {
-        Ok(m) => m,
-        Err(e) => {
-            return hyper::Response::builder()
-                .status(400)
-                .body(Full::new(Bytes::from(format!("invalid method: {e}"))))
-                .unwrap();
-        }
-    };
-    let mut builder = http::Request::builder().method(method).uri(&env.uri);
-    for (k, v) in env.headers {
-        let lower = k.to_ascii_lowercase();
-        if lower == "host"
-            || lower == "content-length"
-            || lower == "connection"
-            || lower == "transfer-encoding"
-            || lower.starts_with("x-solid-")
-        {
-            continue;
-        }
-        builder = builder.header(k, v);
-    }
-    let out_req = match builder.body(Full::new(Bytes::from(body))) {
+    let tenant_id = env.tenant_id.clone();
+    let uri = env.uri.clone();
+    let out_req = match build_egress_outbound_request(env) {
         Ok(r) => r,
-        Err(e) => {
+        Err((code, msg)) => {
             return hyper::Response::builder()
-                .status(400)
-                .body(Full::new(Bytes::from(e.to_string())))
+                .status(code)
+                .body(Full::new(Bytes::from(msg)))
                 .unwrap();
         }
     };
@@ -762,14 +715,14 @@ async fn handle_egress_request(
             } else {
                 502
             };
-            tracing::warn!(tenant = %env.tenant_id, uri = %env.uri, "egress upstream error: {msg}");
+            tracing::warn!(tenant = %tenant_id, uri = %uri, "egress upstream error: {msg}");
             hyper::Response::builder()
                 .status(code)
                 .body(Full::new(Bytes::from(format!("egress request failed: {e}"))))
                 .unwrap()
         }
         Err(_) => {
-            tracing::warn!(tenant = %env.tenant_id, uri = %env.uri, "egress upstream timed out");
+            tracing::warn!(tenant = %tenant_id, uri = %uri, "egress upstream timed out");
             hyper::Response::builder()
                 .status(504)
                 .body(Full::new(Bytes::from_static(b"egress request timed out")))
@@ -840,16 +793,84 @@ mod tests {
 
     #[test]
     fn bastion_fails_closed_on_placeholder_secret_and_enforces_host_sni() {
-        assert!(validate_egress_shared_secret(None).is_err());
-        assert!(validate_egress_shared_secret(Some("")).is_err());
-        assert!(validate_egress_shared_secret(Some("change-me-bastion-egress-secret")).is_err());
-        assert!(validate_egress_shared_secret(Some("UNSET")).is_err());
-        assert!(validate_egress_shared_secret(Some("too-short")).is_err());
-        assert!(validate_egress_shared_secret(Some("strong-random-egress-secret-32b")).is_ok());
+        for bad in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("UNSET"),
+            Some("unset"),
+            Some("change-me-bastion-egress-secret"),
+            Some("dev-egress-shared-secret"),
+            Some("dev-vnet-shared-secret"),
+            Some("dev-admin-token"),
+            Some("placeholder"),
+            Some("too-short"),
+            Some("strong-random-egress-secret-31b"), // 31 chars (< 32) MUST be rejected!
+        ] {
+            assert!(
+                validate_egress_shared_secret(bad).is_err(),
+                "expected validate_egress_shared_secret({bad:?}) to fail closed"
+            );
+        }
+        assert!(validate_egress_shared_secret(Some("strong-random-egress-secret-32bb")).is_ok());
 
         assert!(host_matches_sni("app.solid.grexie.com:443", "app.solid.grexie.com"));
         assert!(host_matches_sni("APP.SOLID.GREXIE.COM.", "app.solid.grexie.com"));
         assert!(!host_matches_sni("evil.solid.grexie.com", "app.solid.grexie.com"));
         assert!(!host_matches_sni("app.solid.grexie.com", ""));
+    }
+
+    #[test]
+    fn cloud_003_egress_allowlists_webhook_headers_and_strips_internal_solid_headers() {
+        let req = build_egress_outbound_request(BastionEgressEnvelope {
+            tenant_id: "webhook:app_123".into(),
+            method: "POST".into(),
+            uri: "https://hooks.example.com/solid".into(),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("X-Solid-Event".into(), "deployment.activated".into()),
+                ("X-Solid-Timestamp".into(), "1700000000".into()),
+                ("X-Solid-Health-Signature".into(), "t=1700000000,v1=abcd".into()),
+                ("X-Solid-App-Id".into(), "app_123".into()),
+                ("X-Solid-Stack-Id".into(), "stk_123".into()),
+                ("X-Solid-Org-Id".into(), "org_123".into()),
+                ("X-Solid-Egress-Auth".into(), "secret".into()),
+                ("X-Solid-Tenant".into(), "internal".into()),
+                ("X-Solid-SNI".into(), "internal.mesh".into()),
+                ("X-Solid-Client-IP".into(), "10.0.0.1".into()),
+                ("Host".into(), "spoofed.example".into()),
+            ],
+            body_b64: hex_encode(br#"{"ok":true}"#),
+        })
+        .unwrap();
+
+        for allowed in solid_bastion::ALLOWED_OUTBOUND_SOLID_WEBHOOK_HEADERS {
+            assert!(
+                req.headers().get(*allowed).is_some(),
+                "expected webhook header {allowed} to be preserved"
+            );
+        }
+        for stripped in [
+            "x-solid-egress-auth",
+            "x-solid-tenant",
+            "x-solid-sni",
+            "x-solid-client-ip",
+            "host",
+        ] {
+            assert!(
+                req.headers().get(stripped).is_none(),
+                "expected internal/hop header {stripped} to be stripped"
+            );
+        }
+
+        // Base64 body must still fail hex decoding cleanly with 400!
+        let bad = build_egress_outbound_request(BastionEgressEnvelope {
+            tenant_id: "webhook:app_123".into(),
+            method: "POST".into(),
+            uri: "https://hooks.example.com/solid".into(),
+            headers: vec![],
+            body_b64: "eyJvayI6dHJ1ZX0=".into(),
+        });
+        assert_eq!(bad.unwrap_err().0, 400);
     }
 }

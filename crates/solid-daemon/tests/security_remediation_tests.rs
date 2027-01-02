@@ -1432,11 +1432,20 @@ struct MockDynamoState {
     /// If set, adds `delta` bytes to `STORAGE#<prefix>` right before evaluating a
     /// `TransactWriteItems` containing a `STORAGE#` update (`SOLID-008` race test).
     inject_storage_add_before_tx: Option<(String, i64)>,
+    /// If set, atomically debits `delta_microcents` from `BALANCE#<account_id>` right before
+    /// evaluating the next `TransactWriteItems` (simulates a concurrent overage debit racing
+    /// with a Stripe top-up, Stripe refund, or `update_account_cas`!).
+    inject_balance_debit_before_tx: Option<(String, u64)>,
     get_item_count: usize,
     query_count: usize,
     scan_count: usize,
     transact_write_count: usize,
     consistent_read_count: usize,
+    account_get_count: usize,
+    account_put_count: usize,
+    balance_get_count: usize,
+    balance_update_count: usize,
+    control_version_bump_count: usize,
     last_queried_sks: Vec<String>,
 }
 
@@ -1591,6 +1600,36 @@ fn eval_ddb_condition(
                 row["record_json"]["S"].as_str() == want
             }
         },
+        "attribute_exists(pk) AND prepaid_microcents >= :amt" => match existing {
+            None => false,
+            Some(row) => {
+                let cur: u64 = row
+                    .get("prepaid_microcents")
+                    .and_then(|v| v["N"].as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let need: u64 = eav
+                    .and_then(|m| m[":amt"]["N"].as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                cur >= need
+            }
+        },
+        "attribute_exists(pk) AND prepaid_microcents <= :amt" => match existing {
+            None => false,
+            Some(row) => {
+                let cur: u64 = row
+                    .get("prepaid_microcents")
+                    .and_then(|v| v["N"].as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let max_amt: u64 = eav
+                    .and_then(|m| m[":amt"]["N"].as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                cur <= max_amt
+            }
+        },
         _ => true,
     }
 }
@@ -1643,8 +1682,27 @@ fn apply_mock_update(
             for part in clause.split(',') {
                 if let Some((lhs, rhs)) = part.split_once('=') {
                     let attr = lhs.trim();
-                    let val_key = rhs.trim();
-                    if let Some(val) = eav.get(val_key) {
+                    let rhs_trimmed = rhs.trim();
+                    let toks: Vec<&str> = rhs_trimmed.split_whitespace().collect();
+                    if toks.len() == 3 && (toks[1] == "+" || toks[1] == "-") {
+                        let base_attr = toks[0];
+                        let val_key = toks[2];
+                        let cur: u64 = row
+                            .get(base_attr)
+                            .and_then(|v| v["N"].as_str())
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let operand: u64 = eav[val_key]["N"]
+                            .as_str()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let next = if toks[1] == "+" {
+                            cur.saturating_add(operand)
+                        } else {
+                            cur.saturating_sub(operand)
+                        };
+                        row[attr] = serde_json::json!({ "N": next.to_string() });
+                    } else if let Some(val) = eav.get(rhs_trimmed) {
                         row[attr] = val.clone();
                     }
                 }
@@ -1669,6 +1727,11 @@ fn handle_mock_ddb_op(
             guard.consistent_read_count += 1;
         }
         let key = ddb_key(&payload["Key"]);
+        if key.1 == "ACCOUNT" {
+            guard.account_get_count += 1;
+        } else if key.1 == solid_hosted_dynamodb::BALANCE_SK {
+            guard.balance_get_count += 1;
+        }
         if let Some(ref hide_id) = guard.hide_cred_on_get {
             if key.0 == format!("CRED#{hide_id}") {
                 return (200, serde_json::json!({}));
@@ -1701,6 +1764,9 @@ fn handle_mock_ddb_op(
                     "message": "The conditional request failed"
                 }),
             );
+        }
+        if key.1 == "ACCOUNT" {
+            guard.account_put_count += 1;
         }
         guard.items.insert(key, item);
         return (200, serde_json::json!({}));
@@ -1749,6 +1815,13 @@ fn handle_mock_ddb_op(
         let cond = payload["ConditionExpression"].as_str();
         let expr = payload["UpdateExpression"].as_str().unwrap_or("");
         let eav = payload.get("ExpressionAttributeValues");
+        if key.0 == solid_hosted_dynamodb::CONTROL_VERSION_PK
+            && key.1 == solid_hosted_dynamodb::CONTROL_VERSION_SK
+        {
+            guard.control_version_bump_count += 1;
+        } else if key.1 == solid_hosted_dynamodb::BALANCE_SK {
+            guard.balance_update_count += 1;
+        }
         if !eval_ddb_condition(guard.items.get(&key), cond, eav) {
             return (
                 400,
@@ -1873,6 +1946,34 @@ fn handle_mock_ddb_op(
                     }
                 }
             }
+            let bal_key = (
+                format!("BALANCE#{bump_acc_id}"),
+                solid_hosted_dynamodb::BALANCE_SK.to_string(),
+            );
+            if let Some(bal_row) = guard.items.get_mut(&bal_key) {
+                let cur: u64 = bal_row
+                    .get("prepaid_microcents")
+                    .and_then(|v| v["N"].as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                bal_row["prepaid_microcents"] =
+                    serde_json::json!({ "N": cur.saturating_add(bump_delta).to_string() });
+            }
+        }
+        if let Some((debit_acc_id, debit_amt)) = guard.inject_balance_debit_before_tx.take() {
+            let bal_key = (
+                format!("BALANCE#{debit_acc_id}"),
+                solid_hosted_dynamodb::BALANCE_SK.to_string(),
+            );
+            if let Some(bal_row) = guard.items.get_mut(&bal_key) {
+                let cur: u64 = bal_row
+                    .get("prepaid_microcents")
+                    .and_then(|v| v["N"].as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                bal_row["prepaid_microcents"] =
+                    serde_json::json!({ "N": cur.saturating_sub(debit_amt).to_string() });
+            }
         }
         if let Some((storage_prefix, add_bytes)) = guard.inject_storage_add_before_tx.take() {
             let key = (format!("STORAGE#{storage_prefix}"), "BYTES".to_string());
@@ -1939,11 +2040,18 @@ fn handle_mock_ddb_op(
         for ti in tx_items {
             if let Some(put) = ti.get("Put") {
                 let item = put["Item"].clone();
-                guard.items.insert(ddb_key(&item), item);
+                let key = ddb_key(&item);
+                if key.1 == "ACCOUNT" {
+                    guard.account_put_count += 1;
+                }
+                guard.items.insert(key, item);
             } else if let Some(del) = ti.get("Delete") {
                 guard.items.remove(&ddb_key(&del["Key"]));
             } else if let Some(upd) = ti.get("Update") {
                 let key = ddb_key(&upd["Key"]);
+                if key.1 == solid_hosted_dynamodb::BALANCE_SK {
+                    guard.balance_update_count += 1;
+                }
                 let expr = upd["UpdateExpression"].as_str().unwrap_or("");
                 let eav = upd.get("ExpressionAttributeValues");
                 apply_mock_update(&mut guard.items, key, expr, eav);
@@ -5389,6 +5497,1366 @@ async fn ddb_90_day_inactivity_cleanup_bumps_control_version_only_on_removal_and
         assert!(st
             .items
             .contains_key(&("OAUTH_CLIENT#cid_ddb_act".into(), "OAUTH_CLIENT".into())));
+    }
+
+    ddb_srv.abort();
+}
+
+// ============================================================================
+// Audit 2027-01-02 Remediation Regressions:
+//   CLOUD-002, CLOUD-006/NEW-004/NEW-017, CLOUD-009, WEB-001
+// ============================================================================
+
+#[tokio::test]
+async fn cloud_002_blocks_mcp_session_fixation_and_polls_across_replicas_via_dynamodb() {
+    use solid_daemon::{api, oauth, passkey::PasskeyAuth};
+    use solid_hosted_common::{AccountRecord, BillingMode, OrgRole, OrgUser, SessionRecord};
+
+    let (store, ddb_state, ddb_srv) = spawn_mock_dynamodb().await;
+    let replica_a = new_cluster_replica(store.clone(), None);
+    let replica_b = new_cluster_replica(store.clone(), None);
+    let replica_c = new_cluster_replica(store.clone(), None);
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+    let now_s = solid_hosted_common::now_epoch_s();
+
+    // Seed victim org + owner Passkey session in DynamoDB & Replica B.
+    let org = AccountRecord {
+        account_id: "org_c002".into(),
+        handle: "cloud-002-org".into(),
+        billing_mode: BillingMode::BaseApps,
+        paid_app_slots: 1,
+        created_at_epoch_s: now_s,
+        ..AccountRecord::default()
+    };
+    let owner = OrgUser {
+        user_id: "usr_c002_owner".into(),
+        org_id: "org_c002".into(),
+        username: "victim-owner".into(),
+        role: OrgRole::Owner,
+        enabled: true,
+        auth_epoch: 1,
+        created_at_epoch_s: now_s,
+    };
+    store.save_account(&org).await.unwrap();
+    store.save_user(&owner).await.unwrap();
+    replica_a.accounts.upsert_account(org.clone());
+    replica_a.accounts.upsert_user(owner.clone());
+    replica_b.accounts.upsert_account(org.clone());
+    replica_b.accounts.upsert_user(owner.clone());
+    replica_c.accounts.upsert_account(org.clone());
+    replica_c.accounts.upsert_user(owner.clone());
+
+    let owner_sess = format!("ss_{}", PasskeyAuth::random_hex(16));
+    let sess_rec = SessionRecord {
+        token_sha256: PasskeyAuth::sha256_hex(&owner_sess),
+        user_id: owner.user_id.clone(),
+        org_id: org.account_id.clone(),
+        auth_epoch: owner.auth_epoch,
+        expires_at_epoch_s: now_s + 3600,
+    };
+    store.save_session(&sess_rec).await.unwrap();
+    replica_b.accounts.insert_session(sess_rec);
+
+    // 1. Attacker attempts to fix `Mcp-Session-Id` on `initialize` (both arbitrary and `mcpsess_`-prefixed).
+    let attacker_sid_raw = "attacker-fixed-session-id";
+    let attacker_sid_hex = "mcpsess_00112233445566778899aabbccddeeff";
+    for fixed in [attacker_sid_raw, attacker_sid_hex] {
+        let mut h = hyper::HeaderMap::new();
+        h.insert("mcp-session-id", HeaderValue::from_str(fixed).unwrap());
+        let init_r = api::maybe_handle_platform_route_with_ip(
+            &replica_a,
+            &hyper::Method::POST,
+            "/mcp",
+            &h,
+            Bytes::from(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#),
+            ip,
+        )
+        .await
+        .unwrap();
+        assert_eq!(init_r.status(), 200);
+        let returned_sid = init_r
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_ne!(
+            returned_sid, fixed,
+            "initialize MUST ignore attacker-supplied Mcp-Session-Id"
+        );
+        assert!(oauth::is_valid_server_mcp_session_id(returned_sid));
+    }
+
+    // 2. Attacker calls `solid_hosted_start_signup` on Replica A with a fixed `Mcp-Session-Id` header.
+    let mut fix_hdrs = hyper::HeaderMap::new();
+    fix_hdrs.insert("mcp-session-id", HeaderValue::from_str(attacker_sid_hex).unwrap());
+    let start_r = api::maybe_handle_platform_route_with_ip(
+        &replica_a,
+        &hyper::Method::POST,
+        "/mcp",
+        &fix_hdrs,
+        Bytes::from(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"solid_hosted_start_signup","arguments":{"client_name":"Fixation Probe"}}}"#,
+        ),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(start_r.status(), 200);
+    assert!(
+        start_r.headers().get("mcp-session-id").is_none(),
+        "start_signup MUST NOT echo or bind attacker Mcp-Session-Id"
+    );
+    let start_body: serde_json::Value =
+        serde_json::from_slice(&start_r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let sc = &start_body["result"]["structuredContent"];
+    assert_eq!(sc["status"], "pending");
+    assert!(sc.get("session_id").is_none());
+    let signup_url = sc["signup_url"].as_str().unwrap().to_string();
+    let poll_id = sc["poll_id"].as_str().unwrap().to_string();
+    let poll_token = sc["poll_token"].as_str().unwrap().to_string();
+    let ticket_id = signup_url.split("ticket=").nth(1).unwrap().to_string();
+
+    // Verify BOTH `SIGNUP_TICKET#` and `SIGNUP_POLL#` were persisted to DynamoDB (never plaintext poll_token!).
+    {
+        let st = ddb_state.lock().unwrap();
+        assert!(st
+            .items
+            .contains_key(&(format!("SIGNUP_TICKET#{ticket_id}"), "SIGNUP_TICKET".into())));
+        let poll_row = st
+            .items
+            .get(&(format!("SIGNUP_POLL#{poll_id}"), "SIGNUP_POLL".into()))
+            .expect("SIGNUP_POLL#<poll_id> must be indexed in DynamoDB");
+        let poll_json = poll_row["record_json"]["S"].as_str().unwrap();
+        assert!(
+            !poll_json.contains(&poll_token),
+            "raw poll_token must never be stored in plaintext in DynamoDB"
+        );
+    }
+
+    // 3. Fresh Replica B (empty RAM!) polls BEFORE approval -> MUST see `"pending"` (NOT `"expired"`!).
+    let pending_r = api::maybe_handle_platform_route_with_ip(
+        &replica_b,
+        &hyper::Method::POST,
+        "/mcp",
+        &hyper::HeaderMap::new(),
+        Bytes::from(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "solid_hosted_start_signup",
+                    "arguments": { "poll_id": poll_id, "poll_token": poll_token }
+                }
+            })
+            .to_string(),
+        ),
+        ip,
+    )
+    .await
+    .unwrap();
+    let pending_j: serde_json::Value =
+        serde_json::from_slice(&pending_r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(pending_j["result"]["structuredContent"]["status"], "pending");
+
+    // 4. Victim approves the ticket on Replica B via `/oauth/approve`.
+    let mut approve_hdrs = hyper::HeaderMap::new();
+    approve_hdrs.insert(
+        "cookie",
+        HeaderValue::from_str(&format!("solid_session={owner_sess}")).unwrap(),
+    );
+    approve_hdrs.insert("origin", HeaderValue::from_static("https://solid.grexie.com"));
+    approve_hdrs.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+    approve_hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+    let approve_r = oauth::maybe_handle_oauth_route_with_ip(
+        &replica_b,
+        &hyper::Method::POST,
+        "/oauth/approve",
+        "",
+        &approve_hdrs,
+        Bytes::from(serde_json::json!({ "ticket": ticket_id }).to_string()),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(approve_r.status(), 200);
+
+    // 5. Attacker's pre-fixed `Mcp-Session-Id` MUST STILL BE UNAUTHENTICATED (401)!
+    let hijack_r = api::maybe_handle_platform_route_with_ip(
+        &replica_b,
+        &hyper::Method::POST,
+        "/mcp",
+        &fix_hdrs,
+        Bytes::from(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"solid_hosted_account_status","arguments":{}}}"#,
+        ),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        hijack_r.status(),
+        401,
+        "pre-fixed Mcp-Session-Id must NEVER be elevated after /oauth/approve"
+    );
+
+    // 6. Polling with `poll_id` WITHOUT `poll_token`, or with WRONG `poll_token`, MUST fail closed
+    //    AND MUST NOT burn the valid single-use claim!
+    for bad_args in [
+        serde_json::json!({ "poll_id": poll_id }),
+        serde_json::json!({ "poll_id": poll_id, "poll_token": "spt_wrong_secret_value" }),
+    ] {
+        let bad_r = api::maybe_handle_platform_route_with_ip(
+            &replica_c,
+            &hyper::Method::POST,
+            "/mcp",
+            &hyper::HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": { "name": "solid_hosted_start_signup", "arguments": bad_args }
+                })
+                .to_string(),
+            ),
+            ip,
+        )
+        .await
+        .unwrap();
+        assert!(bad_r.headers().get("mcp-session-id").is_none());
+        let bad_j: serde_json::Value =
+            serde_json::from_slice(&bad_r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(bad_j["result"]["isError"], true);
+        assert_eq!(
+            bad_j["result"]["structuredContent"]["status"],
+            "invalid_poll_token"
+        );
+    }
+
+    // 7. Legitimate agent claims on completely fresh Replica C (empty RAM!) with `(poll_id, poll_token)` ->
+    //    resolves from DynamoDB `SIGNUP_POLL#` + `SIGNUP_TICKET#` + atomic `SIGNUP_CLAIM#` and mints a
+    //    brand-new CSPRNG `mcpsess_*`!
+    let claim_r = api::maybe_handle_platform_route_with_ip(
+        &replica_c,
+        &hyper::Method::POST,
+        "/mcp",
+        &hyper::HeaderMap::new(),
+        Bytes::from(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "solid_hosted_start_signup",
+                    "arguments": { "poll_id": poll_id, "poll_token": poll_token }
+                }
+            })
+            .to_string(),
+        ),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(claim_r.status(), 200);
+    let minted_sid = claim_r
+        .headers()
+        .get("mcp-session-id")
+        .expect("claim response must emit fresh Mcp-Session-Id header")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(oauth::is_valid_server_mcp_session_id(&minted_sid));
+    assert_ne!(minted_sid, attacker_sid_hex);
+    let claim_j: serde_json::Value =
+        serde_json::from_slice(&claim_r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(claim_j["result"]["structuredContent"]["status"], "connected");
+    assert_eq!(claim_j["result"]["structuredContent"]["session_id"], minted_sid);
+
+    // 8. Replaying `(poll_id, poll_token)` a second time MUST fail (single-use atomic claim)!
+    let replay_r = api::maybe_handle_platform_route_with_ip(
+        &replica_a,
+        &hyper::Method::POST,
+        "/mcp",
+        &hyper::HeaderMap::new(),
+        Bytes::from(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "solid_hosted_start_signup",
+                    "arguments": { "poll_id": poll_id, "poll_token": poll_token }
+                }
+            })
+            .to_string(),
+        ),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert!(replay_r.headers().get("mcp-session-id").is_none());
+    let replay_j: serde_json::Value =
+        serde_json::from_slice(&replay_r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(replay_j["result"]["structuredContent"]["status"], "expired");
+
+    // 9. Fresh Replica A authenticates using the newly minted `Mcp-Session-Id` via DynamoDB `MCP_SESSION#`!
+    let mut authed_hdrs = hyper::HeaderMap::new();
+    authed_hdrs.insert("mcp-session-id", HeaderValue::from_str(&minted_sid).unwrap());
+    let ok_r = api::maybe_handle_platform_route_with_ip(
+        &replica_a,
+        &hyper::Method::POST,
+        "/mcp",
+        &authed_hdrs,
+        Bytes::from(
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"solid_hosted_account_status","arguments":{}}}"#,
+        ),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_r.status(), 200);
+    let ok_j: serde_json::Value =
+        serde_json::from_slice(&ok_r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ok_j["result"]["isError"], false);
+    assert_eq!(ok_j["result"]["structuredContent"]["org_id"], "org_c002");
+
+    ddb_srv.abort();
+}
+
+#[tokio::test]
+async fn cloud_009_webhook_revoke_rbac_scope_and_prod_secret_fail_closed() {
+    use solid_daemon::{
+        api, mcp, passkey::PasskeyAuth, resolve_admin_token, resolve_cwasm_hmac_secret,
+        resolve_egress_shared_secret, resolve_vnet_shared_secret, validate_distinct_prod_secrets,
+    };
+    use solid_hosted_common::{
+        AccountRecord, AuthContext, BillingMode, McpTokenRecord, OrgRole, OrgUser,
+    };
+
+    // Part A: RBAC + strict `["webhooks:write"]` scope enforcement on `/api/webhooks/tokens/revoke`
+    //         and MCP `solid_hosted_revoke_webhook_token`.
+    let (daemon, _, _) = new_test_daemon("adm-c009-strong-token-0123456789abcd");
+    let now_s = solid_hosted_common::now_epoch_s();
+    let org = AccountRecord {
+        account_id: "org_c009".into(),
+        handle: "cloud-009-org".into(),
+        billing_mode: BillingMode::BaseApps,
+        paid_app_slots: 1,
+        created_at_epoch_s: now_s,
+        ..AccountRecord::default()
+    };
+    let owner = OrgUser {
+        user_id: "usr_c009_owner".into(),
+        org_id: "org_c009".into(),
+        username: "owner".into(),
+        role: OrgRole::Owner,
+        enabled: true,
+        auth_epoch: 1,
+        created_at_epoch_s: now_s,
+    };
+    let dev = OrgUser {
+        user_id: "usr_c009_dev".into(),
+        org_id: "org_c009".into(),
+        username: "dev".into(),
+        role: OrgRole::Developer,
+        enabled: true,
+        auth_epoch: 1,
+        created_at_epoch_s: now_s,
+    };
+    let viewer = OrgUser {
+        user_id: "usr_c009_viewer".into(),
+        org_id: "org_c009".into(),
+        username: "viewer".into(),
+        role: OrgRole::Viewer,
+        enabled: true,
+        auth_epoch: 1,
+        created_at_epoch_s: now_s,
+    };
+    daemon.accounts.upsert_account(org.clone());
+    daemon.accounts.upsert_user(owner.clone());
+    daemon.accounts.upsert_user(dev.clone());
+    daemon.accounts.upsert_user(viewer.clone());
+
+    // Mint full-privilege MCP tokens for Owner & Viewer, plus ephemeral webhook tokens for both.
+    let (owner_full_raw, owner_full_rec) = daemon.passkey.mint_mcp_token(
+        &org.account_id,
+        &owner,
+        "owner-full".into(),
+        &daemon.accounts,
+    );
+    let (viewer_full_raw, viewer_full_rec) = daemon.passkey.mint_mcp_token(
+        &org.account_id,
+        &viewer,
+        "viewer-full".into(),
+        &daemon.accounts,
+    );
+    let mint_wh_tok = |user: &OrgUser| {
+        let raw = format!("sh_wh_{}", PasskeyAuth::random_hex(24));
+        let rec = McpTokenRecord {
+            token_id: format!("tok_wh_{}", PasskeyAuth::random_hex(6)),
+            token_sha256: PasskeyAuth::sha256_hex(&raw),
+            account_id: org.account_id.clone(),
+            user_id: user.user_id.clone(),
+            name: format!("{} webhook token", user.username),
+            scopes: vec![api::SCOPE_WEBHOOKS_WRITE.to_string()],
+            created_at_epoch_s: now_s,
+            revoked: false,
+            auth_epoch: user.auth_epoch,
+            expires_at_epoch_s: now_s + 600,
+            last_used_at: Some(now_s as i64),
+            ..McpTokenRecord::default()
+        };
+        (raw, rec)
+    };
+    let (_owner_wh_raw, owner_wh_rec) = mint_wh_tok(&owner);
+    daemon.accounts.upsert_mcp_token(owner_wh_rec.clone());
+    let (viewer_wh_raw, viewer_wh_rec) = mint_wh_tok(&viewer);
+    daemon.accounts.upsert_mcp_token(viewer_wh_rec.clone());
+
+    let bearer = |tok: &str| {
+        let mut h = hyper::HeaderMap::new();
+        h.insert("authorization", HeaderValue::from_str(&format!("Bearer {tok}")).unwrap());
+        h.insert("content-type", HeaderValue::from_static("application/json"));
+        h
+    };
+
+    // 1. Viewer CANNOT revoke Owner's full-privilege MCP token -> 403!
+    let r1 = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::POST,
+        "/api/webhooks/tokens/revoke",
+        &bearer(&viewer_full_raw),
+        Bytes::from(serde_json::json!({ "token_id": owner_full_rec.token_id }).to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r1.status(), 403);
+    assert!(daemon.accounts.has_mcp_token(&owner_full_rec.token_sha256));
+
+    // 2. Viewer CANNOT revoke Owner's ephemeral webhook token -> 403!
+    let r2 = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::POST,
+        "/api/webhooks/tokens/revoke",
+        &bearer(&viewer_full_raw),
+        Bytes::from(serde_json::json!({ "token_id": owner_wh_rec.token_id }).to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r2.status(), 403);
+    assert!(daemon.accounts.has_mcp_token(&owner_wh_rec.token_sha256));
+
+    // 3. Neither Viewer nor Owner can revoke a full-privilege MCP token via `/api/webhooks/tokens/revoke` -> 403!
+    for (caller_tok, target_id, target_hash) in [
+        (&viewer_full_raw, &viewer_full_rec.token_id, &viewer_full_rec.token_sha256),
+        (&owner_full_raw, &owner_full_rec.token_id, &owner_full_rec.token_sha256),
+    ] {
+        let r = api::maybe_handle_platform_route(
+            &daemon,
+            &hyper::Method::POST,
+            "/api/webhooks/tokens/revoke",
+            &bearer(caller_tok),
+            Bytes::from(serde_json::json!({ "token_id": target_id }).to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r.status(),
+            403,
+            "non-webhook token must NEVER be revocable via /api/webhooks/tokens/revoke"
+        );
+        assert!(daemon.accounts.has_mcp_token(target_hash));
+    }
+
+    // 4. Developer CANNOT revoke Owner's ephemeral webhook token via MCP `solid_hosted_revoke_webhook_token`!
+    let dev_ctx = AuthContext::from_session(org.clone(), dev.clone());
+    let (_, dev_mcp_rev) = mcp::handle_mcp_jsonrpc(
+        &daemon,
+        &dev_ctx,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "solid_hosted_revoke_webhook_token",
+                "arguments": { "token_id": owner_wh_rec.token_id }
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(dev_mcp_rev["result"]["isError"], true);
+    assert!(daemon.accounts.has_mcp_token(&owner_wh_rec.token_sha256));
+
+    // 5. Ephemeral webhook token CAN self-revoke, and Owner CAN revoke Owner's webhook token -> 200!
+    let r_self = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::POST,
+        "/api/webhooks/tokens/revoke",
+        &bearer(&viewer_wh_raw),
+        Bytes::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_self.status(), 200);
+    assert!(!daemon.accounts.has_mcp_token(&viewer_wh_rec.token_sha256));
+
+    let r_owner = api::maybe_handle_platform_route(
+        &daemon,
+        &hyper::Method::POST,
+        "/api/webhooks/tokens/revoke",
+        &bearer(&owner_full_raw),
+        Bytes::from(serde_json::json!({ "token_id": owner_wh_rec.token_id }).to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_owner.status(), 200);
+    assert!(!daemon.accounts.has_mcp_token(&owner_wh_rec.token_sha256));
+
+    // Part B: Fail-closed production secret resolvers, ALL 6 pairwise distinctness checks,
+    //         and zero fallback of `cwasm_hmac_secret` to `admin_token`.
+    let strong_a = "prod-secret-alpha-0123456789abcdef";
+    let strong_b = "prod-secret-bravo-fedcba9876543210";
+    let strong_c = "prod-secret-charlie-11223344556677";
+    let strong_d = "prod-secret-delta-8899aabbccddeeff";
+
+    // ADMIN_API_TOKEN
+    assert!(resolve_admin_token(Some("UNSET"), true).is_err());
+    assert!(resolve_admin_token(Some("short-token-20-chars"), true).is_err());
+    assert!(resolve_admin_token(Some("thirty-one-char-prod-secret-123"), true).is_err());
+    assert_eq!(resolve_admin_token(Some(strong_a), true).unwrap(), strong_a);
+    assert!(resolve_admin_token(Some("UNSET"), false)
+        .unwrap()
+        .starts_with("ephemeral-dev-"));
+
+    // EGRESS_SHARED_SECRET: fails closed in prod OR whenever BASTION_EGRESS_URL is set,
+    // and rejects reuse of ADMIN_API_TOKEN!
+    for bad in [
+        None,
+        Some(""),
+        Some("UNSET"),
+        Some("unset"),
+        Some("change-me-bastion-egress-secret"),
+        Some("dev-egress-shared-secret"),
+        Some("too-short-24-char-secret"),
+        Some("thirty-one-char-prod-secret-123"),
+        Some(strong_a), // EGRESS == ADMIN
+    ] {
+        assert!(resolve_egress_shared_secret(bad, strong_a, true, false).is_err());
+        assert!(resolve_egress_shared_secret(bad, strong_a, false, true).is_err());
+    }
+    assert_eq!(
+        resolve_egress_shared_secret(Some(strong_b), strong_a, true, true).unwrap(),
+        strong_b
+    );
+    assert_eq!(resolve_egress_shared_secret(None, strong_a, false, false).unwrap(), "");
+    assert_eq!(
+        resolve_egress_shared_secret(Some("UNSET"), strong_a, false, false).unwrap(),
+        ""
+    );
+
+    // VNET_SHARED_SECRET: fails closed in prod & refuses reuse of ADMIN or EGRESS!
+    for bad in [
+        None,
+        Some(""),
+        Some("UNSET"),
+        Some("dev-vnet-shared-secret"),
+        Some("thirty-one-char-prod-secret-123"),
+        Some(strong_a), // VNET == ADMIN
+        Some(strong_b), // VNET == EGRESS
+    ] {
+        assert!(resolve_vnet_shared_secret(bad, strong_a, strong_b, true).is_err());
+    }
+    assert_eq!(
+        resolve_vnet_shared_secret(Some(strong_c), strong_a, strong_b, true).unwrap(),
+        strong_c
+    );
+
+    // CWASM_HMAC_SECRET: fails closed in prod, rejects `"UNSET"`, weak, AND equality with ADMIN/EGRESS/VNET!
+    for bad in [
+        None,
+        Some(""),
+        Some("UNSET"),
+        Some("unset"),
+        Some("short-cwasm-secret-24-ch"),
+        Some("thirty-one-char-prod-secret-123"),
+        Some(strong_a), // CWASM == ADMIN
+        Some(strong_b), // CWASM == EGRESS
+        Some(strong_c), // CWASM == VNET
+    ] {
+        assert!(resolve_cwasm_hmac_secret(bad, strong_a, strong_b, strong_c, true).is_err());
+    }
+    assert_eq!(
+        resolve_cwasm_hmac_secret(Some(strong_d), strong_a, strong_b, strong_c, true)
+            .unwrap()
+            .as_deref(),
+        Some(strong_d)
+    );
+    assert_eq!(
+        resolve_cwasm_hmac_secret(None, strong_a, strong_b, strong_c, false).unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_cwasm_hmac_secret(Some("UNSET"), strong_a, strong_b, strong_c, false).unwrap(),
+        None
+    );
+
+    // Explicit pairwise distinctness check across ALL 6 pairs of the 4 production secrets!
+    assert!(validate_distinct_prod_secrets(strong_a, strong_b, strong_c, Some(strong_d), true).is_ok());
+    for (adm, egr, vnt, cwm, label) in [
+        (strong_a, strong_a, strong_c, Some(strong_d), "ADMIN == EGRESS"),
+        (strong_a, strong_b, strong_a, Some(strong_d), "ADMIN == VNET"),
+        (strong_a, strong_b, strong_c, Some(strong_a), "ADMIN == CWASM"),
+        (strong_a, strong_b, strong_b, Some(strong_d), "EGRESS == VNET"),
+        (strong_a, strong_b, strong_c, Some(strong_b), "EGRESS == CWASM"),
+        (strong_a, strong_b, strong_c, Some(strong_c), "VNET == CWASM"),
+        (strong_a, strong_b, strong_c, None, "CWASM missing"),
+    ] {
+        assert!(
+            validate_distinct_prod_secrets(adm, egr, vnt, cwm, true).is_err(),
+            "expected validate_distinct_prod_secrets to reject {label}"
+        );
+    }
+
+    // SolidDaemon::cwasm_hmac_secret() MUST NEVER fall back to `admin_token` or `"UNSET"`!
+    let (daemon_unset, _, _) = new_test_daemon(strong_a);
+    let derived = daemon_unset.cwasm_hmac_secret();
+    assert_ne!(derived, strong_a, "cwasm_hmac_secret must never fall back to admin_token");
+    assert!(!derived.eq_ignore_ascii_case("UNSET"));
+    assert!(derived.len() >= 32);
+
+    let daemon_explicit_unset = SolidDaemon::new(
+        DaemonConfig {
+            admin_token: strong_a.into(),
+            cwasm_hmac_secret: Some("UNSET".into()),
+            ..DaemonConfig::default()
+        },
+        TenantRegistry::new(),
+        Arc::new(InMemoryArtifactRepo::new()),
+        SolidDaemon::default_sqlite_buckets().unwrap(),
+        None,
+        Arc::new(InMemoryLedgerSink::default()),
+    )
+    .unwrap();
+    let derived_unset = daemon_explicit_unset.cwasm_hmac_secret();
+    assert_ne!(derived_unset, strong_a);
+    assert!(!derived_unset.eq_ignore_ascii_case("UNSET"));
+}
+
+#[tokio::test]
+async fn web_001_consistent_security_headers_on_mcp_root_healthz_and_options_mcp() {
+    let (daemon, _, _) = new_test_daemon("adm-web001-strong-token-0123456789ab");
+    daemon.registry.upsert_tenant(TenantRecord {
+        tenant_id: "solid-official".into(),
+        tier: SubscriptionTier::Starter,
+        subscription_active: true,
+        domains: vec!["solid.grexie.com".into()],
+        ..TenantRecord::default()
+    });
+    let solid = build_test_solid(r#"(module (func (export "run") (nop)))"#, "site");
+    daemon.deploy_release("solid-official", solid).await.unwrap();
+
+    let (addr, srv) = spawn_daemon_http(daemon, IpAddr::V4(Ipv4Addr::new(172, 31, 0, 5))).await;
+
+    let assert_common_headers = |label: &str, hdrs: &str, expect_default_none_csp: bool| {
+        let lower = hdrs.to_ascii_lowercase();
+        assert!(
+            lower.contains("x-frame-options: deny"),
+            "{label} missing X-Frame-Options: DENY:\n{hdrs}"
+        );
+        assert!(
+            lower.contains("referrer-policy: no-referrer"),
+            "{label} missing Referrer-Policy: no-referrer:\n{hdrs}"
+        );
+        assert!(
+            lower.contains("permissions-policy: camera=(), microphone=(), geolocation=(), payment=()"),
+            "{label} missing Permissions-Policy:\n{hdrs}"
+        );
+        assert!(
+            lower.contains("x-content-type-options: nosniff"),
+            "{label} missing X-Content-Type-Options: nosniff:\n{hdrs}"
+        );
+        if expect_default_none_csp {
+            assert!(
+                lower.contains("content-security-policy: default-src 'none'"),
+                "{label} missing CSP default-src 'none':\n{hdrs}"
+            );
+        }
+    };
+
+    // 1. `GET /mcp` -> 200 with full security headers + CSP default-src 'none'
+    let (st_get_mcp, hdr_get_mcp, _) = raw_http_request(
+        addr,
+        b"GET /mcp HTTP/1.1\r\nHost: solid.grexie.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st_get_mcp, 200);
+    assert_common_headers("GET /mcp", &hdr_get_mcp, true);
+
+    // 2. `OPTIONS /mcp` -> 204 (NOT 404!) with Allow + CORS methods/headers + full security headers
+    let (st_opt_mcp, hdr_opt_mcp, _) = raw_http_request(
+        addr,
+        b"OPTIONS /mcp HTTP/1.1\r\nHost: solid.grexie.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st_opt_mcp, 204, "OPTIONS /mcp must return 204, not 404");
+    assert_common_headers("OPTIONS /mcp", &hdr_opt_mcp, true);
+    let opt_lower = hdr_opt_mcp.to_ascii_lowercase();
+    assert!(opt_lower.contains("allow: get, post, options"));
+    assert!(opt_lower.contains("access-control-allow-methods: get, post, options"));
+
+    // 3. `POST /mcp` unauthenticated fallback (200) and unauthorized challenge (401) -> full security headers
+    let list_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let post_unauth = format!(
+        "POST /mcp HTTP/1.1\r\nHost: solid.grexie.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list_body}",
+        list_body.len()
+    );
+    let (st_post_200, hdr_post_200, _) = raw_http_request(addr, post_unauth.as_bytes()).await;
+    assert_eq!(st_post_200, 200);
+    assert_common_headers("POST /mcp unauth 200", &hdr_post_200, true);
+
+    let apps_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"solid_hosted_list_apps","arguments":{}}}"#;
+    let post_401 = format!(
+        "POST /mcp HTTP/1.1\r\nHost: solid.grexie.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{apps_body}",
+        apps_body.len()
+    );
+    let (st_post_401, hdr_post_401, _) = raw_http_request(addr, post_401.as_bytes()).await;
+    assert_eq!(st_post_401, 401);
+    assert_common_headers("POST /mcp 401", &hdr_post_401, true);
+
+    // 4. `GET /` on `solid.grexie.com` -> 200 with Permissions-Policy, XFO, Referrer-Policy, nosniff, CSP
+    let (st_root, hdr_root, _) = raw_http_request(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: solid.grexie.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st_root, 200);
+    assert_common_headers("GET /", &hdr_root, false);
+
+    // 5. `GET /healthz` on internal probe host -> 200 with full security headers
+    let (st_hz, hdr_hz, _) = raw_http_request(
+        addr,
+        b"GET /healthz HTTP/1.1\r\nHost: 172.31.1.5:8080\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st_hz, 200);
+    assert_common_headers("GET /healthz", &hdr_hz, true);
+
+    srv.abort();
+}
+
+#[test]
+fn cloud_006_new_004_new_017_cfn_vpc_cidr_minlength_exec_role_and_alb_alignment() {
+    let cfn_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/cloudformation.yaml");
+    let cfn = std::fs::read_to_string(cfn_path).unwrap();
+
+    // 1. VpcCidr is parameterized and ZERO hardcoded `172.31.0.0/16` remains anywhere in the template!
+    assert!(cfn.contains("  VpcCidr:\n"));
+    assert!(
+        !cfn.contains("172.31.0.0/16"),
+        "cloudformation.yaml must not hardcode 172.31.0.0/16 in parameters or SG rules"
+    );
+    assert!(
+        cfn.matches("CidrIp: !Ref VpcCidr").count() >= 4,
+        "ALB/Daemon/Egress/Vnet SG rules must reference !Ref VpcCidr"
+    );
+
+    // 2. MinLength: 32 enforced on AdminApiToken, EgressSharedSecret, VnetSharedSecret, CwasmHmacSecret, SecretsEncryptionKey!
+    for param in [
+        "AdminApiToken",
+        "EgressSharedSecret",
+        "VnetSharedSecret",
+        "CwasmHmacSecret",
+        "SecretsEncryptionKey",
+    ] {
+        let after = cfn
+            .split(&format!("  {param}:\n"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing parameter {param}"));
+        let block: String = after
+            .lines()
+            .take_while(|line| line.starts_with("    ") || line.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            block.contains("MinLength: 32"),
+            "parameter {param} must enforce MinLength: 32:\n{block}"
+        );
+    }
+
+    // 3. Dedicated stack-scoped `SolidHostedEcsExecRole` (never shared with `pixi` or hardcoded `solid-hosted-ecs-exec-role`)!
+    assert!(cfn.contains("  SolidHostedEcsExecRole:\n"));
+    assert!(cfn.contains("RoleName: !Sub '${AWS::StackName}-ecs-exec-role'"));
+    assert!(
+        !cfn.contains("role/solid-hosted-ecs-exec-role"),
+        "task definitions must reference !GetAtt SolidHostedEcsExecRole.Arn instead of legacy shared role ARN"
+    );
+    assert_eq!(
+        cfn.matches("ExecutionRoleArn: !GetAtt SolidHostedEcsExecRole.Arn")
+            .count(),
+        3
+    );
+
+    // 4. Dedicated `SolidStackVolumesBucket` with versioning + TLS-only bucket policy!
+    assert!(cfn.contains("  SolidStackVolumesBucket:\n"));
+    assert!(cfn.contains("  SolidStackVolumesBucketPolicy:\n"));
+    assert!(cfn.contains("aws:SecureTransport: 'false'"));
+    assert!(cfn.contains("SOLID_STACK_VOLUMES_BUCKET"));
+    assert!(cfn.contains("Value: !Ref SolidStackVolumesBucket"));
+
+    // 5. AssignPublicIp: DISABLED on all 3 ECS services!
+    assert_eq!(cfn.matches("AssignPublicIp: DISABLED").count(), 3);
+
+    // 6. Supports BOTH dedicated `solid-hosted-alb` (default) AND optional external ALB/TG reconciliation (`NEW-017`)!
+    assert!(cfn.contains("CreateDedicatedAlb:"));
+    assert!(cfn.contains("HasExternalAlbSg:"));
+    assert!(cfn.contains("ExternalTargetGroupArn:"));
+    assert!(cfn.contains("ExternalAlbSecurityGroupId:"));
+    assert!(cfn.contains("Name: solid-hosted-alb"));
+    assert!(cfn.contains("Name: solid-hosted-daemon-tg"));
+    assert!(cfn.contains("SolidDaemonFromDedicatedAlbIngressRule:"));
+    let ext_sg_rule = cfn
+        .split("  SolidDaemonFromExternalAlbIngressRule:\n")
+        .nth(1)
+        .expect("missing SolidDaemonFromExternalAlbIngressRule")
+        .split("\n  SolidEgressSecurityGroup:")
+        .next()
+        .unwrap();
+    assert!(
+        ext_sg_rule.contains("Condition: HasExternalAlbSg"),
+        "SolidDaemonFromExternalAlbIngressRule MUST be guarded by Condition: HasExternalAlbSg:\n{ext_sg_rule}"
+    );
+}
+
+// ============================================================================
+// AWS DynamoDB Cost Fix Tests:
+//   1. Dedicated tiny `BALANCE#<account_id>` lazy migration + zero ACCOUNT# rewrites
+//   2. Atomic concurrent debits & insufficient-balance rejection without CONTROL#VERSION churn
+//   3. Stripe topup / refund / save_account / update_account_cas / hydrate_account_store parity
+//   4. Hourly throttle for `sweep_inactive_connections_at` inside `sweep_expired_slots_and_trials_at`
+// ============================================================================
+
+#[tokio::test]
+async fn balance_item_lazy_migration_concurrent_debits_and_zero_account_rewrites() {
+    use solid_hosted_common::{PackageSlotRecord, PackageTier, SlotInterval, SlotStatus};
+
+    let (store, ddb_state, ddb_srv) = spawn_mock_dynamodb().await;
+    let org_id = "org_legacy_300_slots";
+
+    // Build a realistic ~150 KB legacy `ACCOUNT#` item with 300 embedded `PackageSlotRecord`s
+    // and insert it directly into DynamoDB WITHOUT a `BALANCE#` item (pre-migration state!).
+    let mut slots = Vec::with_capacity(300);
+    for i in 0..300usize {
+        let tier = match i % 3 {
+            0 => PackageTier::Starter,
+            1 => PackageTier::Pro,
+            _ => PackageTier::Scale,
+        };
+        slots.push(PackageSlotRecord {
+            slot_id: format!("slot_{tier:?}_{i:04}_padding_for_realistic_item_size"),
+            org_id: org_id.to_string(),
+            tier,
+            interval: SlotInterval::Month,
+            status: SlotStatus::Active,
+            assigned_tenant_id: None,
+            stripe_subscription_id: Some(format!("sub_1LegacyPackageSlot{i:06}")),
+            stripe_item_id: Some(format!("si_1LegacyPackageSlot{i:06}")),
+            started_at_epoch_s: 1_700_000_000,
+            paid_through_epoch_s: 1_800_000_000,
+            grace_until_epoch_s: 1_800_604_800,
+            cancel_at_period_end: false,
+            scheduled_downgrade_tier: None,
+            period_start_epoch_s: 1_700_000_000,
+            period_fuel_consumed: 0,
+            period_egress_bytes: 0,
+        });
+    }
+    let legacy_org = AccountRecord {
+        account_id: org_id.into(),
+        handle: "Large 300-Slot Org".into(),
+        billing_mode: BillingMode::BaseApps,
+        paid_app_slots: 300,
+        prepaid_microcents: 50_000,
+        package_slots: slots,
+        created_at_epoch_s: 1,
+        ..AccountRecord::default()
+    };
+    let legacy_json = serde_json::to_string(&legacy_org).unwrap();
+    assert!(
+        legacy_json.len() > 100_000,
+        "test fixture should emulate large >100 KB ACCOUNT# item, got {} bytes",
+        legacy_json.len()
+    );
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.items.insert(
+            (format!("ACCOUNT#{org_id}"), "ACCOUNT".into()),
+            serde_json::json!({
+                "pk": { "S": format!("ACCOUNT#{org_id}") },
+                "sk": { "S": "ACCOUNT" },
+                "record_json": { "S": legacy_json }
+            }),
+        );
+        assert!(
+            !st.items
+                .contains_key(&(format!("BALANCE#{org_id}"), "BALANCE".into())),
+            "pre-migration state must NOT have BALANCE# yet"
+        );
+    }
+
+    // 1. First debit lazily migrates `ACCOUNT#` -> `BALANCE#` (reads `ACCOUNT#` ONCE,
+    //    NEVER rewrites `ACCOUNT#`, NEVER bumps `CONTROL#VERSION`!).
+    let bal1 = store
+        .debit_account_overage_atomic(org_id, 5_000)
+        .await
+        .unwrap()
+        .expect("existing legacy org must return updated balance");
+    assert_eq!(bal1, 45_000);
+    {
+        let st = ddb_state.lock().unwrap();
+        assert_eq!(st.account_get_count, 1, "lazy migration reads ACCOUNT# exactly once");
+        assert_eq!(st.account_put_count, 0, "debit must NEVER rewrite the 160 KB ACCOUNT# item");
+        assert_eq!(
+            st.control_version_bump_count, 0,
+            "overage debits must NEVER bump CONTROL#VERSION"
+        );
+        let bal_row = st
+            .items
+            .get(&(format!("BALANCE#{org_id}"), "BALANCE".into()))
+            .expect("BALANCE# item must now exist");
+        assert_eq!(bal_row["prepaid_microcents"]["N"].as_str(), Some("45000"));
+    }
+
+    // 2. Subsequent concurrent & sequential debits hit ONLY `BALANCE#` via atomic `UpdateItem`:
+    //    ZERO `ACCOUNT#` reads, ZERO `ACCOUNT#` writes, ZERO `CONTROL#VERSION` bumps!
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.account_get_count = 0;
+        st.account_put_count = 0;
+        st.balance_get_count = 0;
+        st.balance_update_count = 0;
+        st.control_version_bump_count = 0;
+    }
+    let mut handles = Vec::new();
+    for _ in 0..25 {
+        let s = store.clone();
+        handles.push(tokio::spawn(async move {
+            s.debit_account_overage_atomic(org_id, 1_000).await
+        }));
+    }
+    for h in handles {
+        assert!(h.await.unwrap().unwrap().is_some());
+    }
+    // Plus 5 sequential debits of 2_000 each -> 45_000 - 25_000 - 10_000 = 10_000 remaining!
+    for i in 1..=5u64 {
+        let b = store
+            .debit_account_overage_atomic(org_id, 2_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(b, 20_000 - i * 2_000);
+    }
+    {
+        let st = ddb_state.lock().unwrap();
+        assert_eq!(st.account_get_count, 0, "post-migration debits must perform 0 ACCOUNT# reads");
+        assert_eq!(st.account_put_count, 0, "post-migration debits must perform 0 ACCOUNT# writes");
+        assert_eq!(st.balance_get_count, 0, "successful debits use 0 RCU (UpdateItem ALL_NEW only)");
+        assert!(st.balance_update_count >= 6);
+        assert_eq!(st.control_version_bump_count, 0);
+    }
+
+    // 3. Over-budget debit fails closed immediately on `BALANCE#` (0 ACCOUNT# reads/writes, 0 version bumps!).
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.account_get_count = 0;
+        st.account_put_count = 0;
+        st.balance_get_count = 0;
+        st.control_version_bump_count = 0;
+    }
+    let err = store
+        .debit_account_overage_atomic(org_id, 10_001)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("insufficient"),
+        "expected insufficient credits error, got: {err}"
+    );
+    {
+        let st = ddb_state.lock().unwrap();
+        assert_eq!(st.account_get_count, 0, "insufficient debit must NEVER read 160 KB ACCOUNT#");
+        assert_eq!(st.account_put_count, 0);
+        assert_eq!(st.balance_get_count, 1, "probes tiny BALANCE# once to distinguish insufficient vs unmigrated");
+        assert_eq!(st.control_version_bump_count, 0);
+    }
+
+    // Live balance is still exact 10_000 across all read APIs:
+    assert_eq!(
+        store.load_account_balance_consistent(org_id).await.unwrap(),
+        Some(10_000)
+    );
+    assert_eq!(
+        store.load_account(org_id).await.unwrap().unwrap().prepaid_microcents,
+        10_000
+    );
+    assert_eq!(
+        store.load_account_consistent(org_id).await.unwrap().unwrap().prepaid_microcents,
+        10_000
+    );
+
+    // 4. Nonexistent org returns Ok(None).
+    assert_eq!(
+        store
+            .debit_account_overage_atomic("org_missing_999", 100)
+            .await
+            .unwrap(),
+        None
+    );
+
+    ddb_srv.abort();
+}
+
+#[tokio::test]
+async fn balance_item_stripe_topup_refund_cas_save_account_and_hydration_parity() {
+    let (store, ddb_state, ddb_srv) = spawn_mock_dynamodb().await;
+    let now_s = solid_hosted_common::now_epoch_s();
+    let ttl_s = now_s + 86_400;
+
+    // 1. `create_account_unique` atomically seeds `BALANCE#` so even the first debit uses 0 ACCOUNT# reads!
+    let org = AccountRecord {
+        account_id: "org_bal_parity".into(),
+        handle: "Balance Parity Org".into(),
+        billing_mode: BillingMode::Payg,
+        prepaid_microcents: 10_000,
+        created_at_epoch_s: now_s,
+        ..AccountRecord::default()
+    };
+    assert!(store.create_account_unique(&org).await.unwrap());
+    assert!(!store.create_account_unique(&org).await.unwrap());
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.account_get_count = 0;
+        st.account_put_count = 0;
+    }
+    let after_first = store
+        .debit_account_overage_atomic("org_bal_parity", 2_500)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_first, 7_500);
+    {
+        let st = ddb_state.lock().unwrap();
+        assert_eq!(st.account_get_count, 0, "newly created org must already have BALANCE# seeded");
+        assert_eq!(st.account_put_count, 0);
+    }
+
+    // 2. Concurrent debit racing with `apply_stripe_credit_atomic`:
+    //    `BALANCE#` starts at 7_500; concurrent debit of 1_500 hits right before TX commit (`7_500 -> 6_000`);
+    //    Stripe top-up of +20_000 MUST land on exact `6_000 + 20_000 = 26_000` (NEVER clobbering debit!).
+    ddb_state.lock().unwrap().inject_balance_debit_before_tx =
+        Some(("org_bal_parity".into(), 1_500));
+    match store
+        .apply_stripe_credit_atomic("evt_topup_race_1", "org_bal_parity", 0, 20_000, None, ttl_s)
+        .await
+        .unwrap()
+    {
+        solid_hosted_dynamodb::StripeApplyOutcome::Applied(acc) => {
+            assert_eq!(
+                acc.prepaid_microcents, 26_000,
+                "Stripe top-up must atomically ADD on top of concurrent debit"
+            );
+        }
+        other => panic!("expected Applied, got {other:?}"),
+    }
+    assert_eq!(
+        store.load_account_balance_consistent("org_bal_parity").await.unwrap(),
+        Some(26_000)
+    );
+
+    // 3. Concurrent debit racing with `apply_stripe_refund_atomic`:
+    //    (a) Partial refund when remaining balance stays >= refund:
+    //        26_000 - concurrent(1_000) - refund(5_000) = 20_000!
+    ddb_state.lock().unwrap().inject_balance_debit_before_tx =
+        Some(("org_bal_parity".into(), 1_000));
+    match store
+        .apply_stripe_refund_atomic("evt_refund_race_1", "org_bal_parity", 5_000, ttl_s)
+        .await
+        .unwrap()
+    {
+        solid_hosted_dynamodb::StripeApplyOutcome::Applied(acc) => {
+            assert_eq!(acc.prepaid_microcents, 20_000);
+        }
+        other => panic!("expected Applied, got {other:?}"),
+    }
+    //    (b) Refund where concurrent debit drops balance BELOW refund amount mid-flight:
+    //        20_000 -> concurrent debit(15_000) -> 5_000 < refund(10_000) -> CAS retries & clamps to 0!
+    ddb_state.lock().unwrap().inject_balance_debit_before_tx =
+        Some(("org_bal_parity".into(), 15_000));
+    match store
+        .apply_stripe_refund_atomic("evt_refund_clamp_2", "org_bal_parity", 10_000, ttl_s)
+        .await
+        .unwrap()
+    {
+        solid_hosted_dynamodb::StripeApplyOutcome::Applied(acc) => {
+            assert_eq!(acc.prepaid_microcents, 0, "over-balance refund must saturate at 0");
+        }
+        other => panic!("expected Applied, got {other:?}"),
+    }
+    //    (c) Duplicate refund replay is ignored:
+    assert!(matches!(
+        store
+            .apply_stripe_refund_atomic("evt_refund_clamp_2", "org_bal_parity", 10_000, ttl_s)
+            .await
+            .unwrap(),
+        solid_hosted_dynamodb::StripeApplyOutcome::Duplicate
+    ));
+
+    // Top back up to 30_000 via Stripe, then debit 4_000 -> live BALANCE# = 26_000 (ACCOUNT# still says 30_000).
+    assert!(matches!(
+        store
+            .apply_stripe_credit_atomic("evt_topup_30k", "org_bal_parity", 0, 30_000, None, ttl_s)
+            .await
+            .unwrap(),
+        solid_hosted_dynamodb::StripeApplyOutcome::Applied(_)
+    ));
+    assert_eq!(
+        store
+            .debit_account_overage_atomic("org_bal_parity", 4_000)
+            .await
+            .unwrap(),
+        Some(26_000)
+    );
+
+    // 4. `update_account_cas` without balance mutation MUST NOT touch or clobber `BALANCE#`:
+    {
+        ddb_state.lock().unwrap().balance_update_count = 0;
+    }
+    let cas_unchanged = store
+        .update_account_cas("org_bal_parity", |acc| {
+            assert_eq!(acc.prepaid_microcents, 26_000, "CAS closure must see live BALANCE#");
+            acc.handle = "Renamed Parity Org".into();
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cas_unchanged.prepaid_microcents, 26_000);
+    assert_eq!(
+        ddb_state.lock().unwrap().balance_update_count,
+        0,
+        "non-balance update_account_cas must NOT write BALANCE#"
+    );
+
+    // 5. `update_account_cas` WITH explicit balance delta atomically updates `BALANCE#` while
+    //    preserving a concurrent debit! (26_000 - concurrent(2_000) + cas_add(5_000) = 29_000).
+    ddb_state.lock().unwrap().inject_balance_debit_before_tx =
+        Some(("org_bal_parity".into(), 2_000));
+    let cas_added = store
+        .update_account_cas("org_bal_parity", |acc| {
+            acc.prepaid_microcents = acc.prepaid_microcents.saturating_add(5_000);
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cas_added.prepaid_microcents, 29_000);
+    assert_eq!(
+        store.load_account_balance_consistent("org_bal_parity").await.unwrap(),
+        Some(29_000)
+    );
+
+    // 6. `save_account`:
+    //    Debit 3_000 -> BALANCE# = 26_000 while ACCOUNT# still has snapshot 31_000.
+    //    Saving a stale snapshot holding old ACCOUNT# balance (31_000) MUST NOT clobber BALANCE# (26_000)!
+    assert_eq!(
+        store
+            .debit_account_overage_atomic("org_bal_parity", 3_000)
+            .await
+            .unwrap(),
+        Some(26_000)
+    );
+    let mut stale_snapshot = store.load_account_consistent("org_bal_parity").await.unwrap().unwrap();
+    // Simulate a caller holding the stale pre-debit `ACCOUNT#` balance (31_000):
+    let raw_acc_prepaid: u64 = {
+        let st = ddb_state.lock().unwrap();
+        let raw = st.items[&("ACCOUNT#org_bal_parity".into(), "ACCOUNT".into())]["record_json"]["S"]
+            .as_str()
+            .unwrap();
+        serde_json::from_str::<AccountRecord>(raw).unwrap().prepaid_microcents
+    };
+    stale_snapshot.prepaid_microcents = raw_acc_prepaid;
+    stale_snapshot.handle = "Stale Save Handle".into();
+    store.save_account(&stale_snapshot).await.unwrap();
+    assert_eq!(
+        store.load_account_balance_consistent("org_bal_parity").await.unwrap(),
+        Some(26_000),
+        "save_account with stale ACCOUNT# balance must NEVER clobber BALANCE#"
+    );
+
+    //    Explicitly overriding `prepaid_microcents` to a brand-new value DOES sync `BALANCE#`:
+    let mut explicit_override = store.load_account_consistent("org_bal_parity").await.unwrap().unwrap();
+    explicit_override.prepaid_microcents = 42_000;
+    store.save_account(&explicit_override).await.unwrap();
+    assert_eq!(
+        store.load_account_balance_consistent("org_bal_parity").await.unwrap(),
+        Some(42_000)
+    );
+    // Debit 2_000 -> live BALANCE# = 40_000 (while ACCOUNT# stays 42_000):
+    assert_eq!(
+        store
+            .debit_account_overage_atomic("org_bal_parity", 2_000)
+            .await
+            .unwrap(),
+        Some(40_000)
+    );
+
+    // 7. `hydrate_account_store` overlays live `BALANCE#` on BOTH GSI path AND single-scan fallback!
+    let gsi_hydrated = solid_hosted_common::AccountStore::new();
+    store.hydrate_account_store(&gsi_hydrated).await.unwrap();
+    assert_eq!(
+        gsi_hydrated.get_account("org_bal_parity").unwrap().prepaid_microcents,
+        40_000,
+        "GSI hydrate_account_store must overlay live BALANCE#"
+    );
+
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.disable_sk_pk_index = true;
+        st.scan_count = 0;
+    }
+    let scan_hydrated = solid_hosted_common::AccountStore::new();
+    store.hydrate_account_store(&scan_hydrated).await.unwrap();
+    assert_eq!(
+        scan_hydrated.get_account("org_bal_parity").unwrap().prepaid_microcents,
+        40_000,
+        "fallback scan hydrate_account_store must overlay live BALANCE#"
+    );
+    assert_eq!(
+        ddb_state.lock().unwrap().scan_count,
+        1,
+        "fallback hydrate_account_store must still use a single scan"
+    );
+
+    // 8. Legacy unmigrated account receiving a Stripe top-up atomically creates `BALANCE#` = legacy + delta!
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.disable_sk_pk_index = false;
+        let leg = AccountRecord {
+            account_id: "org_legacy_topup".into(),
+            handle: "Legacy Topup".into(),
+            billing_mode: BillingMode::Payg,
+            prepaid_microcents: 3_000,
+            created_at_epoch_s: now_s,
+            ..AccountRecord::default()
+        };
+        st.items.insert(
+            ("ACCOUNT#org_legacy_topup".into(), "ACCOUNT".into()),
+            serde_json::json!({
+                "pk": { "S": "ACCOUNT#org_legacy_topup" },
+                "sk": { "S": "ACCOUNT" },
+                "record_json": { "S": serde_json::to_string(&leg).unwrap() }
+            }),
+        );
+    }
+    match store
+        .apply_stripe_credit_atomic("evt_leg_topup", "org_legacy_topup", 0, 7_000, None, ttl_s)
+        .await
+        .unwrap()
+    {
+        solid_hosted_dynamodb::StripeApplyOutcome::Applied(acc) => {
+            assert_eq!(acc.prepaid_microcents, 10_000);
+        }
+        other => panic!("expected Applied, got {other:?}"),
+    }
+    assert_eq!(
+        store.load_account_balance_consistent("org_legacy_topup").await.unwrap(),
+        Some(10_000)
+    );
+
+    ddb_srv.abort();
+}
+
+#[tokio::test]
+async fn sweep_inactive_connections_throttled_to_hourly_in_periodic_sweeper() {
+    use solid_hosted_common::{McpTokenRecord, SECONDS_PER_DAY};
+
+    let (store, ddb_state, ddb_srv) = spawn_mock_dynamodb().await;
+    let replica = new_cluster_replica(store.clone(), None);
+    let t0 = 1_800_000_000u64;
+
+    let stale_tok = McpTokenRecord {
+        token_id: "tok_hourly_stale".into(),
+        token_sha256: "hash_hourly_stale".into(),
+        account_id: "org_hourly".into(),
+        user_id: "usr_hourly".into(),
+        name: "Dormant Token".into(),
+        scopes: vec!["apps:read".into()],
+        created_at_epoch_s: t0,
+        revoked: false,
+        auth_epoch: 1,
+        expires_at_epoch_s: t0 + 365 * SECONDS_PER_DAY,
+        last_used_at: Some(t0 as i64),
+        bound_client_id: None,
+        ..McpTokenRecord::default()
+    };
+    store.save_mcp_token(&stale_tok).await.unwrap();
+    replica.accounts.upsert_mcp_token(stale_tok.clone());
+
+    // First periodic sweep at day 50 runs inactivity sweep (2 GSI queries: MCPTOKEN + OAUTH_CLIENT).
+    let day50 = t0 + 50 * SECONDS_PER_DAY;
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.query_count = 0;
+        st.last_queried_sks.clear();
+    }
+    let rep0 = replica.sweep_expired_slots_and_trials_at(day50).await;
+    assert_eq!(rep0.removed_inactive_tokens, 0);
+    {
+        let st = ddb_state.lock().unwrap();
+        assert!(st.last_queried_sks.contains(&"MCPTOKEN".to_string()));
+        assert!(st.last_queried_sks.contains(&"OAUTH_CLIENT".to_string()));
+    }
+
+    // Subsequent 60s ticks within the same hour (< 3600s) MUST skip inactivity GSI queries!
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.query_count = 0;
+        st.last_queried_sks.clear();
+    }
+    let _ = replica.sweep_expired_slots_and_trials_at(day50 + 60).await;
+    let _ = replica.sweep_expired_slots_and_trials_at(day50 + 600).await;
+    let _ = replica
+        .sweep_expired_slots_and_trials_at(
+            day50 + solid_daemon::INACTIVE_CONNECTION_SWEEP_INTERVAL_SECS - 1,
+        )
+        .await;
+    {
+        let st = ddb_state.lock().unwrap();
+        assert_eq!(
+            st.query_count, 0,
+            "inactivity sweep MUST NOT query MCPTOKEN/OAUTH_CLIENT more than once per hour"
+        );
+    }
+
+    // Once >= 3600s has elapsed (and token is >= 90d idle), the next sweep runs & purges it!
+    let day95 = t0 + 95 * SECONDS_PER_DAY;
+    {
+        let mut st = ddb_state.lock().unwrap();
+        st.query_count = 0;
+        st.last_queried_sks.clear();
+    }
+    let rep_hourly = replica.sweep_expired_slots_and_trials_at(day95).await;
+    assert_eq!(rep_hourly.removed_inactive_tokens, 1);
+    {
+        let st = ddb_state.lock().unwrap();
+        assert!(st.last_queried_sks.contains(&"MCPTOKEN".to_string()));
+        assert!(st.last_queried_sks.contains(&"OAUTH_CLIENT".to_string()));
+        assert!(!st
+            .items
+            .contains_key(&("MCPTOKEN#hash_hourly_stale".into(), "MCPTOKEN".into())));
     }
 
     ddb_srv.abort();

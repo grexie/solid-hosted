@@ -39,6 +39,10 @@ pub const SK_PK_INDEX_NAME: &str = "sk-pk-index";
 /// Singleton version-counter item polled by `solid-daemon` and `solid-vnet` background sync loops.
 pub const CONTROL_VERSION_PK: &str = "CONTROL#VERSION";
 pub const CONTROL_VERSION_SK: &str = "VERSION";
+/// Sort key for dedicated tiny per-organisation prepaid balance items (`pk = "BALANCE#<account_id>"`,
+/// `sk = "BALANCE"`). Isolating mutable overage debits from large `ACCOUNT#` records reduces
+/// per-debit DynamoDB throughput from ~40 RCU + 320 WCU to 0 RCU + 2 WCU.
+pub const BALANCE_SK: &str = "BALANCE";
 /// Retention TTL for append-only `USAGE#<tenant_id>` ledger rows (7 days).
 pub const USAGE_DELTA_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// Sliding retention TTL for `METER#<tenant_id>` cumulative rows (90 days, refreshed on updates).
@@ -731,7 +735,7 @@ fn parse_ddb_item(row: &HashMap<String, AttributeValue>) -> Option<Item> {
 /// Control-plane DynamoDB store persisting paid `TenantRecord`s and flushing `UsageDelta`s
 struct AccountDebitWaiter {
     debit_microcents: u64,
-    tx: tokio::sync::oneshot::Sender<std::result::Result<Option<AccountRecord>, String>>,
+    tx: tokio::sync::oneshot::Sender<std::result::Result<Option<u64>, String>>,
 }
 
 #[derive(Default)]
@@ -1291,19 +1295,107 @@ impl ControlPlaneStore {
         Ok(map)
     }
 
-    /// Atomically debits prepaid microcents from `ACCOUNT#<account_id>` via CAS (`SOLID-007`).
+    fn balance_pk(account_id: &str) -> String {
+        format!("BALANCE#{account_id}")
+    }
+
+    /// Reads the dedicated tiny `BALANCE#<account_id>` item (`~150 bytes`, 0.5–1 RCU).
+    /// Returns `Ok(None)` if this legacy account has not yet migrated its balance out of `ACCOUNT#`.
+    pub async fn load_balance_item(
+        &self,
+        account_id: &str,
+        consistent_read: bool,
+    ) -> Result<Option<u64>> {
+        let out = self
+            .client
+            .get_item()
+            .table_name(&self.table_name)
+            .consistent_read(consistent_read)
+            .key("pk", AttributeValue::S(Self::balance_pk(account_id)))
+            .key("sk", AttributeValue::S(BALANCE_SK.to_string()))
+            .send()
+            .await
+            .with_context(|| format!("control-plane load_balance_item {account_id} failed"))?;
+        let Some(row) = out.item() else {
+            return Ok(None);
+        };
+        Ok(Some(parse_u64_attr(row, "prepaid_microcents")))
+    }
+
+    /// Strongly consistent O(1) lookup for an organisation's live prepaid balance (`1 RCU` on
+    /// `BALANCE#<account_id>`, falling back to `ACCOUNT#<account_id>` only before lazy migration).
+    pub async fn load_account_balance_consistent(&self, account_id: &str) -> Result<Option<u64>> {
+        if let Some(bal) = self.load_balance_item(account_id, true).await? {
+            return Ok(Some(bal));
+        }
+        Ok(self
+            .load_json_item_consistent::<AccountRecord>(&format!("ACCOUNT#{account_id}"), "ACCOUNT")
+            .await?
+            .map(|a| a.prepaid_microcents))
+    }
+
+    /// Lazily seeds `BALANCE#<account_id>` conditioned on `attribute_not_exists(pk)` so concurrent
+    /// replicas racing to migrate a legacy `ACCOUNT#` item can never double-seed or clobber debits.
+    /// Returns `Ok(true)` if newly seeded, `Ok(false)` if another writer already created it.
+    async fn seed_balance_if_absent(
+        &self,
+        account_id: &str,
+        initial_microcents: u64,
+    ) -> Result<bool> {
+        let now_s = now_epoch_s();
+        let res = self
+            .client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(Self::balance_pk(account_id)))
+            .item("sk", AttributeValue::S(BALANCE_SK.to_string()))
+            .item(
+                "prepaid_microcents",
+                AttributeValue::N(initial_microcents.to_string()),
+            )
+            .item("updated_at_epoch_s", AttributeValue::N(now_s.to_string()))
+            .condition_expression("attribute_not_exists(pk)")
+            .send()
+            .await;
+        match res {
+            Ok(_) => Ok(true),
+            Err(e) if is_conditional_check_failed(&e) => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("seed_balance_if_absent {account_id} failed")),
+        }
+    }
+
+    fn build_balance_put_item(
+        account_id: &str,
+        prepaid_microcents: u64,
+        now_s: u64,
+    ) -> HashMap<String, AttributeValue> {
+        let mut bal_item = HashMap::new();
+        bal_item.insert("pk".into(), AttributeValue::S(Self::balance_pk(account_id)));
+        bal_item.insert("sk".into(), AttributeValue::S(BALANCE_SK.to_string()));
+        bal_item.insert(
+            "prepaid_microcents".into(),
+            AttributeValue::N(prepaid_microcents.to_string()),
+        );
+        bal_item.insert("updated_at_epoch_s".into(), AttributeValue::N(now_s.to_string()));
+        bal_item
+    }
+
+    /// Atomically debits prepaid microcents from the dedicated tiny `BALANCE#<account_id>` item
+    /// via conditional `UpdateItem` (`0 RCU + 2 WCU`, zero `ACCOUNT#` rewrites, zero
+    /// `CONTROL#VERSION` bumps), returning the post-debit `prepaid_microcents` balance.
     ///
-    /// Coalesces concurrent in-process debits for the same `account_id` into a single cancel-safe
-    /// detached flush worker so burst traffic (25+ parallel requests) collapses into 1-2 DynamoDB
-    /// CAS writes instead of contending on the same row and returning 503. Every caller still blocks
-    /// until its exact debit is durably committed in DynamoDB (or fails closed with `insufficient`).
+    /// Lazily migrates pre-existing `ACCOUNT#<account_id>` rows on first debit with
+    /// `attribute_not_exists(pk)`. Coalesces concurrent in-process debits for the same
+    /// `account_id` into a single cancel-safe detached flush worker so burst traffic collapses
+    /// into 1-2 DynamoDB writes. Every caller blocks until its exact debit is durably committed
+    /// (or fails closed with `insufficient`).
     pub async fn debit_account_overage_atomic(
         &self,
         account_id: &str,
         debit_microcents: u64,
-    ) -> Result<Option<AccountRecord>> {
+    ) -> Result<Option<u64>> {
         if debit_microcents == 0 {
-            return self.load_account(account_id).await;
+            return self.load_account_balance_consistent(account_id).await;
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let queue = {
@@ -1368,69 +1460,83 @@ impl ControlPlaneStore {
             .map_err(|m| anyhow::anyhow!(m))
     }
 
-    /// Direct DynamoDB CAS debit for `ACCOUNT#<account_id>` with 28 retries and jittered backoff.
+    /// Direct atomic debit on the tiny `BALANCE#<account_id>` item:
+    /// 1. Fast path: single conditional `UpdateItem` (`attribute_exists(pk) AND prepaid_microcents >= :amt`)
+    ///    with `ReturnValues::AllNew` (0 RCU, 1 baseWCU + 1 gsiWCU = 2 WCU, 0 `CONTROL#VERSION` bumps).
+    /// 2. On `ConditionalCheckFailed`: probes tiny `BALANCE#<account_id>` (1 RCU).
+    ///    - If present and `< debit_microcents`: rejects immediately with `insufficient`.
+    ///    - If absent (legacy account): reads `ACCOUNT#<account_id>` once, conditionally seeds
+    ///      `BALANCE#<account_id>` (`attribute_not_exists(pk)`), and retries the atomic `UpdateItem`.
     async fn debit_account_overage_atomic_direct(
         &self,
         account_id: &str,
         debit_microcents: u64,
-    ) -> Result<Option<AccountRecord>> {
+    ) -> Result<Option<u64>> {
         if debit_microcents == 0 {
-            return self.load_account(account_id).await;
+            return self.load_account_balance_consistent(account_id).await;
         }
         const MAX_CAS_RETRIES: usize = 28;
-        let pk = format!("ACCOUNT#{account_id}");
+        let bal_pk = Self::balance_pk(account_id);
         for attempt in 0..MAX_CAS_RETRIES {
-            let out = self
-                .client
-                .get_item()
-                .table_name(&self.table_name)
-                .key("pk", AttributeValue::S(pk.clone()))
-                .key("sk", AttributeValue::S("ACCOUNT".to_string()))
-                .consistent_read(true)
-                .send()
-                .await
-                .with_context(|| format!("load ACCOUNT#{account_id} for overage debit failed"))?;
-            let Some(row) = out.item() else {
-                return Ok(None);
-            };
-            let Some(Ok(expected_json)) = row.get("record_json").map(|v| v.as_s()) else {
-                return Ok(None);
-            };
-            let expected_json = expected_json.clone();
-            let mut updated: AccountRecord = serde_json::from_str(&expected_json)?;
-            if updated.prepaid_microcents < debit_microcents {
-                anyhow::bail!("insufficient organisation prepaid overage credits");
-            }
-            updated.prepaid_microcents -= debit_microcents;
-            let new_json = serde_json::to_string(&updated)?;
+            let now_s = now_epoch_s();
             let res = self
                 .client
-                .put_item()
+                .update_item()
                 .table_name(&self.table_name)
-                .item("pk", AttributeValue::S(pk.clone()))
-                .item("sk", AttributeValue::S("ACCOUNT".to_string()))
-                .item("record_json", AttributeValue::S(new_json))
-                .condition_expression("attribute_exists(pk) AND record_json = :expected_json")
-                .expression_attribute_values(
-                    ":expected_json",
-                    AttributeValue::S(expected_json),
+                .key("pk", AttributeValue::S(bal_pk.clone()))
+                .key("sk", AttributeValue::S(BALANCE_SK.to_string()))
+                .update_expression(
+                    "SET prepaid_microcents = prepaid_microcents - :amt, updated_at_epoch_s = :now",
                 )
+                .condition_expression("attribute_exists(pk) AND prepaid_microcents >= :amt")
+                .expression_attribute_values(":amt", AttributeValue::N(debit_microcents.to_string()))
+                .expression_attribute_values(":now", AttributeValue::N(now_s.to_string()))
+                .return_values(ReturnValue::AllNew)
                 .send()
                 .await;
             match res {
-                Ok(_) => {
-                    self.bump_control_version_best_effort(ControlVersionBump::accounts())
-                        .await;
-                    let unsealed = if let Some(c) = &self.secrets_cipher {
-                        c.unseal_account_record(&updated)?
-                    } else {
-                        updated
+                Ok(out) => {
+                    let new_bal = match out.attributes() {
+                        Some(attrs) => parse_u64_attr(attrs, "prepaid_microcents"),
+                        None => self
+                            .load_balance_item(account_id, true)
+                            .await?
+                            .unwrap_or(0),
                     };
-                    return Ok(Some(unsealed));
+                    return Ok(Some(new_bal));
                 }
-                Err(e) if is_conditional_check_failed(&e) && attempt + 1 < MAX_CAS_RETRIES => {
-                    cas_backoff_sleep(attempt).await;
-                    continue;
+                Err(e) if is_conditional_check_failed(&e) => {
+                    if let Some(cur_bal) = self.load_balance_item(account_id, true).await? {
+                        if cur_bal < debit_microcents {
+                            anyhow::bail!("insufficient organisation prepaid overage credits");
+                        }
+                        // A concurrent top-up replenished the balance between UpdateItem and GetItem.
+                        if attempt + 1 < MAX_CAS_RETRIES {
+                            cas_backoff_sleep(attempt).await;
+                            continue;
+                        }
+                    } else {
+                        // First debit for a legacy pre-migration account: read `ACCOUNT#` once
+                        // and lazily seed `BALANCE#<account_id>` with `attribute_not_exists(pk)`.
+                        let Some(acc) = self
+                            .load_json_item_consistent::<AccountRecord>(
+                                &format!("ACCOUNT#{account_id}"),
+                                "ACCOUNT",
+                            )
+                            .await?
+                        else {
+                            return Ok(None);
+                        };
+                        let seeded_by_us = self
+                            .seed_balance_if_absent(account_id, acc.prepaid_microcents)
+                            .await?;
+                        if seeded_by_us && acc.prepaid_microcents < debit_microcents {
+                            anyhow::bail!("insufficient organisation prepaid overage credits");
+                        }
+                        if attempt + 1 < MAX_CAS_RETRIES {
+                            continue;
+                        }
+                    }
                 }
                 Err(e) => return Err(e).context("debit_account_overage_atomic failed"),
             }
@@ -1629,6 +1735,14 @@ impl ControlPlaneStore {
     }
 
     /// Generic optimistic CAS mutation on `ACCOUNT#<account_id>` with 12 retries + jittered backoff.
+    ///
+    /// Overlays live `BALANCE#<account_id>.prepaid_microcents` before running `mutate`.
+    /// - When `mutate` does NOT change `prepaid_microcents` (e.g. slot assignment, webhooks,
+    ///   fallback policy): writes ONLY `ACCOUNT#<account_id>` and never touches or clobbers
+    ///   `BALANCE#<account_id>`.
+    /// - When `mutate` explicitly changes `prepaid_microcents`: atomically applies the signed
+    ///   delta to `BALANCE#<account_id>` inside `TransactWriteItems` so concurrent overage
+    ///   debits are never clobbered.
     pub async fn update_account_cas<F>(
         &self,
         account_id: &str,
@@ -1657,27 +1771,147 @@ impl ControlPlaneStore {
                 return Ok(None);
             };
             let expected_json = expected_json.clone();
+            let existing_bal = self.load_balance_item(account_id, true).await?;
             let mut updated = self.deserialize_account(&expected_json)?;
+            let before_bal = existing_bal.unwrap_or(updated.prepaid_microcents);
+            updated.prepaid_microcents = before_bal;
             mutate(&mut updated)?;
+            let after_bal = updated.prepaid_microcents;
             let new_json = self.serialize_account(&updated)?;
-            let res = self
+
+            if after_bal == before_bal {
+                let res = self
+                    .client
+                    .put_item()
+                    .table_name(&self.table_name)
+                    .item("pk", AttributeValue::S(pk.clone()))
+                    .item("sk", AttributeValue::S("ACCOUNT".to_string()))
+                    .item("record_json", AttributeValue::S(new_json))
+                    .condition_expression("attribute_exists(pk) AND record_json = :expected_json")
+                    .expression_attribute_values(
+                        ":expected_json",
+                        AttributeValue::S(expected_json),
+                    )
+                    .send()
+                    .await;
+                match res {
+                    Ok(_) => {
+                        self.bump_control_version_best_effort(ControlVersionBump::accounts())
+                            .await;
+                        if let Some(live) = self.load_balance_item(account_id, true).await? {
+                            updated.prepaid_microcents = live;
+                        }
+                        return Ok(Some(updated));
+                    }
+                    Err(e) if is_conditional_check_failed(&e) && attempt + 1 < MAX_CAS_RETRIES => {
+                        cas_backoff_sleep(attempt).await;
+                        continue;
+                    }
+                    Err(e) => return Err(e).context("update_account_cas failed"),
+                }
+            }
+
+            let now_s = now_epoch_s();
+            let mut acc_item = HashMap::new();
+            acc_item.insert("pk".into(), AttributeValue::S(pk.clone()));
+            acc_item.insert("sk".into(), AttributeValue::S("ACCOUNT".to_string()));
+            acc_item.insert("record_json".into(), AttributeValue::S(new_json));
+
+            let bal_tx_item = match existing_bal {
+                None => TransactWriteItem::builder()
+                    .put(
+                        Put::builder()
+                            .table_name(&self.table_name)
+                            .set_item(Some(Self::build_balance_put_item(
+                                account_id, after_bal, now_s,
+                            )))
+                            .condition_expression("attribute_not_exists(pk)")
+                            .build()?,
+                    )
+                    .build(),
+                Some(_) if after_bal > before_bal => {
+                    let delta = after_bal - before_bal;
+                    TransactWriteItem::builder()
+                        .update(
+                            Update::builder()
+                                .table_name(&self.table_name)
+                                .key("pk", AttributeValue::S(Self::balance_pk(account_id)))
+                                .key("sk", AttributeValue::S(BALANCE_SK.to_string()))
+                                .update_expression(
+                                    "SET prepaid_microcents = prepaid_microcents + :delta, updated_at_epoch_s = :now",
+                                )
+                                .condition_expression("attribute_exists(pk)")
+                                .expression_attribute_values(
+                                    ":delta",
+                                    AttributeValue::N(delta.to_string()),
+                                )
+                                .expression_attribute_values(
+                                    ":now",
+                                    AttributeValue::N(now_s.to_string()),
+                                )
+                                .build()?,
+                        )
+                        .build()
+                }
+                Some(_) => {
+                    let amt = before_bal - after_bal;
+                    TransactWriteItem::builder()
+                        .update(
+                            Update::builder()
+                                .table_name(&self.table_name)
+                                .key("pk", AttributeValue::S(Self::balance_pk(account_id)))
+                                .key("sk", AttributeValue::S(BALANCE_SK.to_string()))
+                                .update_expression(
+                                    "SET prepaid_microcents = prepaid_microcents - :amt, updated_at_epoch_s = :now",
+                                )
+                                .condition_expression(
+                                    "attribute_exists(pk) AND prepaid_microcents >= :amt",
+                                )
+                                .expression_attribute_values(
+                                    ":amt",
+                                    AttributeValue::N(amt.to_string()),
+                                )
+                                .expression_attribute_values(
+                                    ":now",
+                                    AttributeValue::N(now_s.to_string()),
+                                )
+                                .build()?,
+                        )
+                        .build()
+                }
+            };
+
+            let tx_items = vec![
+                TransactWriteItem::builder()
+                    .put(
+                        Put::builder()
+                            .table_name(&self.table_name)
+                            .set_item(Some(acc_item))
+                            .condition_expression(
+                                "attribute_exists(pk) AND record_json = :expected_json",
+                            )
+                            .expression_attribute_values(
+                                ":expected_json",
+                                AttributeValue::S(expected_json),
+                            )
+                            .build()?,
+                    )
+                    .build(),
+                bal_tx_item,
+            ];
+            match self
                 .client
-                .put_item()
-                .table_name(&self.table_name)
-                .item("pk", AttributeValue::S(pk.clone()))
-                .item("sk", AttributeValue::S("ACCOUNT".to_string()))
-                .item("record_json", AttributeValue::S(new_json))
-                .condition_expression("attribute_exists(pk) AND record_json = :expected_json")
-                .expression_attribute_values(
-                    ":expected_json",
-                    AttributeValue::S(expected_json),
-                )
+                .transact_write_items()
+                .set_transact_items(Some(tx_items))
                 .send()
-                .await;
-            match res {
+                .await
+            {
                 Ok(_) => {
                     self.bump_control_version_best_effort(ControlVersionBump::accounts())
                         .await;
+                    if let Some(live) = self.load_balance_item(account_id, true).await? {
+                        updated.prepaid_microcents = live;
+                    }
                     return Ok(Some(updated));
                 }
                 Err(e) if is_conditional_check_failed(&e) && attempt + 1 < MAX_CAS_RETRIES => {
@@ -1782,6 +2016,9 @@ impl ControlPlaneStore {
             };
             let expected_json = expected_json.clone();
             let mut updated_acc: AccountRecord = serde_json::from_str(&expected_json)?;
+            if let Some(live_bal) = self.load_balance_item(account_id, true).await? {
+                updated_acc.prepaid_microcents = live_bal;
+            }
             let mut tenant_to_save = tenant.clone();
             if !updated_acc
                 .owned_tenants
@@ -1895,11 +2132,14 @@ impl ControlPlaneStore {
                         ..ControlVersionBump::default()
                     })
                     .await;
-                    let unsealed = if let Some(c) = &self.secrets_cipher {
+                    let mut unsealed = if let Some(c) = &self.secrets_cipher {
                         c.unseal_account_record(&updated_acc)?
                     } else {
                         updated_acc
                     };
+                    if let Some(live_bal) = self.load_balance_item(account_id, true).await? {
+                        unsealed.prepaid_microcents = live_bal;
+                    }
                     return Ok((unsealed, tenant_to_save));
                 }
                 Err(sdk_err) if is_conditional_check_failed(&sdk_err) => {
@@ -2080,6 +2320,9 @@ impl ControlPlaneStore {
                 .cloned();
             let acc_to_write = if let Some(ref exp_json) = expected_acc_json {
                 let mut cur: AccountRecord = serde_json::from_str(exp_json)?;
+                if let Some(live_bal) = self.load_balance_item(&account.account_id, true).await? {
+                    cur.prepaid_microcents = live_bal;
+                }
                 let now_s = now_epoch_s();
                 let mut net_new = 0u32;
                 for tid in tenants_to_delete {
@@ -2346,11 +2589,14 @@ impl ControlPlaneStore {
                 Ok(_) => {
                     self.bump_control_version_best_effort(ControlVersionBump::accounts())
                         .await;
-                    let unsealed = if let Some(c) = &self.secrets_cipher {
+                    let mut unsealed = if let Some(c) = &self.secrets_cipher {
                         c.unseal_account_record(&updated)?
                     } else {
                         updated
                     };
+                    if let Some(live_bal) = self.load_balance_item(account_id, true).await? {
+                        unsealed.prepaid_microcents = live_bal;
+                    }
                     return Ok(Some(unsealed));
                 }
                 Err(e) if is_conditional_check_failed(&e) && attempt + 1 < MAX_CAS_RETRIES => {
@@ -2418,6 +2664,9 @@ impl ControlPlaneStore {
                 Ok(_) => {
                     self.bump_control_version_best_effort(ControlVersionBump::accounts())
                         .await;
+                    if let Some(live_bal) = self.load_balance_item(account_id, true).await? {
+                        updated.prepaid_microcents = live_bal;
+                    }
                     return Ok(Some(updated));
                 }
                 Err(e) if is_conditional_check_failed(&e) && attempt + 1 < MAX_CAS_RETRIES => {
@@ -2673,31 +2922,85 @@ impl ControlPlaneStore {
         anyhow::bail!("delete_tenant_atomic exceeded CAS retries")
     }
 
-    /// Conditionally inserts a brand-new `AccountRecord` (`attribute_not_exists(pk)`) (`SOLID-005`).
+    /// Conditionally inserts a brand-new `AccountRecord` (`attribute_not_exists(pk)`) (`SOLID-005`)
+    /// together with its initial tiny `BALANCE#<account_id>` item in a single transaction so even
+    /// the very first overage debit takes the 0-RCU / 2-WCU fast path.
     pub async fn create_account_unique(&self, rec: &AccountRecord) -> Result<bool> {
         let json = self.serialize_account(rec)?;
-        let res = self
+        let now_s = now_epoch_s();
+        let mut acc_item = HashMap::new();
+        acc_item.insert(
+            "pk".into(),
+            AttributeValue::S(format!("ACCOUNT#{}", rec.account_id)),
+        );
+        acc_item.insert("sk".into(), AttributeValue::S("ACCOUNT".to_string()));
+        acc_item.insert("record_json".into(), AttributeValue::S(json));
+
+        let bal_item = Self::build_balance_put_item(&rec.account_id, rec.prepaid_microcents, now_s);
+        let tx_items = vec![
+            TransactWriteItem::builder()
+                .put(
+                    Put::builder()
+                        .table_name(&self.table_name)
+                        .set_item(Some(acc_item))
+                        .condition_expression("attribute_not_exists(pk)")
+                        .build()?,
+                )
+                .build(),
+            TransactWriteItem::builder()
+                .put(
+                    Put::builder()
+                        .table_name(&self.table_name)
+                        .set_item(Some(bal_item))
+                        .condition_expression("attribute_not_exists(pk)")
+                        .build()?,
+                )
+                .build(),
+        ];
+        match self
             .client
-            .put_item()
-            .table_name(&self.table_name)
-            .item("pk", AttributeValue::S(format!("ACCOUNT#{}", rec.account_id)))
-            .item("sk", AttributeValue::S("ACCOUNT".to_string()))
-            .item("record_json", AttributeValue::S(json))
-            .condition_expression("attribute_not_exists(pk)")
+            .transact_write_items()
+            .set_transact_items(Some(tx_items))
             .send()
-            .await;
-        match res {
+            .await
+        {
             Ok(_) => {
                 self.bump_control_version_best_effort(ControlVersionBump::accounts())
                     .await;
                 Ok(true)
             }
-            Err(e) if is_conditional_check_failed(&e) => Ok(false),
-            Err(e) => Err(e).context("control-plane create_account_unique failed"),
+            Err(sdk_err) => {
+                if let Some(
+                    aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::TransactionCanceledException(tce),
+                ) = sdk_err.as_service_error()
+                {
+                    if tce
+                        .cancellation_reasons()
+                        .iter()
+                        .any(|r| r.code() == Some("ConditionalCheckFailed"))
+                    {
+                        return Ok(false);
+                    }
+                }
+                Err(sdk_err).context("control-plane create_account_unique failed")
+            }
         }
     }
 
+    /// Persists an `AccountRecord` snapshot and keeps `BALANCE#<account_id>` synchronized without
+    /// clobbering concurrent overage debits when `prepaid_microcents` was not explicitly changed.
     pub async fn save_account(&self, rec: &AccountRecord) -> Result<()> {
+        let existing_bal = self.load_balance_item(&rec.account_id, true).await?;
+        let old_acc_prepaid = if matches!(existing_bal, Some(cur) if cur != rec.prepaid_microcents) {
+            self.load_json_item_consistent::<AccountRecord>(
+                &format!("ACCOUNT#{}", rec.account_id),
+                "ACCOUNT",
+            )
+            .await?
+            .map(|a| a.prepaid_microcents)
+        } else {
+            None
+        };
         let json = self.serialize_account(rec)?;
         self.client
             .put_item()
@@ -2708,12 +3011,47 @@ impl ControlPlaneStore {
             .send()
             .await
             .context("control-plane save_account failed")?;
+        match existing_bal {
+            None => {
+                let _ = self
+                    .seed_balance_if_absent(&rec.account_id, rec.prepaid_microcents)
+                    .await?;
+            }
+            Some(cur) if cur == rec.prepaid_microcents => {
+                // Balance unchanged — do not touch `BALANCE#<account_id>`.
+            }
+            Some(_) => {
+                // Only update `BALANCE#<account_id>` when `rec.prepaid_microcents` explicitly
+                // differs from BOTH the live balance AND the prior `ACCOUNT#` snapshot (avoiding
+                // clobbering concurrent debits from a stale `AccountRecord` snapshot).
+                if old_acc_prepaid != Some(rec.prepaid_microcents) {
+                    let now_s = now_epoch_s();
+                    self.client
+                        .update_item()
+                        .table_name(&self.table_name)
+                        .key("pk", AttributeValue::S(Self::balance_pk(&rec.account_id)))
+                        .key("sk", AttributeValue::S(BALANCE_SK.to_string()))
+                        .update_expression(
+                            "SET prepaid_microcents = :val, updated_at_epoch_s = :now",
+                        )
+                        .expression_attribute_values(
+                            ":val",
+                            AttributeValue::N(rec.prepaid_microcents.to_string()),
+                        )
+                        .expression_attribute_values(":now", AttributeValue::N(now_s.to_string()))
+                        .send()
+                        .await
+                        .context("control-plane save_account sync BALANCE# failed")?;
+                }
+            }
+        }
         self.bump_control_version_best_effort(ControlVersionBump::accounts())
             .await;
         Ok(())
     }
 
-    /// O(1) direct `GetItem` lookup for an organisation `AccountRecord`.
+    /// O(1) direct `GetItem` lookup for an organisation `AccountRecord`, overlaying the live
+    /// `BALANCE#<account_id>.prepaid_microcents` when present.
     pub async fn load_account(&self, account_id: &str) -> Result<Option<AccountRecord>> {
         let Some(rec) = self
             .load_json_item::<AccountRecord>(&format!("ACCOUNT#{account_id}"), "ACCOUNT")
@@ -2721,14 +3059,19 @@ impl ControlPlaneStore {
         else {
             return Ok(None);
         };
-        if let Some(c) = &self.secrets_cipher {
-            Ok(Some(c.unseal_account_record(&rec)?))
+        let mut unsealed = if let Some(c) = &self.secrets_cipher {
+            c.unseal_account_record(&rec)?
         } else {
-            Ok(Some(rec))
+            rec
+        };
+        if let Some(live_bal) = self.load_balance_item(account_id, false).await? {
+            unsealed.prepaid_microcents = live_bal;
         }
+        Ok(Some(unsealed))
     }
 
-    /// Strongly consistent O(1) `GetItem` lookup for an organisation `AccountRecord` (`SOLID-003`).
+    /// Strongly consistent O(1) `GetItem` lookup for an organisation `AccountRecord` (`SOLID-003`),
+    /// overlaying the strongly consistent `BALANCE#<account_id>.prepaid_microcents` when present.
     pub async fn load_account_consistent(&self, account_id: &str) -> Result<Option<AccountRecord>> {
         let Some(rec) = self
             .load_json_item_consistent::<AccountRecord>(&format!("ACCOUNT#{account_id}"), "ACCOUNT")
@@ -2736,11 +3079,15 @@ impl ControlPlaneStore {
         else {
             return Ok(None);
         };
-        if let Some(c) = &self.secrets_cipher {
-            Ok(Some(c.unseal_account_record(&rec)?))
+        let mut unsealed = if let Some(c) = &self.secrets_cipher {
+            c.unseal_account_record(&rec)?
         } else {
-            Ok(Some(rec))
+            rec
+        };
+        if let Some(live_bal) = self.load_balance_item(account_id, true).await? {
+            unsealed.prepaid_microcents = live_bal;
         }
+        Ok(Some(unsealed))
     }
 
     pub async fn save_user(&self, user: &OrgUser) -> Result<()> {
@@ -3034,7 +3381,7 @@ impl ControlPlaneStore {
         stripe_customer_id: Option<&str>,
         ttl_epoch_s: u64,
     ) -> Result<StripeApplyOutcome> {
-        const MAX_CAS_RETRIES: usize = 6;
+        const MAX_CAS_RETRIES: usize = 12;
         let acc_pk = format!("ACCOUNT#{account_id}");
         let evt_pk = format!("STRIPE_EVENT#{event_id}");
 
@@ -3058,16 +3405,16 @@ impl ControlPlaneStore {
                 return Ok(StripeApplyOutcome::AccountNotFound);
             };
             let expected_json = expected_json.clone();
+            let existing_bal = self.load_balance_item(account_id, true).await?;
             let mut updated: AccountRecord = serde_json::from_str(&expected_json)
                 .with_context(|| format!("invalid AccountRecord JSON for {account_id}"))?;
 
+            let effective_before = existing_bal.unwrap_or(updated.prepaid_microcents);
+            let effective_after = effective_before.saturating_add(add_microcents);
+            updated.prepaid_microcents = effective_after;
             if add_app_slots > 0 {
                 updated.paid_app_slots = updated.paid_app_slots.saturating_add(add_app_slots);
                 updated.billing_mode = BillingMode::BaseApps;
-            }
-            if add_microcents > 0 {
-                updated.prepaid_microcents =
-                    updated.prepaid_microcents.saturating_add(add_microcents);
             }
             if let Some(cid) = stripe_customer_id {
                 updated.stripe_customer_id = Some(cid.to_string());
@@ -3076,7 +3423,10 @@ impl ControlPlaneStore {
 
             // 2. Single atomic `TransactWriteItems`:
             //    Item 0: Put STRIPE_EVENT#<id> if not exists (exactly-once dedup).
-            //    Item 1: Put ACCOUNT#<id> conditioned on exact prior `record_json` (CAS prevents lost updates!).
+            //    Item 1: Put ACCOUNT#<id> conditioned on exact prior `record_json`.
+            //    Item 2 (when `add_microcents > 0`): atomic `+ :delta` Update on `BALANCE#<id>`
+            //            if already migrated (never clobbering concurrent debits!), OR conditional
+            //            `Put` seeding `BALANCE#<id>` with `attribute_not_exists(pk)`.
             let mut evt_item = HashMap::new();
             evt_item.insert("pk".into(), AttributeValue::S(evt_pk.clone()));
             evt_item.insert("sk".into(), AttributeValue::S("EVENT".to_string()));
@@ -3114,6 +3464,46 @@ impl ControlPlaneStore {
                     )
                     .build(),
             ];
+            if add_microcents > 0 {
+                let now_s = now_epoch_s();
+                let bal_tx_item = match existing_bal {
+                    Some(_) => TransactWriteItem::builder()
+                        .update(
+                            Update::builder()
+                                .table_name(&self.table_name)
+                                .key("pk", AttributeValue::S(Self::balance_pk(account_id)))
+                                .key("sk", AttributeValue::S(BALANCE_SK.to_string()))
+                                .update_expression(
+                                    "SET prepaid_microcents = prepaid_microcents + :delta, updated_at_epoch_s = :now",
+                                )
+                                .condition_expression("attribute_exists(pk)")
+                                .expression_attribute_values(
+                                    ":delta",
+                                    AttributeValue::N(add_microcents.to_string()),
+                                )
+                                .expression_attribute_values(
+                                    ":now",
+                                    AttributeValue::N(now_s.to_string()),
+                                )
+                                .build()?,
+                        )
+                        .build(),
+                    None => TransactWriteItem::builder()
+                        .put(
+                            Put::builder()
+                                .table_name(&self.table_name)
+                                .set_item(Some(Self::build_balance_put_item(
+                                    account_id,
+                                    effective_after,
+                                    now_s,
+                                )))
+                                .condition_expression("attribute_not_exists(pk)")
+                                .build()?,
+                        )
+                        .build(),
+                };
+                tx_items.push(bal_tx_item);
+            }
 
             // Reactivate any previously suspended owned tenants now covered by paid slots or PAYG credits.
             let covered_count = if updated.prepaid_microcents >= MICROCENTS_PER_USD {
@@ -3195,11 +3585,14 @@ impl ControlPlaneStore {
                         ..ControlVersionBump::default()
                     })
                     .await;
-                    let unsealed = if let Some(c) = &self.secrets_cipher {
+                    let mut unsealed = if let Some(c) = &self.secrets_cipher {
                         c.unseal_account_record(&updated)?
                     } else {
                         updated
                     };
+                    if let Some(live_bal) = self.load_balance_item(account_id, true).await? {
+                        unsealed.prepaid_microcents = live_bal;
+                    }
                     return Ok(StripeApplyOutcome::Applied(unsealed));
                 }
                 Err(sdk_err) => {
@@ -3221,6 +3614,7 @@ impl ControlPlaneStore {
                             .skip(1)
                             .any(|r| r.code() == Some("ConditionalCheckFailed"));
                         if other_cas_failed && attempt + 1 < MAX_CAS_RETRIES {
+                            cas_backoff_sleep(attempt).await;
                             continue;
                         }
                     }
@@ -3283,6 +3677,9 @@ impl ControlPlaneStore {
             };
             let expected_json = expected_json.clone();
             let mut updated: AccountRecord = serde_json::from_str(&expected_json)?;
+            if let Some(live_bal) = self.load_balance_item(account_id, true).await? {
+                updated.prepaid_microcents = live_bal;
+            }
             let mut matched_sub = false;
             if let Some(sub_id) = stripe_subscription_id.filter(|s| !s.is_empty()) {
                 for slot in &mut updated.package_slots {
@@ -3433,11 +3830,14 @@ impl ControlPlaneStore {
                         ..ControlVersionBump::default()
                     })
                     .await;
-                    let unsealed = if let Some(c) = &self.secrets_cipher {
+                    let mut unsealed = if let Some(c) = &self.secrets_cipher {
                         c.unseal_account_record(&updated)?
                     } else {
                         updated
                     };
+                    if let Some(live_bal) = self.load_balance_item(account_id, true).await? {
+                        unsealed.prepaid_microcents = live_bal;
+                    }
                     return Ok(StripeApplyOutcome::Applied(unsealed));
                 }
                 Err(sdk_err) => {
@@ -3470,7 +3870,9 @@ impl ControlPlaneStore {
         anyhow::bail!("revoke_stripe_slots_atomic exceeded CAS retries for {account_id}")
     }
 
-    /// Atomically claims a Stripe refund webhook event ID and debits `prepaid_microcents` (`SOLID-007`).
+    /// Atomically claims a Stripe refund webhook event ID and debits `prepaid_microcents` (`SOLID-007`)
+    /// on both `ACCOUNT#<account_id>` and the authoritative `BALANCE#<account_id>` item with
+    /// race-safe conditional saturating subtraction (never clobbering concurrent debits or top-ups).
     pub async fn apply_stripe_refund_atomic(
         &self,
         event_id: &str,
@@ -3478,7 +3880,7 @@ impl ControlPlaneStore {
         refund_microcents: u64,
         ttl_epoch_s: u64,
     ) -> Result<StripeApplyOutcome> {
-        const MAX_CAS_RETRIES: usize = 6;
+        const MAX_CAS_RETRIES: usize = 12;
         let acc_pk = format!("ACCOUNT#{account_id}");
         let evt_pk = format!("STRIPE_EVENT#{event_id}");
         for attempt in 0..MAX_CAS_RETRIES {
@@ -3498,9 +3900,11 @@ impl ControlPlaneStore {
                 return Ok(StripeApplyOutcome::AccountNotFound);
             };
             let expected_json = expected_json.clone();
+            let existing_bal = self.load_balance_item(account_id, true).await?;
             let mut updated: AccountRecord = serde_json::from_str(&expected_json)?;
-            updated.prepaid_microcents =
-                updated.prepaid_microcents.saturating_sub(refund_microcents);
+            let effective_before = existing_bal.unwrap_or(updated.prepaid_microcents);
+            let effective_after = effective_before.saturating_sub(refund_microcents);
+            updated.prepaid_microcents = effective_after;
             let new_json = serde_json::to_string(&updated)?;
             let mut evt_item = HashMap::new();
             evt_item.insert("pk".into(), AttributeValue::S(evt_pk.clone()));
@@ -3511,7 +3915,7 @@ impl ControlPlaneStore {
             acc_item.insert("pk".into(), AttributeValue::S(acc_pk.clone()));
             acc_item.insert("sk".into(), AttributeValue::S("ACCOUNT".to_string()));
             acc_item.insert("record_json".into(), AttributeValue::S(new_json));
-            let tx_items = vec![
+            let mut tx_items = vec![
                 TransactWriteItem::builder()
                     .put(
                         Put::builder()
@@ -3537,6 +3941,72 @@ impl ControlPlaneStore {
                     )
                     .build(),
             ];
+            if refund_microcents > 0 {
+                let now_s = now_epoch_s();
+                let bal_tx_item = match existing_bal {
+                    None => TransactWriteItem::builder()
+                        .put(
+                            Put::builder()
+                                .table_name(&self.table_name)
+                                .set_item(Some(Self::build_balance_put_item(
+                                    account_id,
+                                    effective_after,
+                                    now_s,
+                                )))
+                                .condition_expression("attribute_not_exists(pk)")
+                                .build()?,
+                        )
+                        .build(),
+                    Some(cur) if cur >= refund_microcents => TransactWriteItem::builder()
+                        .update(
+                            Update::builder()
+                                .table_name(&self.table_name)
+                                .key("pk", AttributeValue::S(Self::balance_pk(account_id)))
+                                .key("sk", AttributeValue::S(BALANCE_SK.to_string()))
+                                .update_expression(
+                                    "SET prepaid_microcents = prepaid_microcents - :amt, updated_at_epoch_s = :now",
+                                )
+                                .condition_expression(
+                                    "attribute_exists(pk) AND prepaid_microcents >= :amt",
+                                )
+                                .expression_attribute_values(
+                                    ":amt",
+                                    AttributeValue::N(refund_microcents.to_string()),
+                                )
+                                .expression_attribute_values(
+                                    ":now",
+                                    AttributeValue::N(now_s.to_string()),
+                                )
+                                .build()?,
+                        )
+                        .build(),
+                    Some(_) => TransactWriteItem::builder()
+                        .update(
+                            Update::builder()
+                                .table_name(&self.table_name)
+                                .key("pk", AttributeValue::S(Self::balance_pk(account_id)))
+                                .key("sk", AttributeValue::S(BALANCE_SK.to_string()))
+                                .update_expression(
+                                    "SET prepaid_microcents = :zero, updated_at_epoch_s = :now",
+                                )
+                                .condition_expression(
+                                    "attribute_exists(pk) AND prepaid_microcents <= :amt",
+                                )
+                                .expression_attribute_values(":zero", AttributeValue::N("0".into()))
+                                .expression_attribute_values(
+                                    ":amt",
+                                    AttributeValue::N(refund_microcents.to_string()),
+                                )
+                                .expression_attribute_values(
+                                    ":now",
+                                    AttributeValue::N(now_s.to_string()),
+                                )
+                                .build()?,
+                        )
+                        .build(),
+                };
+                tx_items.push(bal_tx_item);
+            }
             match self
                 .client
                 .transact_write_items()
@@ -3547,11 +4017,14 @@ impl ControlPlaneStore {
                 Ok(_) => {
                     self.bump_control_version_best_effort(ControlVersionBump::accounts())
                         .await;
-                    let unsealed = if let Some(c) = &self.secrets_cipher {
+                    let mut unsealed = if let Some(c) = &self.secrets_cipher {
                         c.unseal_account_record(&updated)?
                     } else {
                         updated
                     };
+                    if let Some(live_bal) = self.load_balance_item(account_id, true).await? {
+                        unsealed.prepaid_microcents = live_bal;
+                    }
                     return Ok(StripeApplyOutcome::Applied(unsealed));
                 }
                 Err(sdk_err) => {
@@ -3569,12 +4042,12 @@ impl ControlPlaneStore {
                             return Ok(StripeApplyOutcome::Duplicate);
                         }
                         if reasons
-                            .get(1)
-                            .and_then(|r| r.code())
-                            .map(|c| c == "ConditionalCheckFailed")
-                            .unwrap_or(false)
+                            .iter()
+                            .skip(1)
+                            .any(|r| r.code() == Some("ConditionalCheckFailed"))
                             && attempt + 1 < MAX_CAS_RETRIES
                         {
+                            cas_backoff_sleep(attempt).await;
                             continue;
                         }
                     }
@@ -3767,11 +4240,14 @@ impl ControlPlaneStore {
                         ..ControlVersionBump::default()
                     })
                     .await;
-                    let unsealed = if let Some(c) = &self.secrets_cipher {
+                    let mut unsealed = if let Some(c) = &self.secrets_cipher {
                         c.unseal_account_record(&updated)?
                     } else {
                         updated
                     };
+                    if let Some(live_bal) = self.load_balance_item(account_id, true).await? {
+                        unsealed.prepaid_microcents = live_bal;
+                    }
                     return Ok(StripeApplyOutcome::Applied(unsealed));
                 }
                 Err(sdk_err) => {
@@ -3915,11 +4391,14 @@ impl ControlPlaneStore {
                 Ok(_) => {
                     self.bump_control_version_best_effort(ControlVersionBump::accounts())
                         .await;
-                    let unsealed = if let Some(c) = &self.secrets_cipher {
+                    let mut unsealed = if let Some(c) = &self.secrets_cipher {
                         c.unseal_account_record(&updated)?
                     } else {
                         updated
                     };
+                    if let Some(live_bal) = self.load_balance_item(account_id, true).await? {
+                        unsealed.prepaid_microcents = live_bal;
+                    }
                     return Ok(StripeApplyOutcome::Applied(unsealed));
                 }
                 Err(sdk_err) => {
@@ -4358,6 +4837,35 @@ impl ControlPlaneStore {
         Ok(())
     }
 
+    /// Conditionally stores a JSON item with TTL only if `pk` does not already exist
+    /// (`attribute_not_exists(pk)`). Returns `Ok(true)` if inserted or `Ok(false)` if already present.
+    pub async fn save_json_item_if_absent_with_ttl<T: serde::Serialize>(
+        &self,
+        pk: &str,
+        sk: &str,
+        val: &T,
+        ttl_epoch_s: u64,
+    ) -> Result<bool> {
+        let res = self
+            .client
+            .put_item()
+            .table_name(&self.table_name)
+            .item("pk", AttributeValue::S(pk.to_string()))
+            .item("sk", AttributeValue::S(sk.to_string()))
+            .item("record_json", AttributeValue::S(serde_json::to_string(val)?))
+            .item("ttl_epoch_s", AttributeValue::N(ttl_epoch_s.to_string()))
+            .condition_expression("attribute_not_exists(pk)")
+            .send()
+            .await;
+        match res {
+            Ok(_) => Ok(true),
+            Err(e) if is_conditional_check_failed(&e) => Ok(false),
+            Err(e) => Err(e).with_context(|| {
+                format!("control-plane save_json_item_if_absent_with_ttl {pk}/{sk} failed")
+            }),
+        }
+    }
+
     /// Atomically deletes and returns a single-use item via DynamoDB conditional `DeleteItem`
     /// (`attribute_exists(pk)`, `ReturnValue::AllOld`). Guarantees single-use across all ECS
     /// replicas for OAuth authorization codes (`SOLID-002`) and WebAuthn challenges (`SOLID-012`).
@@ -4537,11 +5045,13 @@ impl ControlPlaneStore {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_hydrated_account_row(
         &self,
         row: &HashMap<String, AttributeValue>,
         now: u64,
         accounts: &mut HashMap<String, AccountRecord>,
+        balances: &mut HashMap<String, u64>,
         users: &mut HashMap<String, OrgUser>,
         invites: &mut HashMap<String, PasskeyInvite>,
         credentials: &mut HashMap<String, PasskeyCredential>,
@@ -4549,6 +5059,16 @@ impl ControlPlaneStore {
         mcp_tokens: &mut HashMap<String, McpTokenRecord>,
     ) {
         let sk = row.get("sk").and_then(|v| v.as_s().ok()).map(|s| s.as_str());
+        if sk == Some(BALANCE_SK) {
+            if let Some(acc_id) = row
+                .get("pk")
+                .and_then(|v| v.as_s().ok())
+                .and_then(|pk| pk.strip_prefix("BALANCE#"))
+            {
+                balances.insert(acc_id.to_string(), parse_u64_attr(row, "prepaid_microcents"));
+            }
+            return;
+        }
         let Some(Ok(json)) = row.get("record_json").map(|v| v.as_s()) else {
             return;
         };
@@ -4591,14 +5111,15 @@ impl ControlPlaneStore {
         }
     }
 
-    /// Loads all Organisations, Users, Invites, Passkey Credentials, Sessions, and MCP tokens
-    /// via targeted eventually-consistent `sk-pk-index` GSI queries (falling back to a single
-    /// eventually-consistent filtered `Scan` if `sk-pk-index` is unavailable) and performs
-    /// **atomic snapshot reconciliation** (`SOLID-003`) so deleted `CRED#`, `SESSION#`,
-    /// `MCPTOKEN#`, `USER#`, `INVITE#`, and `ACCOUNT#` rows are evicted from memory.
+    /// Loads all Organisations, Balances, Users, Invites, Passkey Credentials, Sessions, and MCP
+    /// tokens via targeted eventually-consistent `sk-pk-index` GSI queries (falling back to a single
+    /// eventually-consistent filtered `Scan` if `sk-pk-index` is unavailable), overlays every
+    /// authoritative `BALANCE#<account_id>.prepaid_microcents` onto its `AccountRecord`, and
+    /// performs **atomic snapshot reconciliation** (`SOLID-003`) so deleted rows are evicted from RAM.
     pub async fn hydrate_account_store(&self, store: &AccountStore) -> Result<()> {
-        const ACCOUNT_PARTITIONS: [(&str, &str); 6] = [
+        const ACCOUNT_PARTITIONS: [(&str, &str); 7] = [
             ("ACCOUNT", "ACCOUNT#"),
+            (BALANCE_SK, "BALANCE#"),
             ("USER", "USER#"),
             ("INVITE", "INVITE#"),
             ("CRED", "CRED#"),
@@ -4608,6 +5129,7 @@ impl ControlPlaneStore {
 
         let now = now_epoch_s();
         let mut accounts = HashMap::new();
+        let mut balances = HashMap::new();
         let mut users = HashMap::new();
         let mut invites = HashMap::new();
         let mut credentials = HashMap::new();
@@ -4631,12 +5153,18 @@ impl ControlPlaneStore {
                     row,
                     now,
                     &mut accounts,
+                    &mut balances,
                     &mut users,
                     &mut invites,
                     &mut credentials,
                     &mut sessions,
                     &mut mcp_tokens,
                 );
+            }
+            for (acc_id, bal) in balances {
+                if let Some(acc) = accounts.get_mut(&acc_id) {
+                    acc.prepaid_microcents = bal;
+                }
             }
             store.reconcile_snapshot(
                 accounts,
@@ -4657,8 +5185,9 @@ impl ControlPlaneStore {
                 .scan()
                 .table_name(&self.table_name)
                 .consistent_read(false)
-                .filter_expression("sk IN (:a, :u, :i, :c, :m, :s)")
+                .filter_expression("sk IN (:a, :b, :u, :i, :c, :m, :s)")
                 .expression_attribute_values(":a", AttributeValue::S("ACCOUNT".to_string()))
+                .expression_attribute_values(":b", AttributeValue::S(BALANCE_SK.to_string()))
                 .expression_attribute_values(":u", AttributeValue::S("USER".to_string()))
                 .expression_attribute_values(":i", AttributeValue::S("INVITE".to_string()))
                 .expression_attribute_values(":c", AttributeValue::S("CRED".to_string()))
@@ -4676,6 +5205,7 @@ impl ControlPlaneStore {
                     row,
                     now,
                     &mut accounts,
+                    &mut balances,
                     &mut users,
                     &mut invites,
                     &mut credentials,
@@ -4686,6 +5216,11 @@ impl ControlPlaneStore {
             match out.last_evaluated_key() {
                 Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
                 _ => break,
+            }
+        }
+        for (acc_id, bal) in balances {
+            if let Some(acc) = accounts.get_mut(&acc_id) {
+                acc.prepaid_microcents = bal;
             }
         }
         store.reconcile_snapshot(
@@ -4830,12 +5365,12 @@ impl OverageDebitor for ControlPlaneStore {
         &self,
         account_id: &str,
         debit_microcents: u64,
-    ) -> std::result::Result<AccountRecord, BillingError> {
+    ) -> std::result::Result<u64, BillingError> {
         match self
             .debit_account_overage_atomic(account_id, debit_microcents)
             .await
         {
-            Ok(Some(acc)) => Ok(acc),
+            Ok(Some(new_balance)) => Ok(new_balance),
             Ok(None) => Err(BillingError::PaymentRequired(format!(
                 "organisation '{account_id}' not found"
             ))),

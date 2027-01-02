@@ -8,6 +8,11 @@ Parameters:
   VpcId:
     Type: String
     Description: Target VPC ID for the ALB, ECS services, and security groups.
+  VpcCidr:
+    Type: String
+    AllowedPattern: '^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[1-2][0-9]|3[0-2])$'
+    ConstraintDescription: Must be a valid IPv4 CIDR block (e.g. 10.0.0.0/16).
+    Description: IPv4 CIDR block of the target VPC used for internal ALB-to-daemon egress and VPC DNS rules (no hardcoded CIDR).
   SubnetIds:
     Type: CommaDelimitedList
     Description: Comma-separated list of at least two public subnet IDs across availability zones for the internet-facing ALB.
@@ -35,19 +40,39 @@ Parameters:
   AdminApiToken:
     Type: String
     NoEcho: true
+    MinLength: 32
+    Description: Required 32+ character operator admin API token for internal solid-daemon control endpoints.
   EgressSharedSecret:
     Type: String
     NoEcho: true
+    MinLength: 32
+    Description: Required 32+ character internal shared secret authenticating solid-daemon <-> solid-egress (MUST be distinct from VnetSharedSecret).
   VnetSharedSecret:
     Type: String
     NoEcho: true
-    MinLength: 16
-    Description: Dedicated internal secret authenticating solid-daemon <-> solid-vnet (MUST be distinct from EgressSharedSecret).
+    MinLength: 32
+    Description: Dedicated 32+ character internal secret authenticating solid-daemon <-> solid-vnet (MUST be distinct from EgressSharedSecret).
   CwasmHmacSecret:
     Type: String
     NoEcho: true
     MinLength: 32
-    Description: Dedicated HMAC-SHA256 secret authenticating precompiled .cwasm cache entries (MUST be distinct from AdminApiToken).
+    Description: Dedicated 32+ character HMAC-SHA256 secret authenticating precompiled .cwasm cache entries (MUST be distinct from AdminApiToken).
+  ExternalTargetGroupArn:
+    Type: String
+    Default: ''
+    Description: Optional ARN of an existing external ALB target group (used only during migration or shared-ALB reconciliation; leave blank to provision a dedicated solid-hosted-alb and solid-hosted-daemon-tg).
+  ExternalAlbSecurityGroupId:
+    Type: String
+    Default: ''
+    Description: Security Group ID of the external ALB permitted to reach solid-daemon on TCP 8080 when ExternalTargetGroupArn is set.
+  ExternalAlbFullName:
+    Type: String
+    Default: ''
+    Description: Optional external ALB full name (<type>/<name>/<id>) for ALBRequestCountPerTarget scaling when ExternalTargetGroupArn is set.
+  ExternalTargetGroupFullName:
+    Type: String
+    Default: ''
+    Description: Optional external Target Group full name (targetgroup/<name>/<id>) for ALBRequestCountPerTarget scaling when ExternalTargetGroupArn is set.
   PublicAppDomain:
     Type: String
     Default: example.dev
@@ -147,6 +172,18 @@ Parameters:
 Conditions:
   HasAcmCert: !Not [!Equals [!Ref AcmCertificateArn, '']]
   HasAdminCidr: !Not [!Equals [!Ref AdminControlCidr, '']]
+  CreateDedicatedAlb: !Equals [!Ref ExternalTargetGroupArn, '']
+  UseExternalAlb: !Not [!Equals [!Ref ExternalTargetGroupArn, '']]
+  HasExternalAlbSg: !And
+    - !Condition UseExternalAlb
+    - !Not [!Equals [!Ref ExternalAlbSecurityGroupId, '']]
+  HasDedicatedAlbWithCert: !And [!Condition CreateDedicatedAlb, !Condition HasAcmCert]
+  HasDedicatedAlbAdminCidr: !And [!Condition CreateDedicatedAlb, !Condition HasAdminCidr]
+  HasAlbScalingLabel: !Or
+    - !Condition CreateDedicatedAlb
+    - !And
+        - !Not [!Equals [!Ref ExternalAlbFullName, '']]
+        - !Not [!Equals [!Ref ExternalTargetGroupFullName, '']]
 
 Resources:
   # ---------------------------------------------------------------------------
@@ -160,6 +197,8 @@ Resources:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
               SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
@@ -176,7 +215,25 @@ Resources:
             Status: Enabled
             ExpirationInDays: 7
 
-  # Dedicated S3 bucket for tenant stack volumes (separated from immutable .solid/.cwasm artifacts — SOLID-020).
+  SolidArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SolidArtifactsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt SolidArtifactsBucket.Arn
+              - !Sub '${SolidArtifactsBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  # Dedicated S3 bucket for tenant stack volumes (separated from immutable .solid/.cwasm artifacts — SOLID-020 / CLOUD-006).
   SolidStackVolumesBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -185,11 +242,31 @@ Resources:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
               SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
+
+  SolidStackVolumesBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SolidStackVolumesBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt SolidStackVolumesBucket.Arn
+              - !Sub '${SolidStackVolumesBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
 
   # ---------------------------------------------------------------------------
   # 1b. AWS Secrets Manager Secrets (SOLID-020: never pass secrets as plaintext ECS env vars)
@@ -353,10 +430,12 @@ Resources:
   # ---------------------------------------------------------------------------
   # 3. Least-Privilege IAM Roles & CloudWatch Log Groups
   # ---------------------------------------------------------------------------
-  SolidEcsExecutionRole:
+  # Dedicated stack-scoped ECS execution role strictly isolated to solid-hosted secrets
+  # (CLOUD-006: NEVER share an execution role with pixi or any other workload).
+  SolidHostedEcsExecRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: solid-hosted-ecs-exec-role
+      RoleName: !Sub '${AWS::StackName}-ecs-exec-role'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -485,10 +564,11 @@ Resources:
       RetentionInDays: 14
 
   # ---------------------------------------------------------------------------
-  # 4. Zero-Trust Security Groups
+  # 4. Zero-Trust Security Groups (parameterized VpcCidr — zero hardcoded CIDRs)
   # ---------------------------------------------------------------------------
   SolidAlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
+    Condition: CreateDedicatedAlb
     Properties:
       GroupName: solid-hosted-alb-sg
       GroupDescription: Allow HTTPS/HTTP ingress from Cloudflare edge ranges to solid-hosted ALB
@@ -531,11 +611,11 @@ Resources:
         - IpProtocol: tcp
           FromPort: 8080
           ToPort: 8080
-          CidrIp: 172.31.0.0/16
+          CidrIp: !Ref VpcCidr
 
   SolidAlbAdminIngress80:
     Type: AWS::EC2::SecurityGroupIngress
-    Condition: HasAdminCidr
+    Condition: HasDedicatedAlbAdminCidr
     Properties:
       GroupId: !Ref SolidAlbSecurityGroup
       IpProtocol: tcp
@@ -545,7 +625,7 @@ Resources:
 
   SolidAlbAdminIngress443:
     Type: AWS::EC2::SecurityGroupIngress
-    Condition: HasAdminCidr
+    Condition: HasDedicatedAlbAdminCidr
     Properties:
       GroupId: !Ref SolidAlbSecurityGroup
       IpProtocol: tcp
@@ -559,11 +639,6 @@ Resources:
       GroupName: solid-hosted-daemon-sg
       GroupDescription: ECS Fargate solid-daemon tasks (ALB 8080 ingress only; no raw guest sockets)
       VpcId: !Ref VpcId
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 8080
-          ToPort: 8080
-          SourceSecurityGroupId: !Ref SolidAlbSecurityGroup
       SecurityGroupEgress:
         # AWS APIs (S3, DynamoDB, ECR, CloudWatch) + VPC DNS
         - IpProtocol: tcp
@@ -573,7 +648,27 @@ Resources:
         - IpProtocol: udp
           FromPort: 53
           ToPort: 53
-          CidrIp: 172.31.0.0/16
+          CidrIp: !Ref VpcCidr
+
+  SolidDaemonFromDedicatedAlbIngressRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: CreateDedicatedAlb
+    Properties:
+      GroupId: !Ref SolidDaemonSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !Ref SolidAlbSecurityGroup
+
+  SolidDaemonFromExternalAlbIngressRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasExternalAlbSg
+    Properties:
+      GroupId: !Ref SolidDaemonSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !Ref ExternalAlbSecurityGroupId
 
   SolidEgressSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -598,7 +693,7 @@ Resources:
         - IpProtocol: udp
           FromPort: 53
           ToPort: 53
-          CidrIp: 172.31.0.0/16
+          CidrIp: !Ref VpcCidr
 
   SolidDaemonToEgressRule:
     Type: AWS::EC2::SecurityGroupEgress
@@ -628,7 +723,7 @@ Resources:
         - IpProtocol: udp
           FromPort: 53
           ToPort: 53
-          CidrIp: 172.31.0.0/16
+          CidrIp: !Ref VpcCidr
 
   SolidDaemonToVnetRule:
     Type: AWS::EC2::SecurityGroupEgress
@@ -676,10 +771,12 @@ Resources:
       DestinationSecurityGroupId: !Ref SolidDaemonSecurityGroup
 
   # ---------------------------------------------------------------------------
-  # 5. Application Load Balancer (Cloudflare SNI -> Auto-Scaling ECS Fargate)
+  # 5. Application Load Balancer (Dedicated solid-hosted-alb by default;
+  #    supports optional ExternalTargetGroupArn for safe ALB migrations — NEW-017)
   # ---------------------------------------------------------------------------
   SolidAlb:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: CreateDedicatedAlb
     Properties:
       Name: solid-hosted-alb
       Scheme: internet-facing
@@ -694,6 +791,7 @@ Resources:
 
   SolidDaemonTargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: CreateDedicatedAlb
     Properties:
       Name: solid-hosted-daemon-tg
       VpcId: !Ref VpcId
@@ -717,6 +815,7 @@ Resources:
 
   SolidAlbHttpListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: CreateDedicatedAlb
     Properties:
       LoadBalancerArn: !Ref SolidAlb
       Port: 80
@@ -736,7 +835,7 @@ Resources:
 
   SolidAlbHttpsListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
-    Condition: HasAcmCert
+    Condition: HasDedicatedAlbWithCert
     Properties:
       LoadBalancerArn: !Ref SolidAlb
       Port: 443
@@ -784,8 +883,8 @@ Resources:
       RuntimePlatform:
         CpuArchitecture: ARM64
         OperatingSystemFamily: LINUX
-      ExecutionRoleArn: !Sub 'arn:aws:iam::${AWS::AccountId}:role/solid-hosted-ecs-exec-role'
-      TaskRoleArn: !Sub 'arn:aws:iam::${AWS::AccountId}:role/solid-hosted-egress-task-role'
+      ExecutionRoleArn: !GetAtt SolidHostedEcsExecRole.Arn
+      TaskRoleArn: !GetAtt SolidEgressTaskRole.Arn
       Volumes:
         - Name: tmp
       ContainerDefinitions:
@@ -865,8 +964,8 @@ Resources:
       RuntimePlatform:
         CpuArchitecture: ARM64
         OperatingSystemFamily: LINUX
-      ExecutionRoleArn: !Sub 'arn:aws:iam::${AWS::AccountId}:role/solid-hosted-ecs-exec-role'
-      TaskRoleArn: !Sub 'arn:aws:iam::${AWS::AccountId}:role/solid-hosted-daemon-task-role'
+      ExecutionRoleArn: !GetAtt SolidHostedEcsExecRole.Arn
+      TaskRoleArn: !GetAtt SolidDaemonTaskRole.Arn
       Volumes:
         - Name: tmp
       ContainerDefinitions:
@@ -973,7 +1072,6 @@ Resources:
   SolidDaemonService:
     Type: AWS::ECS::Service
     DependsOn:
-      - SolidAlbHttpListener
       - SolidEgressService
     Properties:
       ServiceName: solid-daemon
@@ -996,7 +1094,19 @@ Resources:
       LoadBalancers:
         - ContainerName: solid-daemon
           ContainerPort: 8080
-          TargetGroupArn: !Ref SolidDaemonTargetGroup
+          TargetGroupArn: !If
+            - CreateDedicatedAlb
+            - !Ref SolidDaemonTargetGroup
+            - !Ref ExternalTargetGroupArn
+      Tags: !If
+        - HasDedicatedAlbWithCert
+        - - Key: solid-alb-listener
+            Value: !Ref SolidAlbHttpsListener
+        - !If
+            - CreateDedicatedAlb
+            - - Key: solid-alb-listener
+                Value: !Ref SolidAlbHttpListener
+            - !Ref AWS::NoValue
       ServiceConnectConfiguration:
         Enabled: true
         Namespace: !GetAtt ServiceConnectNamespace.Arn
@@ -1019,7 +1129,7 @@ Resources:
       RuntimePlatform:
         CpuArchitecture: ARM64
         OperatingSystemFamily: LINUX
-      ExecutionRoleArn: !Sub 'arn:aws:iam::${AWS::AccountId}:role/solid-hosted-ecs-exec-role'
+      ExecutionRoleArn: !GetAtt SolidHostedEcsExecRole.Arn
       TaskRoleArn: !GetAtt SolidVnetTaskRole.Arn
       Volumes:
         - Name: tmp
@@ -1121,6 +1231,7 @@ Resources:
 
   SolidDaemonReqScalingPolicy:
     Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Condition: HasAlbScalingLabel
     Properties:
       PolicyName: solid-daemon-alb-req-500
       PolicyType: TargetTrackingScaling
@@ -1128,16 +1239,24 @@ Resources:
       TargetTrackingScalingPolicyConfiguration:
         PredefinedMetricSpecification:
           PredefinedMetricType: ALBRequestCountPerTarget
-          ResourceLabel: !Sub '${SolidAlb.LoadBalancerFullName}/${SolidDaemonTargetGroup.TargetGroupFullName}'
+          ResourceLabel: !If
+            - CreateDedicatedAlb
+            - !Sub '${SolidAlb.LoadBalancerFullName}/${SolidDaemonTargetGroup.TargetGroupFullName}'
+            - !Sub '${ExternalAlbFullName}/${ExternalTargetGroupFullName}'
         TargetValue: 500.0
         ScaleInCooldown: 120
         ScaleOutCooldown: 30
 
 Outputs:
   AlbDnsName:
+    Condition: CreateDedicatedAlb
     Value: !GetAtt SolidAlb.DNSName
   ArtifactsBucket:
     Value: !Ref SolidArtifactsBucket
+  StackVolumesBucket:
+    Value: !Ref SolidStackVolumesBucket
+  EcsExecutionRoleArn:
+    Value: !GetAtt SolidHostedEcsExecRole.Arn
   ClusterName:
     Value: !Ref SolidCluster
   DaemonServiceName:

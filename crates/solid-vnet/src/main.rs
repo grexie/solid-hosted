@@ -18,20 +18,15 @@ async fn main() -> Result<()> {
         .parse()?;
     let upstream_daemon_url = std::env::var("UPSTREAM_DAEMON_URL")
         .unwrap_or_else(|_| "http://daemon.solid-hosted.mesh:8080".to_string());
-    // SOLID-019: NEVER silently reuse EGRESS_SHARED_SECRET as VNET_SHARED_SECRET!
+    // SOLID-019 / CLOUD-009: NEVER silently reuse EGRESS_SHARED_SECRET as VNET_SHARED_SECRET,
+    // and fail closed in production on missing, `"UNSET"`, placeholder, or `<32`-char secrets!
     let ctrl_table_env = std::env::var("SOLID_CONTROL_TABLE")
         .ok()
         .filter(|s| !s.is_empty());
-    let shared_secret = match std::env::var("VNET_SHARED_SECRET")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
-        Some(s) => s,
-        None if ctrl_table_env.is_some() => {
-            anyhow::bail!("fatal: VNET_SHARED_SECRET must be explicitly configured as a dedicated secret in production");
-        }
-        None => "dev-vnet-shared-secret".to_string(),
-    };
+    let shared_secret = solid_vnet::resolve_vnet_shared_secret(
+        std::env::var("VNET_SHARED_SECRET").ok().as_deref(),
+        ctrl_table_env.is_some(),
+    )?;
 
     let stacks = StackRegistry::new();
     let control_store = if let Some(ctrl_table) = ctrl_table_env {

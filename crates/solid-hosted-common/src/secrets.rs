@@ -28,6 +28,26 @@ pub fn allow_unsealed_secrets_dev() -> bool {
     std::env::var("SOLID_ALLOW_UNSEALED_SECRETS_DEV").ok().as_deref() == Some("1")
 }
 
+/// Returns `true` if `raw` is empty, shorter than `min_len`, or matches a known sentinel /
+/// development placeholder such as `"UNSET"`, `"dev-*"`, or `"change-me-*"` (`CLOUD-009`).
+/// Shared across `solid-daemon`, `solid-bastion`, and `solid-vnet`.
+pub fn is_weak_or_placeholder_secret(raw: &str, min_len: usize) -> bool {
+    let tok = raw.trim();
+    tok.len() < min_len
+        || tok.eq_ignore_ascii_case("UNSET")
+        || tok.eq_ignore_ascii_case("dev-admin-token")
+        || tok.eq_ignore_ascii_case("change-me-admin-token")
+        || tok.eq_ignore_ascii_case("change-me-bastion-egress-secret")
+        || tok.eq_ignore_ascii_case("dev-egress-shared-secret")
+        || tok.eq_ignore_ascii_case("dev-vnet-shared-secret")
+        || tok.eq_ignore_ascii_case("dev-cwasm-hmac-secret")
+        || tok.eq_ignore_ascii_case("changeme")
+        || tok.eq_ignore_ascii_case("change-me")
+        || tok.eq_ignore_ascii_case("placeholder")
+        || tok.eq_ignore_ascii_case("secret")
+        || tok.eq_ignore_ascii_case("default")
+}
+
 /// Typed representation distinguishing plaintext secrets from AES-256-GCM sealed envelopes
 /// without relying on magic string prefixes (`SOLID-011`).
 #[derive(Debug, Clone, PartialEq, Eq)]

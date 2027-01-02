@@ -614,8 +614,8 @@ impl ByoS3HttpConnector {
                         .and_then(|t| t.owner_account_id)
                     {
                         match debitor.debit_org_overage(&org_id, charged).await {
-                            Ok(updated_acc) => {
-                                m.accounts.upsert_account(updated_acc);
+                            Ok(new_balance) => {
+                                m.accounts.set_org_prepaid_balance(&org_id, new_balance);
                             }
                             Err(e) => {
                                 m.accounts.refund_org_overage(&org_id, charged);
@@ -1464,9 +1464,9 @@ mod tests {
         impl OverageDebitor for MockDebitor {
             async fn debit_org_overage(
                 &self,
-                account_id: &str,
+                _account_id: &str,
                 debit_microcents: u64,
-            ) -> std::result::Result<AccountRecord, BillingError> {
+            ) -> std::result::Result<u64, BillingError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 let mut cur = self.balance.load(Ordering::SeqCst);
                 loop {
@@ -1482,18 +1482,7 @@ mod tests {
                         Ordering::SeqCst,
                     ) {
                         Ok(_) => {
-                            return Ok(AccountRecord {
-                                account_id: account_id.into(),
-                                handle: "org".into(),
-                                billing_mode: BillingMode::BaseApps,
-                                paid_app_slots: 1,
-                                prepaid_microcents: cur - debit_microcents,
-                                owned_tenants: vec!["t_s3".into()],
-                                env_vars: BTreeMap::new(),
-                                stripe_customer_id: None,
-                                created_at_epoch_s: 1,
-                                ..AccountRecord::default()
-                            });
+                            return Ok(cur - debit_microcents);
                         }
                         Err(actual) => cur = actual,
                     }

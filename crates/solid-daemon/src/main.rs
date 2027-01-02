@@ -21,40 +21,61 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| "0.0.0.0:8080".to_string())
         .parse()?;
 
-    let egress_secret = std::env::var("EGRESS_SHARED_SECRET").unwrap_or_default();
     let has_prod_store = std::env::var("SOLID_S3_BUCKET")
         .ok()
         .filter(|s| !s.is_empty())
         .is_some();
-    // SOLID-019: NEVER silently reuse EGRESS_SHARED_SECRET for VNET_SHARED_SECRET!
-    let vnet_secret = match std::env::var("VNET_SHARED_SECRET")
+    let bastion_egress_url = std::env::var("BASTION_EGRESS_URL")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
-        Some(s) => s,
-        None if has_prod_store => {
-            anyhow::bail!("fatal: VNET_SHARED_SECRET must be explicitly set as a distinct secret in production");
-        }
-        None => "dev-vnet-shared-secret".to_string(),
-    };
+        .filter(|s| !s.is_empty());
 
-    // SOLIDHOSTED-001: Fail closed in production if ADMIN_API_TOKEN is missing or set to a default placeholder!
+    // SOLIDHOSTED-001 / CLOUD-009: Fail closed in production if ADMIN_API_TOKEN,
+    // EGRESS_SHARED_SECRET, VNET_SHARED_SECRET, or CWASM_HMAC_SECRET is missing, weak,
+    // set to `"UNSET"` / a placeholder, or reused across security boundaries!
     let admin_token = solid_daemon::resolve_admin_token(
         std::env::var("ADMIN_API_TOKEN").ok().as_deref(),
+        has_prod_store,
+    )?;
+    let egress_secret = solid_daemon::resolve_egress_shared_secret(
+        std::env::var("EGRESS_SHARED_SECRET").ok().as_deref(),
+        &admin_token,
+        has_prod_store,
+        bastion_egress_url.is_some(),
+    )?;
+    // SOLID-019 / CLOUD-009: NEVER reuse ADMIN_API_TOKEN or EGRESS_SHARED_SECRET for VNET_SHARED_SECRET!
+    let vnet_secret = solid_daemon::resolve_vnet_shared_secret(
+        std::env::var("VNET_SHARED_SECRET").ok().as_deref(),
+        &admin_token,
+        &egress_secret,
+        has_prod_store,
+    )?;
+    // CLOUD-009: Fail closed in production if CWASM_HMAC_SECRET is missing, weak, `"UNSET"`,
+    // or equal to any other production secret (and never fall back to admin_token!).
+    let cwasm_hmac_secret = solid_daemon::resolve_cwasm_hmac_secret(
+        std::env::var("CWASM_HMAC_SECRET").ok().as_deref(),
+        &admin_token,
+        &egress_secret,
+        &vnet_secret,
+        has_prod_store,
+    )?;
+    solid_daemon::validate_distinct_prod_secrets(
+        &admin_token,
+        &egress_secret,
+        &vnet_secret,
+        cwasm_hmac_secret.as_deref(),
         has_prod_store,
     )?;
 
     let config = DaemonConfig {
         bind_addr,
         admin_token,
-        bastion_egress_url: std::env::var("BASTION_EGRESS_URL")
-            .ok()
-            .filter(|s| !s.is_empty()),
+        bastion_egress_url,
         bastion_egress_secret: egress_secret,
         vnet_router_url: std::env::var("VNET_ROUTER_URL")
             .ok()
             .filter(|s| !s.is_empty()),
         vnet_shared_secret: vnet_secret,
+        cwasm_hmac_secret,
         stack_volumes_bucket: std::env::var("SOLID_STACK_VOLUMES_BUCKET")
             .ok()
             .filter(|s| !s.is_empty()),

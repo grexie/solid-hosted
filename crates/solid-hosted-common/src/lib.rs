@@ -10,8 +10,8 @@ pub mod names;
 pub mod secrets;
 pub mod stack;
 pub use secrets::{
-    allow_unsealed_secrets_dev, SecretValue, SecretsCipher, SecretsCipherError,
-    ENCRYPTED_SECRET_PREFIX,
+    allow_unsealed_secrets_dev, is_weak_or_placeholder_secret, SecretValue, SecretsCipher,
+    SecretsCipherError, ENCRYPTED_SECRET_PREFIX,
 };
 pub use billing::{
     advance_billing_period, hash_trial_identifier, now_epoch_s, render_env_views, AccountRecord,
@@ -73,14 +73,14 @@ pub enum BillingError {
 
 /// Durable cross-replica atomic overage debitor implemented by `ControlPlaneStore` (`SOLID-005`).
 /// Ensures egress (`solid-hosted-egress`) and BYO-S3 (`solid-storage`) overages debit
-/// `ACCOUNT#<org_id>.prepaid_microcents` atomically in DynamoDB via CAS.
+/// `BALANCE#<org_id>.prepaid_microcents` atomically in DynamoDB and return the post-debit balance.
 #[async_trait::async_trait]
 pub trait OverageDebitor: Send + Sync {
     async fn debit_org_overage(
         &self,
         account_id: &str,
         debit_microcents: u64,
-    ) -> Result<AccountRecord, BillingError>;
+    ) -> Result<u64, BillingError>;
 }
 
 /// Paid-up-front subscription tier (zero free tier).

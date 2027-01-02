@@ -1358,6 +1358,11 @@ impl McpTokenRecord {
     pub fn is_inactive_expired(&self, now_s: u64) -> bool {
         (now_s as i64).saturating_sub(self.effective_last_used_at()) >= INACTIVE_CONNECTION_TTL_SECS
     }
+
+    /// Returns `true` iff this token is strictly scoped to `["webhooks:write"]` (ephemeral webhook token).
+    pub fn is_webhook_only(&self) -> bool {
+        !self.scopes.is_empty() && self.scopes.iter().all(|s| s == "webhooks:write")
+    }
 }
 
 /// Detailed result of validating an MCP / API bearer token against `AccountStore`.
@@ -2113,6 +2118,25 @@ impl AccountStore {
         Ok(Some(revoked))
     }
 
+    /// Read-only RBAC + scope check for revoking an ephemeral webhook token (`CLOUD-009`):
+    /// enforces both `prepare_revoke_mcp_token_checked` RBAC AND that the target token is
+    /// strictly scoped to `["webhooks:write"]`, without mutating local `AccountStore`.
+    pub fn prepare_revoke_webhook_token_checked(
+        &self,
+        caller: &AuthContext,
+        token_id: &str,
+    ) -> Result<Option<McpTokenRecord>, &'static str> {
+        let Some(revoked) = self.prepare_revoke_mcp_token_checked(caller, token_id)? else {
+            return Ok(None);
+        };
+        if !revoked.is_webhook_only() {
+            return Err(
+                "forbidden: webhook token revocation can only revoke ephemeral webhooks:write tokens",
+            );
+        }
+        Ok(Some(revoked))
+    }
+
     /// RBAC-checked MCP token revocation (SOLID-013).
     pub fn revoke_mcp_token_checked(
         &self,
@@ -2463,6 +2487,14 @@ impl AccountStore {
         }
         if let Some(acc) = self.accounts.write().unwrap().get_mut(org_id) {
             acc.prepaid_microcents = acc.prepaid_microcents.saturating_add(amount_microcents);
+        }
+    }
+
+    /// Updates ONLY an organisation's in-memory `prepaid_microcents` balance without replacing
+    /// any other `AccountRecord` fields (used after lightweight `BALANCE#<account_id>` debits).
+    pub fn set_org_prepaid_balance(&self, org_id: &str, prepaid_microcents: u64) {
+        if let Some(acc) = self.accounts.write().unwrap().get_mut(org_id) {
+            acc.prepaid_microcents = prepaid_microcents;
         }
     }
 

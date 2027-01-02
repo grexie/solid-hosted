@@ -703,12 +703,67 @@ fn json_resp(status: u16, body: &str) -> hyper::Response<Full<Bytes>> {
         .unwrap()
 }
 
+/// Resolves `VNET_SHARED_SECRET` at `solid-vnet` startup, failing closed in production
+/// (`is_prod == true`) when missing, `< 32` chars, `"UNSET"`, or a known dev/placeholder
+/// sentinel (`SOLID-019` / `CLOUD-009`).
+pub fn resolve_vnet_shared_secret(raw: Option<&str>, is_prod: bool) -> Result<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        Some(sec) if is_prod && solid_hosted_common::is_weak_or_placeholder_secret(sec, 32) => {
+            bail!(
+                "fatal: VNET_SHARED_SECRET must be a strong (>=32 char) non-placeholder secret in production"
+            );
+        }
+        Some(sec) if !is_prod && sec.eq_ignore_ascii_case("UNSET") => {
+            Ok("dev-vnet-shared-secret".to_string())
+        }
+        Some(sec) => Ok(sec.to_string()),
+        None if is_prod => {
+            bail!(
+                "fatal: VNET_SHARED_SECRET must be explicitly configured as a dedicated secret (>=32 chars) in production"
+            );
+        }
+        None => Ok("dev-vnet-shared-secret".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use solid_hosted_common::StackServiceRecord;
     use solid_pkg::SolidStackManifest;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn cloud_009_vnet_shared_secret_fails_closed_in_prod() {
+        for bad in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("UNSET"),
+            Some("unset"),
+            Some("dev-vnet-shared-secret"),
+            Some("change-me-bastion-egress-secret"),
+            Some("dev-egress-shared-secret"),
+            Some("placeholder"),
+            Some("too-short-vnet-secret-31-chars!"), // 31 chars (< 32)
+        ] {
+            assert!(
+                resolve_vnet_shared_secret(bad, true).is_err(),
+                "expected resolve_vnet_shared_secret({bad:?}, true) to fail closed"
+            );
+        }
+        let strong = "prod-vnet-shared-secret-0123456789abcdef";
+        assert_eq!(resolve_vnet_shared_secret(Some(strong), true).unwrap(), strong);
+        assert_eq!(
+            resolve_vnet_shared_secret(None, false).unwrap(),
+            "dev-vnet-shared-secret"
+        );
+        assert_eq!(
+            resolve_vnet_shared_secret(Some("UNSET"), false).unwrap(),
+            "dev-vnet-shared-secret"
+        );
+    }
 
     struct EchoDispatcher;
 

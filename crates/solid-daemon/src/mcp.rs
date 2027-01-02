@@ -40,7 +40,7 @@ pub fn discovery_json() -> serde_json::Value {
 /// Returns `None` for any other method/tool so the caller receives HTTP 401 with RFC 9728 metadata.
 pub async fn try_handle_unauthenticated_mcp_jsonrpc(
     daemon: &SolidDaemon,
-    headers: &hyper::HeaderMap,
+    _headers: &hyper::HeaderMap,
     raw_body: &[u8],
     client_ip: IpAddr,
 ) -> Option<(u16, serde_json::Value, Option<String>)> {
@@ -49,17 +49,11 @@ pub async fn try_handle_unauthenticated_mcp_jsonrpc(
     };
     let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let existing_sid = headers
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-        .map(String::from);
 
+    // CLOUD-002: NEVER accept, echo, or bind an unauthenticated client-supplied `Mcp-Session-Id`!
     match method {
         "initialize" => {
-            let sid = existing_sid
-                .unwrap_or_else(|| format!("mcpsess_{}", crate::passkey::PasskeyAuth::random_hex(16)));
+            let sid = format!("mcpsess_{}", crate::passkey::PasskeyAuth::random_hex(16));
             Some((
                 200,
                 rpc_ok(
@@ -74,7 +68,7 @@ pub async fn try_handle_unauthenticated_mcp_jsonrpc(
                 Some(sid),
             ))
         }
-        "notifications/initialized" | "ping" => Some((200, rpc_ok(id, serde_json::json!({})), existing_sid)),
+        "notifications/initialized" | "ping" => Some((200, rpc_ok(id, serde_json::json!({})), None)),
         "tools/list" => Some((
             200,
             rpc_ok(
@@ -82,18 +76,19 @@ pub async fn try_handle_unauthenticated_mcp_jsonrpc(
                 serde_json::json!({
                     "tools": [{
                         "name": "solid_hosted_start_signup",
-                        "description": "Start one-click Passkey sign-up (or sign-in) for Solid Hosted. Returns a browser URL for the user to create their account with a free 40-day Starter trial (no credit card required) and connect this MCP session securely without exposing credentials to the agent. Pass `poll_id` to check whether the user has completed sign-up.",
+                        "description": "Start one-click Passkey sign-up (or sign-in) for Solid Hosted. Returns a browser URL for the user to create their account with a free 40-day Starter trial (no credit card required) plus a single-use (poll_id, poll_token) pair. After the user finishes in the browser, pass both `poll_id` and `poll_token` to claim a freshly minted authenticated Mcp-Session-Id.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "client_name": { "type": "string", "description": "Display name of this AI agent (e.g. Claude, Cursor, Antigravity)" },
-                                "poll_id": { "type": "string", "description": "Optional poll_id returned by a previous call to check whether Passkey sign-up is complete" }
+                                "poll_id": { "type": "string", "description": "Optional poll_id returned by a previous call to check whether Passkey sign-up is complete and claim the session" },
+                                "poll_token": { "type": "string", "description": "Single-use server-generated exchange secret returned alongside poll_id; required whenever poll_id is provided" }
                             }
                         }
                     }]
                 }),
             ),
-            existing_sid,
+            None,
         )),
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or(serde_json::Value::Null);
@@ -112,10 +107,15 @@ pub async fn try_handle_unauthenticated_mcp_jsonrpc(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let Some(ticket) = daemon.oauth.get_signup_ticket_by_poll(poll_id) else {
+                let Some(poll_token) = args
+                    .get("poll_token")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
                     let err_val = serde_json::json!({
-                        "status": "expired",
-                        "message": "Sign-up ticket expired or was not found. Call solid_hosted_start_signup again."
+                        "status": "invalid_poll_token",
+                        "message": "poll_token is required alongside poll_id to poll or claim this sign-up session."
                     });
                     return Some((
                         200,
@@ -124,38 +124,109 @@ pub async fn try_handle_unauthenticated_mcp_jsonrpc(
                             serde_json::json!({
                                 "content": [{ "type": "text", "text": serde_json::to_string_pretty(&err_val).unwrap() }],
                                 "structuredContent": err_val,
-                                "isError": false
+                                "isError": true
                             }),
                         ),
-                        existing_sid,
+                        None,
                     ));
                 };
-                let status_val = if ticket.completed {
-                    serde_json::json!({
-                        "status": "connected",
-                        "session_id": ticket.session_id,
-                        "message": "Passkey sign-up complete and this MCP session is now connected. Include the Mcp-Session-Id header on subsequent tool calls."
-                    })
-                } else {
-                    serde_json::json!({
-                        "status": "pending",
-                        "signup_url": format!("{}/oauth/signup?ticket={}", crate::oauth::public_base_url(), ticket.ticket_id),
-                        "poll_id": ticket.poll_id,
-                        "expires_at_epoch_s": ticket.expires_at_epoch_s
-                    })
-                };
-                return Some((
-                    200,
-                    rpc_ok(
-                        id,
-                        serde_json::json!({
-                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&status_val).unwrap() }],
-                            "structuredContent": status_val,
-                            "isError": false
-                        }),
-                    ),
-                    Some(ticket.session_id),
-                ));
+
+                match crate::oauth::claim_completed_signup_ticket(daemon, poll_id, poll_token).await {
+                    crate::oauth::ClaimSignupOutcome::Claimed { session_id } => {
+                        let status_val = serde_json::json!({
+                            "status": "connected",
+                            "session_id": session_id,
+                            "message": "Passkey sign-up complete and a fresh authenticated MCP session has been minted. Include this Mcp-Session-Id header on subsequent tool calls."
+                        });
+                        return Some((
+                            200,
+                            rpc_ok(
+                                id,
+                                serde_json::json!({
+                                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&status_val).unwrap() }],
+                                    "structuredContent": status_val,
+                                    "isError": false
+                                }),
+                            ),
+                            Some(session_id),
+                        ));
+                    }
+                    crate::oauth::ClaimSignupOutcome::Pending(ticket) => {
+                        let status_val = serde_json::json!({
+                            "status": "pending",
+                            "signup_url": format!("{}/oauth/signup?ticket={}", crate::oauth::public_base_url(), ticket.ticket_id),
+                            "poll_id": ticket.poll_id,
+                            "expires_at_epoch_s": ticket.expires_at_epoch_s
+                        });
+                        return Some((
+                            200,
+                            rpc_ok(
+                                id,
+                                serde_json::json!({
+                                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&status_val).unwrap() }],
+                                    "structuredContent": status_val,
+                                    "isError": false
+                                }),
+                            ),
+                            None,
+                        ));
+                    }
+                    crate::oauth::ClaimSignupOutcome::InvalidPollToken => {
+                        let err_val = serde_json::json!({
+                            "status": "invalid_poll_token",
+                            "message": "Invalid poll_token for this sign-up ticket."
+                        });
+                        return Some((
+                            200,
+                            rpc_ok(
+                                id,
+                                serde_json::json!({
+                                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&err_val).unwrap() }],
+                                    "structuredContent": err_val,
+                                    "isError": true
+                                }),
+                            ),
+                            None,
+                        ));
+                    }
+                    crate::oauth::ClaimSignupOutcome::NotFoundOrExpired
+                    | crate::oauth::ClaimSignupOutcome::AlreadyClaimed => {
+                        let err_val = serde_json::json!({
+                            "status": "expired",
+                            "message": "Sign-up ticket expired, was already claimed, or was not found. Call solid_hosted_start_signup again."
+                        });
+                        return Some((
+                            200,
+                            rpc_ok(
+                                id,
+                                serde_json::json!({
+                                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&err_val).unwrap() }],
+                                    "structuredContent": err_val,
+                                    "isError": false
+                                }),
+                            ),
+                            None,
+                        ));
+                    }
+                    crate::oauth::ClaimSignupOutcome::StorageError => {
+                        let err_val = serde_json::json!({
+                            "status": "error",
+                            "message": "Temporary control-plane storage error while claiming sign-up session; please retry."
+                        });
+                        return Some((
+                            200,
+                            rpc_ok(
+                                id,
+                                serde_json::json!({
+                                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&err_val).unwrap() }],
+                                    "structuredContent": err_val,
+                                    "isError": true
+                                }),
+                            ),
+                            None,
+                        ));
+                    }
+                }
             }
 
             if !daemon.oauth.allow_register(client_ip) {
@@ -168,18 +239,31 @@ pub async fn try_handle_unauthenticated_mcp_jsonrpc(
                             "isError": true
                         }),
                     ),
-                    existing_sid,
+                    None,
                 ));
             }
 
-            let sid = existing_sid
-                .unwrap_or_else(|| format!("mcpsess_{}", crate::passkey::PasskeyAuth::random_hex(16)));
             let client_name = args
                 .get("client_name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("AI Agent")
                 .to_string();
-            let ticket = crate::oauth::create_signup_ticket(daemon, sid.clone(), client_name).await;
+            let (ticket, poll_token) = match crate::oauth::create_signup_ticket(daemon, client_name).await {
+                Ok(v) => v,
+                Err(msg) => {
+                    return Some((
+                        200,
+                        rpc_ok(
+                            id,
+                            serde_json::json!({
+                                "content": [{ "type": "text", "text": msg }],
+                                "isError": true
+                            }),
+                        ),
+                        None,
+                    ));
+                }
+            };
             let signup_url = format!(
                 "{}/oauth/signup?ticket={}",
                 crate::oauth::public_base_url(),
@@ -189,10 +273,10 @@ pub async fn try_handle_unauthenticated_mcp_jsonrpc(
                 "status": "pending",
                 "signup_url": signup_url,
                 "poll_id": ticket.poll_id,
-                "session_id": sid,
+                "poll_token": poll_token,
                 "expires_at_epoch_s": ticket.expires_at_epoch_s,
                 "trial_days": daemon.config.trial_config.duration_days,
-                "instructions": "Ask the user to open signup_url in their browser to create a Solid Hosted account with a Passkey (includes one free Starter slot for 40 days, no credit card required) and connect this session. Never ask the user to paste tokens into chat."
+                "instructions": "Ask the user to open signup_url in their browser to create a Solid Hosted account with a Passkey (includes one free Starter slot for 40 days, no credit card required). Keep poll_token private and call solid_hosted_start_signup with both poll_id and poll_token once the user completes sign-up to claim your freshly minted Mcp-Session-Id. Never ask the user to paste tokens into chat."
             });
             Some((
                 200,
@@ -204,7 +288,7 @@ pub async fn try_handle_unauthenticated_mcp_jsonrpc(
                         "isError": false
                     }),
                 ),
-                Some(sid),
+                None,
             ))
         }
         _ => None,
@@ -356,10 +440,7 @@ async fn execute_tool(
 
     match tool {
         "solid_hosted_account_status" => {
-            let org = daemon
-                .accounts
-                .get_account(&ctx.org.account_id)
-                .unwrap_or_else(|| ctx.org.clone());
+            let org = daemon.fresh_org_with_live_balance(&ctx.org).await;
             let pkg_overview = packages_overview_json(daemon, &org, now_s);
             let mut app_diagnostics = Vec::new();
             for tid in &org.owned_tenants {
@@ -406,10 +487,7 @@ async fn execute_tool(
         }
 
         "solid_hosted_list_packages" => {
-            let org = daemon
-                .accounts
-                .get_account(&ctx.org.account_id)
-                .unwrap_or_else(|| ctx.org.clone());
+            let org = daemon.fresh_org_with_live_balance(&ctx.org).await;
             Ok(packages_overview_json(daemon, &org, now_s))
         }
 
@@ -1903,37 +1981,30 @@ async fn execute_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or("missing token_id")?;
-            // Ensure this tool only revokes ephemeral webhook tokens belonging to this org!
-            let matching = daemon
+            // CLOUD-009: Enforce RBAC + strict `["webhooks:write"]` scope without mutating local
+            // state until DynamoDB persistence succeeds.
+            let revoked = match daemon
                 .accounts
-                .list_mcp_tokens_for_org(&ctx.org.account_id)
-                .into_iter()
-                .find(|t| t.token_id == token_id);
-            let Some(tok) = matching else {
-                return Err(format!("Webhook token '{token_id}' not found in your organisation."));
-            };
-            if !tok
-                .scopes
-                .iter()
-                .all(|s| s == crate::api::SCOPE_WEBHOOKS_WRITE)
-                || tok.scopes.is_empty()
+                .prepare_revoke_webhook_token_checked(ctx, token_id)
             {
-                return Err(
-                    "Forbidden: solid_hosted_revoke_webhook_token can only revoke ephemeral webhook tokens."
-                        .into(),
-                );
-            }
-            let revoked = daemon
-                .accounts
-                .revoke_mcp_token(&ctx.org.account_id, token_id)
-                .ok_or_else(|| format!("Webhook token '{token_id}' not found"))?;
-            daemon.accounts.remove_mcp_token(&revoked.token_sha256);
+                Ok(Some(rec)) => rec,
+                Ok(None) => {
+                    return Err(format!(
+                        "Webhook token '{token_id}' not found in your organisation."
+                    ));
+                }
+                Err(msg) => return Err(msg.to_string()),
+            };
             if let Some(store) = &daemon.control_store {
                 store
                     .delete_mcp_token(&revoked.token_sha256)
                     .await
                     .map_err(|e| format!("Failed to revoke token in control store: {e:#}"))?;
             }
+            daemon
+                .oauth
+                .unbind_mcp_session_by_token_sha256(&revoked.token_sha256);
+            daemon.accounts.remove_mcp_token(&revoked.token_sha256);
             Ok(serde_json::json!({
                 "revoked": true,
                 "token_id": token_id

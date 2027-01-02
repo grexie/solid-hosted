@@ -2630,3 +2630,306 @@ async fn empty_put_rejects_without_deleting_webhooks_and_self_revoke_routes_over
 
     srv_handle.abort();
 }
+
+/// Cross-crate regression test for `CLOUD-003`:
+/// Exercises `solid-daemon::health_sidecar::deliver_health_webhook` envelope serialization
+/// over real HTTP into `solid-bastion::build_egress_outbound_request` decoding & header filtering.
+/// Ensures:
+/// 1. `body_b64` is hex-encoded (matching `solid-bastion`'s `hex_decode`), NEVER Base64.
+/// 2. All 6 allowlisted webhook headers (`x-solid-event`, `x-solid-timestamp`,
+///    `x-solid-health-signature`, `x-solid-app-id`, `x-solid-stack-id`, `x-solid-org-id`)
+///    survive bastion filtering with a verifiable HMAC-SHA256 signature over the decoded payload.
+/// 3. Internal control/routing `x-solid-*` headers remain stripped on webhook AND tenant egress.
+/// 4. Non-2xx bastion proxy responses fail cleanly before JSON parsing.
+#[tokio::test]
+async fn cloud_003_cross_crate_webhook_egress_hex_encoding_and_bastion_header_allowlist() {
+    use http_body_util::{BodyExt as _, Full};
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use solid_hosted_egress::{BastionEgressEnvelope, BastionEgressReply};
+
+    let egress_secret = "test-egress-shared-secret-0123456789abcdef";
+
+    #[derive(Debug, Clone)]
+    struct DecodedOutbound {
+        method: String,
+        uri: String,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    }
+    let decoded_capture = Arc::new(Mutex::new(Vec::<DecodedOutbound>::new()));
+    let force_status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+
+    // Spawn a real HTTP mock bastion egress proxy backed by `solid_bastion`'s ACTUAL
+    // `verify_egress_auth` and `build_egress_outbound_request` functions!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bastion_addr = listener.local_addr().unwrap();
+    let cap_srv = decoded_capture.clone();
+    let st_srv = force_status.clone();
+    let srv_handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let cap = cap_srv.clone();
+            let force = st_srv.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let cap = cap.clone();
+                    let force = force.clone();
+                    async move {
+                        let auth = req
+                            .headers()
+                            .get("x-solid-egress-auth")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if !solid_bastion::verify_egress_auth(auth, egress_secret) {
+                            return Ok::<_, std::convert::Infallible>(
+                                hyper::Response::builder()
+                                    .status(401)
+                                    .body(Full::new(Bytes::from_static(b"unauthorized")))
+                                    .unwrap(),
+                            );
+                        }
+                        let forced = force.load(std::sync::atomic::Ordering::Relaxed);
+                        if forced != 200 {
+                            return Ok(hyper::Response::builder()
+                                .status(forced)
+                                .body(Full::new(Bytes::from_static(b"egress blocked by policy")))
+                                .unwrap());
+                        }
+                        let raw = req.into_body().collect().await.unwrap().to_bytes();
+                        let mut env: BastionEgressEnvelope =
+                            serde_json::from_slice(&raw).expect("valid BastionEgressEnvelope");
+                        // Inject internal control/routing `x-solid-*` headers into the envelope
+                        // to prove `solid-bastion` still strips them even on webhook deliveries!
+                        env.headers.push((
+                            "X-Solid-Egress-Auth".to_string(),
+                            "leaked-internal-secret".to_string(),
+                        ));
+                        env.headers
+                            .push(("X-Solid-Tenant".to_string(), "internal-tenant".to_string()));
+                        env.headers
+                            .push(("X-Solid-Client-IP".to_string(), "10.0.0.1".to_string()));
+                        env.headers
+                            .push(("X-Solid-SNI".to_string(), "internal.mesh".to_string()));
+                        env.headers.push((
+                            "X-Solid-Ws-Mesh-Auth".to_string(),
+                            "leaked-vnet-secret".to_string(),
+                        ));
+                        env.headers
+                            .push(("X-Solid-Evil".to_string(), "drop-me".to_string()));
+
+                        let out_req = match solid_bastion::build_egress_outbound_request(env) {
+                            Ok(r) => r,
+                            Err((code, msg)) => {
+                                return Ok(hyper::Response::builder()
+                                    .status(code)
+                                    .body(Full::new(Bytes::from(msg)))
+                                    .unwrap());
+                            }
+                        };
+                        let method = out_req.method().to_string();
+                        let uri = out_req.uri().to_string();
+                        let mut hdrs = HashMap::new();
+                        for (k, v) in out_req.headers() {
+                            hdrs.insert(
+                                k.as_str().to_ascii_lowercase(),
+                                v.to_str().unwrap().to_string(),
+                            );
+                        }
+                        let body = out_req.into_body().collect().await.unwrap().to_bytes().to_vec();
+                        cap.lock().await.push(DecodedOutbound {
+                            method,
+                            uri,
+                            headers: hdrs,
+                            body,
+                        });
+                        let reply = BastionEgressReply {
+                            status: 202,
+                            headers: vec![("content-type".into(), "application/json".into())],
+                            body_b64: solid_hosted_egress::hex_encode(br#"{"ok":true}"#),
+                        };
+                        Ok(hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(serde_json::to_vec(&reply).unwrap())))
+                            .unwrap())
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // Configure daemon with `bastion_egress_url` pointing at our mock bastion proxy.
+    let mut cfg = DaemonConfig {
+        admin_token: "test-admin-secret-0123456789abcdef".into(),
+        vnet_shared_secret: "test-vnet-secret-0123456789abcdef".into(),
+        bastion_egress_url: Some(format!("http://{bastion_addr}/egress")),
+        bastion_egress_secret: egress_secret.into(),
+        ..DaemonConfig::default()
+    };
+    cfg.billing_exempt_tenants = HashSet::from(["solid-official".to_string()]);
+    let daemon = SolidDaemon::new(
+        cfg,
+        TenantRegistry::new(),
+        Arc::new(InMemoryArtifactRepo::new()),
+        SolidDaemon::default_sqlite_buckets().unwrap(),
+        None,
+        Arc::new(InMemoryLedgerSink::default()),
+    )
+    .unwrap();
+
+    let mut custom_hdrs = BTreeMap::new();
+    custom_hdrs.insert(
+        "Authorization".to_string(),
+        HealthWebhookHeader {
+            value: "Bearer receiver-api-key".to_string(),
+            value_sealed: None,
+        },
+    );
+    custom_hdrs.insert(
+        "X-Custom-Routing".to_string(),
+        HealthWebhookHeader {
+            value: "ops-pager".to_string(),
+            value_sealed: None,
+        },
+    );
+    let wh = HealthWebhookConfig {
+        webhook_id: "wh_c003".into(),
+        name: Some("Prod Receiver".into()),
+        url: "https://hooks.example.com/solid/webhook".into(),
+        headers: custom_hdrs,
+        secret: Some("webhook-hmac-secret-xyz".into()),
+        secret_sealed: None,
+    };
+
+    // Exercise all three webhook scope headers: App, Stack, Org!
+    for (event_name, scope_hdr, scope_val) in [
+        ("deployment.activated", "X-Solid-App-Id", "app_c003_1"),
+        ("stack.deployment.activated", "X-Solid-Stack-Id", "stk_c003_1"),
+        ("org.funds.exhausted", "X-Solid-Org-Id", "org_c003_1"),
+    ] {
+        let payload = serde_json::json!({
+            "event": event_name,
+            "scope": scope_val,
+            "healthy": true,
+        });
+        let status = health_sidecar::deliver_health_webhook(
+            &daemon,
+            &wh,
+            event_name,
+            (scope_hdr, scope_val),
+            &payload,
+        )
+        .await
+        .expect("deliver_health_webhook via bastion egress must succeed");
+        assert_eq!(status, 202);
+    }
+
+    let captured = decoded_capture.lock().await.clone();
+    assert_eq!(captured.len(), 3);
+    for (idx, (event_name, scope_hdr, scope_val)) in [
+        ("deployment.activated", "x-solid-app-id", "app_c003_1"),
+        ("stack.deployment.activated", "x-solid-stack-id", "stk_c003_1"),
+        ("org.funds.exhausted", "x-solid-org-id", "org_c003_1"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out = &captured[idx];
+        assert_eq!(out.method, "POST");
+        assert_eq!(out.uri, "https://hooks.example.com/solid/webhook");
+
+        // Decoded JSON body matches exact payload!
+        let parsed: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(parsed["event"], *event_name);
+        assert_eq!(parsed["scope"], *scope_val);
+
+        // Allowlisted webhook headers & custom headers MUST survive!
+        assert_eq!(
+            out.headers.get("x-solid-event").map(String::as_str),
+            Some(*event_name)
+        );
+        assert_eq!(
+            out.headers.get(*scope_hdr).map(String::as_str),
+            Some(*scope_val)
+        );
+        assert_eq!(
+            out.headers.get("authorization").map(String::as_str),
+            Some("Bearer receiver-api-key")
+        );
+        assert_eq!(
+            out.headers.get("x-custom-routing").map(String::as_str),
+            Some("ops-pager")
+        );
+
+        // HMAC-SHA256 signature verifies against decoded body bytes + X-Solid-Timestamp!
+        let ts = out
+            .headers
+            .get("x-solid-timestamp")
+            .expect("X-Solid-Timestamp must be preserved");
+        let sig = out
+            .headers
+            .get("x-solid-health-signature")
+            .expect("X-Solid-Health-Signature must be preserved");
+        let mut mac = HmacSha256::new_from_slice(b"webhook-hmac-secret-xyz").unwrap();
+        mac.update(format!("{ts}.").as_bytes());
+        mac.update(&out.body);
+        let expected_sig = format!("t={ts},v1={}", hex::encode(mac.finalize().into_bytes()));
+        assert_eq!(sig, &expected_sig);
+
+        // Internal control/routing `x-solid-*` headers MUST STILL be stripped!
+        for stripped in [
+            "x-solid-egress-auth",
+            "x-solid-tenant",
+            "x-solid-client-ip",
+            "x-solid-sni",
+            "x-solid-ws-mesh-auth",
+            "x-solid-evil",
+        ] {
+            assert!(
+                !out.headers.contains_key(stripped),
+                "internal header {stripped} MUST be stripped by solid-bastion"
+            );
+        }
+    }
+
+    // Non-webhook tenant egress MUST STILL strip ALL `x-solid-*` headers (including x-solid-event)!
+    let tenant_req = solid_bastion::build_egress_outbound_request(BastionEgressEnvelope {
+        tenant_id: "app_normal_tenant".into(),
+        method: "POST".into(),
+        uri: "https://api.example.com/v1".into(),
+        headers: vec![
+            ("X-Solid-Event".into(), "spoofed".into()),
+            ("X-Solid-Health-Signature".into(), "spoofed".into()),
+            ("X-Solid-Egress-Auth".into(), "secret".into()),
+            ("X-App-Custom".into(), "ok".into()),
+        ],
+        body_b64: solid_hosted_egress::hex_encode(b"hello"),
+    })
+    .unwrap();
+    assert!(tenant_req.headers().get("x-solid-event").is_none());
+    assert!(tenant_req.headers().get("x-solid-health-signature").is_none());
+    assert!(tenant_req.headers().get("x-solid-egress-auth").is_none());
+    assert_eq!(tenant_req.headers().get("x-app-custom").unwrap(), "ok");
+
+    // Non-2xx bastion proxy response MUST return an explicit HTTP status error (not a JSON parse error)!
+    force_status.store(403, std::sync::atomic::Ordering::Relaxed);
+    let err = health_sidecar::deliver_health_webhook(
+        &daemon,
+        &wh,
+        "app.health.issue",
+        ("X-Solid-App-Id", "app_c003_1"),
+        &serde_json::json!({ "event": "app.health.issue" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("HTTP 403"),
+        "expected HTTP 403 proxy error before JSON parsing, got: {err}"
+    );
+
+    srv_handle.abort();
+}

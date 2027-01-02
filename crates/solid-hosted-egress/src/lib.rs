@@ -524,9 +524,9 @@ impl BastionEgressTunnel {
                     .and_then(|t| t.owner_account_id)
                 {
                     match debitor.debit_org_overage(&org_id, charged).await {
-                        Ok(updated_acc) => {
+                        Ok(new_balance) => {
                             if let Some(accs) = &self.accounts {
-                                accs.upsert_account(updated_acc);
+                                accs.set_org_prepaid_balance(&org_id, new_balance);
                             }
                         }
                         Err(e) => {

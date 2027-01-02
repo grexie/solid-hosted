@@ -1358,7 +1358,7 @@ async fn one_click_mcp_passkey_oauth_dcr_cimd_trial_scoped_and_fallback_signup()
         .unwrap()
         .contains("oauth-protected-resource"));
 
-    // Start fallback signup -> returns ticket URL + Mcp-Session-Id!
+    // Start fallback signup -> returns ticket URL + single-use (poll_id, poll_token) and NO pre-bound Mcp-Session-Id!
     let start_r = api::maybe_handle_platform_route_with_ip(
         &daemon,
         &hyper::Method::POST,
@@ -1370,9 +1370,15 @@ async fn one_click_mcp_passkey_oauth_dcr_cimd_trial_scoped_and_fallback_signup()
     .await
     .unwrap();
     assert_eq!(start_r.status(), 200);
-    let sid = start_r.headers().get("mcp-session-id").unwrap().to_str().unwrap().to_string();
+    assert!(
+        start_r.headers().get("mcp-session-id").is_none(),
+        "start_signup must not pre-bind an Mcp-Session-Id before exchange"
+    );
     let start_j = resp_json(start_r).await;
-    let signup_url = start_j["result"]["structuredContent"]["signup_url"].as_str().unwrap().to_string();
+    let sc = &start_j["result"]["structuredContent"];
+    let signup_url = sc["signup_url"].as_str().unwrap().to_string();
+    let poll_id = sc["poll_id"].as_str().unwrap().to_string();
+    let poll_token = sc["poll_token"].as_str().unwrap().to_string();
     let ticket_id = signup_url.split("ticket=").nth(1).unwrap().to_string();
 
     // Complete ticket with existing user Passkey session via `/oauth/approve` (no duplicate trial!)
@@ -1389,7 +1395,45 @@ async fn one_click_mcp_passkey_oauth_dcr_cimd_trial_scoped_and_fallback_signup()
     .unwrap();
     assert_eq!(comp_r.status(), 200);
 
-    // Subsequent MCP request with `Mcp-Session-Id` is now authenticated (agent never handled raw token)!
+    // Exchange `(poll_id, poll_token)` once to claim a freshly minted authenticated `Mcp-Session-Id`!
+    let claim_r = api::maybe_handle_platform_route_with_ip(
+        &daemon,
+        &hyper::Method::POST,
+        "/mcp",
+        &hyper::HeaderMap::new(),
+        Bytes::from(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "solid_hosted_start_signup",
+                    "arguments": {
+                        "poll_id": poll_id,
+                        "poll_token": poll_token
+                    }
+                }
+            })
+            .to_string(),
+        ),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(claim_r.status(), 200);
+    let sid = claim_r
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(sid.starts_with("mcpsess_"));
+    let claim_j = resp_json(claim_r).await;
+    assert_eq!(claim_j["result"]["structuredContent"]["status"], "connected");
+    assert_eq!(claim_j["result"]["structuredContent"]["session_id"], sid);
+
+    // Subsequent MCP request with the freshly minted `Mcp-Session-Id` is now authenticated!
     let mut sid_hdrs = hyper::HeaderMap::new();
     sid_hdrs.insert("mcp-session-id", HeaderValue::from_str(&sid).unwrap());
     let bound_status = api::maybe_handle_platform_route_with_ip(
@@ -2707,4 +2751,322 @@ async fn custom_domains_auto_provision_poll_and_promote_when_cloudflare_active()
         .unwrap()
         .iter()
         .any(|id| id == "cf-uuid-instant-auto-promote-example-com"));
+}
+
+#[tokio::test]
+async fn web_001_all_oauth_and_auth_cookie_responses_emit_all_six_security_headers() {
+    let daemon = new_test_daemon(None, TrialConfig::default());
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88));
+
+    let assert_all_six_headers =
+        |label: &str, resp: &hyper::Response<http_body_util::Full<Bytes>>, require_no_store: bool| {
+            let h = resp.headers();
+            assert!(
+                h.get("content-security-policy")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false),
+                "{label} missing Content-Security-Policy"
+            );
+            assert_eq!(
+                h.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
+                "{label} missing X-Content-Type-Options: nosniff"
+            );
+            assert_eq!(
+                h.get("x-frame-options").and_then(|v| v.to_str().ok()),
+                Some("DENY"),
+                "{label} missing X-Frame-Options: DENY"
+            );
+            assert_eq!(
+                h.get("referrer-policy").and_then(|v| v.to_str().ok()),
+                Some("no-referrer"),
+                "{label} missing Referrer-Policy: no-referrer"
+            );
+            assert_eq!(
+                h.get("permissions-policy").and_then(|v| v.to_str().ok()),
+                Some("camera=(), microphone=(), geolocation=(), payment=()"),
+                "{label} missing Permissions-Policy"
+            );
+            assert_eq!(
+                h.get("strict-transport-security")
+                    .and_then(|v| v.to_str().ok()),
+                Some("max-age=31536000; includeSubDomains"),
+                "{label} missing Strict-Transport-Security"
+            );
+            if require_no_store {
+                assert_eq!(
+                    h.get("cache-control").and_then(|v| v.to_str().ok()),
+                    Some("no-store"),
+                    "{label} missing Cache-Control: no-store"
+                );
+            }
+        };
+
+    // 1. Static OAuth assets (`GET /oauth/authorize.js` & `GET /oauth/authorize.css`)
+    let js_r = oauth::maybe_handle_oauth_route_with_ip(
+        &daemon,
+        &hyper::Method::GET,
+        "/oauth/authorize.js",
+        "",
+        &hyper::HeaderMap::new(),
+        Bytes::new(),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(js_r.status(), 200);
+    assert_all_six_headers("GET /oauth/authorize.js", &js_r, false);
+
+    let css_r = oauth::maybe_handle_oauth_route_with_ip(
+        &daemon,
+        &hyper::Method::GET,
+        "/oauth/authorize.css",
+        "",
+        &hyper::HeaderMap::new(),
+        Bytes::new(),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(css_r.status(), 200);
+    assert_all_six_headers("GET /oauth/authorize.css", &css_r, false);
+
+    // 2. Register DCR client and check `GET /oauth/authorize` + `POST /oauth/signup/verify` (OAuth mode)
+    let dcr_r = oauth::maybe_handle_oauth_route_with_ip(
+        &daemon,
+        &hyper::Method::POST,
+        "/oauth/register",
+        "",
+        &hyper::HeaderMap::new(),
+        Bytes::from(r#"{"client_name":"Header Test Agent","redirect_uris":["claude://oauth/callback"]}"#),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dcr_r.status(), 201);
+    let client_id = resp_json(dcr_r).await["client_id"].as_str().unwrap().to_string();
+    let verifier = "header-test-verifier-0123456789abcdefghijklmnopqrstuvwxyz";
+    let challenge_s256 = B64U.encode(Sha256::digest(verifier.as_bytes()));
+
+    let auth_get = oauth::maybe_handle_oauth_route_with_ip(
+        &daemon,
+        &hyper::Method::GET,
+        "/oauth/authorize",
+        &format!(
+            "response_type=code&client_id={client_id}&redirect_uri=claude%3A%2F%2Foauth%2Fcallback&state=st1&code_challenge={challenge_s256}&code_challenge_method=S256"
+        ),
+        &hyper::HeaderMap::new(),
+        Bytes::new(),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(auth_get.status(), 200);
+    assert_all_six_headers("GET /oauth/authorize", &auth_get, true);
+
+    let oauth_opts = resp_json(
+        oauth::maybe_handle_oauth_route_with_ip(
+            &daemon,
+            &hyper::Method::POST,
+            "/oauth/signup/options",
+            "",
+            &hyper::HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "client_id": client_id,
+                    "redirect_uri": "claude://oauth/callback",
+                    "state": "st1",
+                    "code_challenge": challenge_s256,
+                    "code_challenge_method": "S256",
+                    "org_name": "Header OAuth Org",
+                    "username": "alice"
+                })
+                .to_string(),
+            ),
+            ip,
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let ch_oauth = oauth_opts["challenge"].as_str().unwrap().to_string();
+    let sk1 = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let cred1 = b"web001-oauth-cred-1";
+    let att1 = build_es256_attestation_object(daemon.passkey.rp_id(), cred1, sk1.verifying_key());
+    let cd1 = serde_json::json!({
+        "type": "webauthn.create",
+        "challenge": ch_oauth,
+        "origin": "https://solid.grexie.com"
+    })
+    .to_string();
+    let ver_oauth = oauth::maybe_handle_oauth_route_with_ip(
+        &daemon,
+        &hyper::Method::POST,
+        "/oauth/signup/verify",
+        "",
+        &hyper::HeaderMap::new(),
+        Bytes::from(
+            serde_json::json!({
+                "challenge": ch_oauth,
+                "id": B64U.encode(cred1),
+                "client_data_json": B64U.encode(cd1.as_bytes()),
+                "attestation_object": B64U.encode(&att1)
+            })
+            .to_string(),
+        ),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ver_oauth.status(), 200);
+    assert!(ver_oauth.headers().get("set-cookie").is_some());
+    assert_all_six_headers("POST /oauth/signup/verify (oauth)", &ver_oauth, true);
+
+    // 3. Fallback ticket signup: `GET /oauth/signup` + `POST /oauth/signup/verify` (ticket mode)
+    let start_r = api::maybe_handle_platform_route_with_ip(
+        &daemon,
+        &hyper::Method::POST,
+        "/mcp",
+        &hyper::HeaderMap::new(),
+        Bytes::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"solid_hosted_start_signup","arguments":{"client_name":"Header Ticket Agent"}}}"#,
+        ),
+        ip,
+    )
+    .await
+    .unwrap();
+    let signup_url = resp_json(start_r).await["result"]["structuredContent"]["signup_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ticket_id = signup_url.split("ticket=").nth(1).unwrap().to_string();
+
+    let signup_get = oauth::maybe_handle_oauth_route_with_ip(
+        &daemon,
+        &hyper::Method::GET,
+        "/oauth/signup",
+        &format!("ticket={ticket_id}"),
+        &hyper::HeaderMap::new(),
+        Bytes::new(),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(signup_get.status(), 200);
+    assert_all_six_headers("GET /oauth/signup", &signup_get, true);
+
+    let ticket_opts = resp_json(
+        oauth::maybe_handle_oauth_route_with_ip(
+            &daemon,
+            &hyper::Method::POST,
+            "/oauth/signup/options",
+            "",
+            &hyper::HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "ticket": ticket_id,
+                    "org_name": "Header Ticket Org",
+                    "username": "bob"
+                })
+                .to_string(),
+            ),
+            ip,
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let ch_ticket = ticket_opts["challenge"].as_str().unwrap().to_string();
+    let sk2 = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let cred2 = b"web001-ticket-cred-2";
+    let att2 = build_es256_attestation_object(daemon.passkey.rp_id(), cred2, sk2.verifying_key());
+    let cd2 = serde_json::json!({
+        "type": "webauthn.create",
+        "challenge": ch_ticket,
+        "origin": "https://solid.grexie.com"
+    })
+    .to_string();
+    let ver_ticket = oauth::maybe_handle_oauth_route_with_ip(
+        &daemon,
+        &hyper::Method::POST,
+        "/oauth/signup/verify",
+        "",
+        &hyper::HeaderMap::new(),
+        Bytes::from(
+            serde_json::json!({
+                "challenge": ch_ticket,
+                "id": B64U.encode(cred2),
+                "client_data_json": B64U.encode(cd2.as_bytes()),
+                "attestation_object": B64U.encode(&att2)
+            })
+            .to_string(),
+        ),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ver_ticket.status(), 200);
+    assert!(ver_ticket.headers().get("set-cookie").is_some());
+    assert_all_six_headers("POST /oauth/signup/verify (ticket)", &ver_ticket, true);
+
+    // 4. `POST /api/auth/register/verify` (`set_session_cookie_resp`) & `POST /api/auth/logout`
+    let reg_opts = resp_json(
+        api::maybe_handle_platform_route_with_ip(
+            &daemon,
+            &hyper::Method::POST,
+            "/api/auth/register/options",
+            &hyper::HeaderMap::new(),
+            Bytes::from(r#"{"org_name":"Header Reg Org","username":"carol"}"#),
+            ip,
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let ch_reg = reg_opts["challenge"].as_str().unwrap().to_string();
+    let sk3 = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let cred3 = b"web001-reg-cred-3";
+    let att3 = build_es256_attestation_object(daemon.passkey.rp_id(), cred3, sk3.verifying_key());
+    let cd3 = serde_json::json!({
+        "type": "webauthn.create",
+        "challenge": ch_reg,
+        "origin": "https://solid.grexie.com"
+    })
+    .to_string();
+    let reg_ver = api::maybe_handle_platform_route_with_ip(
+        &daemon,
+        &hyper::Method::POST,
+        "/api/auth/register/verify",
+        &hyper::HeaderMap::new(),
+        Bytes::from(
+            serde_json::json!({
+                "challenge": ch_reg,
+                "id": B64U.encode(cred3),
+                "client_data_json": B64U.encode(cd3.as_bytes()),
+                "attestation_object": B64U.encode(&att3)
+            })
+            .to_string(),
+        ),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reg_ver.status(), 200);
+    let sess_tok = extract_set_cookie_session(&reg_ver);
+    assert_all_six_headers("POST /api/auth/register/verify", &reg_ver, true);
+
+    let logout_r = api::maybe_handle_platform_route_with_ip(
+        &daemon,
+        &hyper::Method::POST,
+        "/api/auth/logout",
+        &cookie_csrf_headers(&sess_tok),
+        Bytes::from("{}"),
+        ip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(logout_r.status(), 200);
+    assert!(logout_r.headers().get("set-cookie").is_some());
+    assert_all_six_headers("POST /api/auth/logout", &logout_r, true);
 }
