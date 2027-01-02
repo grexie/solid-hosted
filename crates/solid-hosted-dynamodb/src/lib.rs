@@ -23,8 +23,9 @@ use solid_hosted_common::{
     UsageDelta, MICROCENTS_PER_USD,
 };
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const STORAGE_CACHE_TTL: Duration = Duration::from_secs(10);
@@ -728,6 +729,104 @@ fn parse_ddb_item(row: &HashMap<String, AttributeValue>) -> Option<Item> {
 }
 
 /// Control-plane DynamoDB store persisting paid `TenantRecord`s and flushing `UsageDelta`s
+struct AccountDebitWaiter {
+    debit_microcents: u64,
+    tx: tokio::sync::oneshot::Sender<std::result::Result<Option<AccountRecord>, String>>,
+}
+
+#[derive(Default)]
+struct AccountDebitQueue {
+    running: bool,
+    waiters: Vec<AccountDebitWaiter>,
+}
+
+struct TenantDebitWaiter {
+    debit_microcents: u64,
+    storage_meta: Option<(u64, u64, u64)>,
+    tx: tokio::sync::oneshot::Sender<std::result::Result<Option<TenantRecord>, String>>,
+}
+
+#[derive(Default)]
+struct TenantDebitQueue {
+    running: bool,
+    waiters: Vec<TenantDebitWaiter>,
+}
+
+/// Executes a batch of coalesced debits through `apply_fn(total_microcents)`:
+/// - Single waiter: runs `apply_fn` once.
+/// - Multiple waiters: sums `debit_microcents` (if overflow-free) into ONE durable atomic CAS call
+///   and fans out the committed result to every waiter.
+/// - If the summed debit fails with `"insufficient"` (partial credits remain), transparently falls
+///   back to debiting each waiter individually in FIFO order so in-budget requests succeed and only
+///   over-budget requests receive `"insufficient"` (`402 Payment Required`).
+async fn execute_coalesced_account_batch<R, F, Fut>(
+    batch: Vec<(u64, tokio::sync::oneshot::Sender<std::result::Result<R, String>>)>,
+    apply_fn: F,
+) where
+    R: Clone,
+    F: Fn(u64) -> Fut,
+    Fut: Future<Output = Result<R>>,
+{
+    if batch.is_empty() {
+        return;
+    }
+    if batch.len() == 1 {
+        let mut iter = batch.into_iter();
+        if let Some((cost, tx)) = iter.next() {
+            let res = apply_fn(cost).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        }
+        return;
+    }
+    let total_opt = batch
+        .iter()
+        .try_fold(0u64, |acc, (c, _)| acc.checked_add(*c));
+    if let Some(total) = total_opt {
+        match apply_fn(total).await {
+            Ok(val) => {
+                for (_, tx) in batch {
+                    let _ = tx.send(Ok(val.clone()));
+                }
+                return;
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if !msg.to_ascii_lowercase().contains("insufficient") {
+                    for (_, tx) in batch {
+                        let _ = tx.send(Err(msg.clone()));
+                    }
+                    return;
+                }
+                // Partial credit headroom: fall through to per-waiter sequential debits so
+                // requests that fit within remaining credits succeed cleanly.
+            }
+        }
+    }
+    for (cost, tx) in batch {
+        let res = apply_fn(cost).await.map_err(|e| format!("{e:#}"));
+        let _ = tx.send(res);
+    }
+}
+
+fn merge_storage_meta(
+    items: &[TenantDebitWaiter],
+) -> std::result::Result<Option<(u64, u64, u64)>, ()> {
+    let mut merged: Option<(u64, u64, u64)> = None;
+    for w in items {
+        if let Some((m, mb, bytes)) = w.storage_meta {
+            match merged {
+                None => merged = Some((m, mb, bytes)),
+                Some((cur_m, cur_mb, cur_bytes)) if cur_m == m => {
+                    merged = Some((cur_m, cur_mb.max(mb), cur_bytes.max(bytes)));
+                }
+                // Distinct billing months in one batch: fall back to individual sequential debits.
+                Some(_) => return Err(()),
+            }
+        }
+    }
+    Ok(merged)
+}
+
 /// (including synchronous flush on AWS Fargate Spot SIGTERM).
 #[derive(Clone)]
 pub struct ControlPlaneStore {
@@ -736,6 +835,8 @@ pub struct ControlPlaneStore {
     secrets_cipher: Option<Arc<SecretsCipher>>,
     stacks_only: bool,
     gsi_retry_after_epoch_s: Arc<AtomicU64>,
+    account_debit_queues: Arc<Mutex<HashMap<String, Arc<Mutex<AccountDebitQueue>>>>>,
+    tenant_debit_queues: Arc<Mutex<HashMap<String, Arc<Mutex<TenantDebitQueue>>>>>,
 }
 
 impl ControlPlaneStore {
@@ -746,6 +847,8 @@ impl ControlPlaneStore {
             secrets_cipher: SecretsCipher::from_env().map(Arc::new),
             stacks_only: false,
             gsi_retry_after_epoch_s: Arc::new(AtomicU64::new(0)),
+            account_debit_queues: Arc::new(Mutex::new(HashMap::new())),
+            tenant_debit_queues: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -758,6 +861,8 @@ impl ControlPlaneStore {
             secrets_cipher: None,
             stacks_only: true,
             gsi_retry_after_epoch_s: Arc::new(AtomicU64::new(0)),
+            account_debit_queues: Arc::new(Mutex::new(HashMap::new())),
+            tenant_debit_queues: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1186,8 +1291,12 @@ impl ControlPlaneStore {
         Ok(map)
     }
 
-    /// Atomically debits prepaid microcents from `ACCOUNT#<account_id>` via CAS (`SOLID-007`)
-    /// with 12 retries and jittered exponential backoff (5 ms..=120 ms).
+    /// Atomically debits prepaid microcents from `ACCOUNT#<account_id>` via CAS (`SOLID-007`).
+    ///
+    /// Coalesces concurrent in-process debits for the same `account_id` into a single cancel-safe
+    /// detached flush worker so burst traffic (25+ parallel requests) collapses into 1-2 DynamoDB
+    /// CAS writes instead of contending on the same row and returning 503. Every caller still blocks
+    /// until its exact debit is durably committed in DynamoDB (or fails closed with `insufficient`).
     pub async fn debit_account_overage_atomic(
         &self,
         account_id: &str,
@@ -1196,7 +1305,79 @@ impl ControlPlaneStore {
         if debit_microcents == 0 {
             return self.load_account(account_id).await;
         }
-        const MAX_CAS_RETRIES: usize = 12;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let queue = {
+            let mut map = self.account_debit_queues.lock().unwrap();
+            map.entry(account_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(AccountDebitQueue::default())))
+                .clone()
+        };
+        let need_spawn = {
+            let mut q = queue.lock().unwrap();
+            q.waiters.push(AccountDebitWaiter {
+                debit_microcents,
+                tx,
+            });
+            if !q.running {
+                q.running = true;
+                true
+            } else {
+                false
+            }
+        };
+        if need_spawn {
+            let store = self.clone();
+            let acc_id = account_id.to_string();
+            let q_arc = queue.clone();
+            tokio::spawn(async move {
+                struct ResetRunning(Arc<Mutex<AccountDebitQueue>>);
+                impl Drop for ResetRunning {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.0.lock() {
+                            g.running = false;
+                        }
+                    }
+                }
+                let _guard = ResetRunning(q_arc.clone());
+                loop {
+                    let batch = {
+                        let mut g = q_arc.lock().unwrap();
+                        if g.waiters.is_empty() {
+                            g.running = false;
+                            break;
+                        }
+                        std::mem::take(&mut g.waiters)
+                    };
+                    let pairs: Vec<_> = batch
+                        .into_iter()
+                        .map(|w| (w.debit_microcents, w.tx))
+                        .collect();
+                    let store_ref = &store;
+                    let acc_ref = acc_id.as_str();
+                    execute_coalesced_account_batch(pairs, |amt| async move {
+                        store_ref
+                            .debit_account_overage_atomic_direct(acc_ref, amt)
+                            .await
+                    })
+                    .await;
+                }
+            });
+        }
+        rx.await
+            .map_err(|_| anyhow::anyhow!("account overage debit coalescer terminated unexpectedly"))?
+            .map_err(|m| anyhow::anyhow!(m))
+    }
+
+    /// Direct DynamoDB CAS debit for `ACCOUNT#<account_id>` with 28 retries and jittered backoff.
+    async fn debit_account_overage_atomic_direct(
+        &self,
+        account_id: &str,
+        debit_microcents: u64,
+    ) -> Result<Option<AccountRecord>> {
+        if debit_microcents == 0 {
+            return self.load_account(account_id).await;
+        }
+        const MAX_CAS_RETRIES: usize = 28;
         let pk = format!("ACCOUNT#{account_id}");
         for attempt in 0..MAX_CAS_RETRIES {
             let out = self
@@ -1258,14 +1439,113 @@ impl ControlPlaneStore {
     }
 
     /// Atomically debits prepaid microcents (and optionally updates DB storage billing metadata)
-    /// on a standalone `TENANT#<tenant_id>` via CAS (`SOLID-005`) with 12 retries and jittered backoff.
+    /// on a standalone `TENANT#<tenant_id>` via CAS (`SOLID-005`), coalescing concurrent in-process
+    /// debits for the same `tenant_id` into a cancel-safe detached flush loop.
     pub async fn debit_tenant_overage_atomic(
         &self,
         tenant_id: &str,
         debit_microcents: u64,
         storage_meta: Option<(u64, u64, u64)>,
     ) -> Result<Option<TenantRecord>> {
-        const MAX_CAS_RETRIES: usize = 12;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let queue = {
+            let mut map = self.tenant_debit_queues.lock().unwrap();
+            map.entry(tenant_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(TenantDebitQueue::default())))
+                .clone()
+        };
+        let need_spawn = {
+            let mut q = queue.lock().unwrap();
+            q.waiters.push(TenantDebitWaiter {
+                debit_microcents,
+                storage_meta,
+                tx,
+            });
+            if !q.running {
+                q.running = true;
+                true
+            } else {
+                false
+            }
+        };
+        if need_spawn {
+            let store = self.clone();
+            let tid = tenant_id.to_string();
+            let q_arc = queue.clone();
+            tokio::spawn(async move {
+                struct ResetRunning(Arc<Mutex<TenantDebitQueue>>);
+                impl Drop for ResetRunning {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.0.lock() {
+                            g.running = false;
+                        }
+                    }
+                }
+                let _guard = ResetRunning(q_arc.clone());
+                loop {
+                    let batch = {
+                        let mut g = q_arc.lock().unwrap();
+                        if g.waiters.is_empty() {
+                            g.running = false;
+                            break;
+                        }
+                        std::mem::take(&mut g.waiters)
+                    };
+                    let merged_meta = merge_storage_meta(&batch);
+                    let total_opt = batch
+                        .iter()
+                        .try_fold(0u64, |acc, w| acc.checked_add(w.debit_microcents));
+                    if batch.len() > 1 {
+                        if let (Ok(meta), Some(total)) = (merged_meta, total_opt) {
+                            match store
+                                .debit_tenant_overage_atomic_direct(&tid, total, meta)
+                                .await
+                            {
+                                Ok(val) => {
+                                    for w in batch {
+                                        let _ = w.tx.send(Ok(val.clone()));
+                                    }
+                                    continue;
+                                }
+                                Err(e) => {
+                                    let msg = format!("{e:#}");
+                                    if !msg.to_ascii_lowercase().contains("insufficient") {
+                                        for w in batch {
+                                            let _ = w.tx.send(Err(msg.clone()));
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for w in batch {
+                        let res = store
+                            .debit_tenant_overage_atomic_direct(
+                                &tid,
+                                w.debit_microcents,
+                                w.storage_meta,
+                            )
+                            .await
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = w.tx.send(res);
+                    }
+                }
+            });
+        }
+        rx.await
+            .map_err(|_| anyhow::anyhow!("tenant overage debit coalescer terminated unexpectedly"))?
+            .map_err(|m| anyhow::anyhow!(m))
+    }
+
+    /// Direct DynamoDB CAS debit for `TENANT#<tenant_id>` with 28 retries and jittered backoff.
+    async fn debit_tenant_overage_atomic_direct(
+        &self,
+        tenant_id: &str,
+        debit_microcents: u64,
+        storage_meta: Option<(u64, u64, u64)>,
+    ) -> Result<Option<TenantRecord>> {
+        const MAX_CAS_RETRIES: usize = 28;
         let pk = format!("TENANT#{tenant_id}");
         for attempt in 0..MAX_CAS_RETRIES {
             let out = self
@@ -4561,5 +4841,80 @@ impl OverageDebitor for ControlPlaneStore {
             ))),
             Err(e) => Err(BillingError::PaymentRequired(e.to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod coalesced_debit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn coalesced_batch_collapses_burst_into_single_atomic_debit() {
+        let balance = Arc::new(AtomicU64::new(10_000));
+        let cas_calls = Arc::new(AtomicU64::new(0));
+        let mut pairs = Vec::new();
+        let mut receivers = Vec::new();
+        for _ in 0..50 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            pairs.push((7u64, tx));
+            receivers.push(rx);
+        }
+        let b = balance.clone();
+        let c = cas_calls.clone();
+        execute_coalesced_account_batch(pairs, move |amt| {
+            let b = b.clone();
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                let prev = b.fetch_sub(amt, Ordering::SeqCst);
+                assert!(prev >= amt);
+                Ok(prev - amt)
+            }
+        })
+        .await;
+
+        assert_eq!(cas_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(balance.load(Ordering::SeqCst), 10_000 - 50 * 7);
+        for rx in receivers {
+            assert_eq!(rx.await.unwrap().unwrap(), 10_000 - 350);
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_batch_falls_back_cleanly_on_partial_insufficient_credits() {
+        let balance = Arc::new(Mutex::new(25u64));
+        let mut pairs = Vec::new();
+        let mut receivers = Vec::new();
+        for _ in 0..5 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            pairs.push((10u64, tx));
+            receivers.push(rx);
+        }
+        let b = balance.clone();
+        execute_coalesced_account_batch(pairs, move |amt| {
+            let b = b.clone();
+            async move {
+                let mut g = b.lock().unwrap();
+                if *g < amt {
+                    anyhow::bail!("insufficient organisation prepaid overage credits");
+                }
+                *g -= amt;
+                Ok(*g)
+            }
+        })
+        .await;
+
+        let mut ok_count = 0usize;
+        let mut insuf_count = 0usize;
+        for rx in receivers {
+            match rx.await.unwrap() {
+                Ok(_) => ok_count += 1,
+                Err(e) if e.contains("insufficient") => insuf_count += 1,
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        assert_eq!(ok_count, 2);
+        assert_eq!(insuf_count, 3);
+        assert_eq!(*balance.lock().unwrap(), 5);
     }
 }

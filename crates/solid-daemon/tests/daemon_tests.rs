@@ -1552,3 +1552,107 @@ fn hosted_solid_db_mb_month_metering_10mb_free_and_overage_credits() {
     assert_eq!(deltas[0].db_storage_bytes, 11 * BYTES_PER_MB);
     assert!((deltas[0].db_storage_mb - 11.0).abs() < 1e-6);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_release_load_is_singleflight_and_cancel_safe() {
+    use solid_hosted_s3::ArtifactRepository;
+
+    let registry = TenantRegistry::new();
+    let artifacts = Arc::new(InMemoryArtifactRepo::new());
+    let ledger = Arc::new(InMemoryLedgerSink::default());
+    let buckets = SolidDaemon::default_sqlite_buckets().unwrap();
+
+    let daemon = SolidDaemon::new(
+        DaemonConfig::default(),
+        registry.clone(),
+        artifacts.clone(),
+        buckets,
+        None,
+        ledger,
+    )
+    .unwrap();
+
+    registry.upsert_tenant(TenantRecord {
+        tenant_id: "sf-app".into(),
+        tier: SubscriptionTier::Pro,
+        subscription_active: true,
+        prepaid_microcents: 100_000_000,
+        domains: vec!["sf-app.grexie.dev".into()],
+        active_release_sha256: None,
+        debug_token: "tok-sf".into(),
+        ..TenantRecord::default()
+    });
+
+    let solid_bytes = build_test_solid(r#"(module (func (export "run") (nop)))"#, "sf");
+    let sha = daemon.deploy_release("sf-app", solid_bytes).await.unwrap();
+    assert_eq!(daemon.jit_compilation_count(), 1);
+
+    // Simulate a cold sibling replica with a different CPU csolid cache tag (S3 cwasm miss + empty RAM LRU).
+    daemon.clear_release_cache();
+    artifacts
+        .put_csolid(
+            daemon.target_triple(),
+            daemon.csolid_cache_tag(),
+            &sha,
+            Bytes::from_static(b"invalid-cwasm-force-recompile"),
+        )
+        .await
+        .unwrap();
+
+    // 1. 10 concurrent cold requests must deduplicate into ONLY ONE JIT compilation!
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let d = daemon.clone();
+        handles.push(tokio::spawn(async move {
+            d.execute_tenant_http("sf-app.grexie.dev", "GET", "/").await
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.await.unwrap().status().as_u16(), 200);
+    }
+    assert_eq!(
+        daemon.jit_compilation_count(),
+        2,
+        "10 concurrent cold misses must trigger exactly 1 single-flight JIT compilation"
+    );
+
+    // 2. Dropping a cold caller mid-load must NOT cancel/discard the detached background loader!
+    daemon.clear_release_cache();
+    artifacts
+        .put_csolid(
+            daemon.target_triple(),
+            daemon.csolid_cache_tag(),
+            &sha,
+            Bytes::from_static(b"invalid-cwasm-force-recompile-2"),
+        )
+        .await
+        .unwrap();
+
+    let d_cancel = daemon.clone();
+    let cancel_handle = tokio::spawn(async move {
+        let _ = d_cancel
+            .execute_tenant_http("sf-app.grexie.dev", "GET", "/")
+            .await;
+    });
+    // Yield briefly so the detached loader spawns, then cancel the HTTP request caller.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    cancel_handle.abort();
+    let _ = cancel_handle.await;
+
+    // Wait briefly for the detached task to finish compiling & writing `.cwasm` to S3 + RAM LRU.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon.jit_compilation_count() < 3 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Subsequent request MUST succeed and reuse the compiled cache without a 4th JIT compilation!
+    let r = daemon
+        .execute_tenant_http("sf-app.grexie.dev", "GET", "/")
+        .await;
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(
+        daemon.jit_compilation_count(),
+        3,
+        "detached compilation must populate RAM & S3 cache even after caller cancellation"
+    );
+}

@@ -704,13 +704,25 @@ pub(crate) async fn load_cached_sidecar(
 ) -> Result<CachedRelease> {
     let rel_key = sidecar_release_key(sidecar_sha);
     let cache_key = (tenant_id.to_string(), rel_key.clone());
-    if let Some(hit) = daemon.release_cache.lock().unwrap().get(&cache_key).cloned() {
-        return Ok(hit);
-    }
+    let tid = tenant_id.to_string();
+    let sha_owned = sidecar_sha.to_string();
+    daemon
+        .load_release_singleflight(cache_key.clone(), move |d| async move {
+            load_cached_sidecar_uncached(&d, &tid, &sha_owned, &rel_key, cache_key).await
+        })
+        .await
+}
 
+async fn load_cached_sidecar_uncached(
+    daemon: &SolidDaemon,
+    tenant_id: &str,
+    sidecar_sha: &str,
+    rel_key: &str,
+    cache_key: (String, String),
+) -> Result<CachedRelease> {
     let manifest_bytes = daemon
         .artifacts
-        .get_release_object(tenant_id, &rel_key, "manifest.json")
+        .get_release_object(tenant_id, rel_key, "manifest.json")
         .await?
         .ok_or_else(|| {
             anyhow::anyhow!("health sidecar '{sidecar_sha}' manifest not found for '{tenant_id}'")
@@ -722,10 +734,10 @@ pub(crate) async fn load_cached_sidecar(
 
     let cached_comp = match daemon
         .artifacts
-        .get_csolid(&daemon.target_triple, &daemon.csolid_cache_tag, &rel_key)
+        .get_csolid(&daemon.target_triple, &daemon.csolid_cache_tag, rel_key)
         .await
     {
-        Ok(Some(cwasm)) => match daemon.verify_cwasm_cache_entry(&rel_key, &cwasm) {
+        Ok(Some(cwasm)) => match daemon.verify_cwasm_cache_entry(rel_key, &cwasm) {
             Some(verified) => unsafe { daemon.engine.deserialize_component(verified) }.ok(),
             None => None,
         },
@@ -737,7 +749,7 @@ pub(crate) async fn load_cached_sidecar(
     } else {
         let entry_wasm = daemon
             .artifacts
-            .get_release_object(tenant_id, &rel_key, "entry.wasm")
+            .get_release_object(tenant_id, rel_key, "entry.wasm")
             .await?
             .ok_or_else(|| {
                 anyhow::anyhow!("health sidecar entry.wasm missing for '{tenant_id}'")
@@ -746,13 +758,13 @@ pub(crate) async fn load_cached_sidecar(
         let (comp, cwasm_bytes, _) = daemon
             .compile_and_serialize_offloaded(entry_wasm.to_vec())
             .await?;
-        let signed = daemon.sign_cwasm_cache_entry(&rel_key, &cwasm_bytes);
+        let signed = daemon.sign_cwasm_cache_entry(rel_key, &cwasm_bytes);
         let _ = daemon
             .artifacts
             .put_csolid(
                 &daemon.target_triple,
                 &daemon.csolid_cache_tag,
-                &rel_key,
+                rel_key,
                 Bytes::from(signed),
             )
             .await;
@@ -760,7 +772,7 @@ pub(crate) async fn load_cached_sidecar(
     };
 
     let mounts = daemon
-        .build_release_vfs_mounts(tenant_id, &rel_key, &manifest.mounts)
+        .build_release_vfs_mounts(tenant_id, rel_key, &manifest.mounts)
         .await?;
     let entry = CachedRelease {
         component,

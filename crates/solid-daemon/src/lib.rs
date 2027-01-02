@@ -509,6 +509,17 @@ pub struct SolidDaemon {
     pub(crate) old_release_cleanup_delay: Duration,
     /// Keyed by `(tenant_id, sha256)` so deleting Tenant A never evicts Tenant B's identical bundle (SOLID-019).
     pub(crate) release_cache: Arc<Mutex<LruCache<(String, String), CachedRelease>>>,
+    /// Single-flight detached loader channels keyed by `(tenant_id, sha256)` so concurrent cold
+    /// requests share ONE S3 fetch / Cranelift compile and client disconnects (15s gateway timeout)
+    /// NEVER cancel or discard an in-flight `.cwasm` compilation before caching to RAM & S3.
+    pub(crate) release_inflight: Arc<
+        Mutex<
+            HashMap<
+                (String, String),
+                tokio::sync::watch::Receiver<Option<std::result::Result<CachedRelease, String>>>,
+            >,
+        >,
+    >,
     /// Bounded semaphore gating CPU-heavy Cranelift compilations offloaded to `spawn_blocking` (SOLID-014).
     pub(crate) compile_sem: Arc<Semaphore>,
     tenant_runtimes: Arc<RwLock<HashMap<String, Arc<TenantRuntime>>>>,
@@ -597,6 +608,7 @@ impl SolidDaemon {
             csolid_cache_tag: host_csolid_cache_tag(),
             old_release_cleanup_delay: Duration::from_secs(20),
             release_cache: Arc::new(Mutex::new(LruCache::new(cap))),
+            release_inflight: Arc::new(Mutex::new(HashMap::new())),
             compile_sem: Arc::new(Semaphore::new(2)),
             tenant_runtimes: Arc::new(RwLock::new(HashMap::new())),
             used_upload_tickets: Arc::new(Mutex::new(HashMap::new())),
@@ -4265,18 +4277,100 @@ impl SolidDaemon {
         }
     }
 
-    pub(crate) async fn load_cached_release(&self, rec: &TenantRecord) -> Result<CachedRelease> {
-        let sha = rec
-            .active_release_sha256
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("tenant '{}' has no deployed release", rec.tenant_id))?;
-        let cache_key = (rec.tenant_id.clone(), sha.to_string());
-        let quotas = self.effective_quotas_for_tenant(rec);
-
+    /// Runs a detached single-flight loader for `(tenant_id, cache_id)` backed by `release_cache`
+    /// and `release_inflight`. Even if the caller's HTTP request future is dropped mid-compile
+    /// (e.g. 15s proxy timeout), the detached `tokio::spawn` task runs to completion, persists
+    /// `.cwasm` to S3, and populates `release_cache` for all subsequent requests.
+    pub(crate) async fn load_release_singleflight<F, Fut>(
+        &self,
+        cache_key: (String, String),
+        loader: F,
+    ) -> Result<CachedRelease>
+    where
+        F: FnOnce(SolidDaemon) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<CachedRelease>> + Send + 'static,
+    {
         if let Some(hit) = self.release_cache.lock().unwrap().get(&cache_key).cloned() {
             self.csolid_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
+
+        let mut rx = {
+            let mut inflight = self.release_inflight.lock().unwrap();
+            if let Some(hit) = self.release_cache.lock().unwrap().get(&cache_key).cloned() {
+                self.csolid_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(hit);
+            }
+            if let Some(existing) = inflight.get(&cache_key) {
+                existing.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                inflight.insert(cache_key.clone(), rx.clone());
+                let daemon = self.clone();
+                let key_owned = cache_key.clone();
+                tokio::spawn(async move {
+                    struct CleanupGuard {
+                        map: Arc<
+                            Mutex<
+                                HashMap<
+                                    (String, String),
+                                    tokio::sync::watch::Receiver<
+                                        Option<std::result::Result<CachedRelease, String>>,
+                                    >,
+                                >,
+                            >,
+                        >,
+                        key: (String, String),
+                    }
+                    impl Drop for CleanupGuard {
+                        fn drop(&mut self) {
+                            if let Ok(mut g) = self.map.lock() {
+                                g.remove(&self.key);
+                            }
+                        }
+                    }
+                    let _cleanup = CleanupGuard {
+                        map: daemon.release_inflight.clone(),
+                        key: key_owned,
+                    };
+                    let res = loader(daemon).await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Some(res));
+                });
+                rx
+            }
+        };
+
+        loop {
+            if let Some(res) = rx.borrow_and_update().clone() {
+                return res.map_err(|m| anyhow::anyhow!(m));
+            }
+            if rx.changed().await.is_err() {
+                anyhow::bail!("release loader task terminated before completing");
+            }
+        }
+    }
+
+    pub(crate) async fn load_cached_release(&self, rec: &TenantRecord) -> Result<CachedRelease> {
+        let sha = rec
+            .active_release_sha256
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("tenant '{}' has no deployed release", rec.tenant_id))?
+            .to_string();
+        let cache_key = (rec.tenant_id.clone(), sha.clone());
+        let rec_owned = rec.clone();
+        self.load_release_singleflight(cache_key, move |daemon| async move {
+            daemon.load_cached_release_uncached(&rec_owned, &sha).await
+        })
+        .await
+    }
+
+    async fn load_cached_release_uncached(
+        &self,
+        rec: &TenantRecord,
+        sha: &str,
+    ) -> Result<CachedRelease> {
+        let cache_key = (rec.tenant_id.clone(), sha.to_string());
+        let quotas = self.effective_quotas_for_tenant(rec);
 
         // Fast path: expanded release (`tenants/<id>/releases/<sha>/manifest.json` + `.cwasm`).
         if let Some(manifest_bytes) = self
